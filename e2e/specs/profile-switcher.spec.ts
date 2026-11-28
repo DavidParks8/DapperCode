@@ -17,26 +17,22 @@ test.describe('profile switching', () => {
     await expect(selectors.drawerProfileSwitcher(app.page)).toHaveCount(0);
   });
 
-  test('the drawer names the open profile above the folder filter', async ({ createApp }) => {
+  test('the unified drawer omits the profile switcher and stacks search above the folder filter', async ({
+    createApp,
+  }) => {
     const app = await createApp({ additionalProfileNames: ['Studio'] });
     await app.openDrawer();
-    const row = selectors.drawerProfileSwitcher(app.page);
+    const search = selectors.drawerSearch(app.page);
     const folder = selectors.drawerFolderFilter(app.page);
-    await expectVisible(row);
-    await expect(row).toHaveAccessibleName(/^Where agents run, Harness, Connected · /);
-    await expectContainedWithin(row, selectors.drawer(app.page));
-    await expectTouchTarget(row, 44);
-    await expectStackedVertically([selectors.drawerSearch(app.page), row, folder]);
-    await expectNoOverlap(row, folder);
-    await expectNoOverlap(row, selectors.drawerSearch(app.page));
-
-    await row.click();
-    await expectVisible(selectors.profileOption(app.page, 'Harness'));
-    await expectVisible(selectors.profileOption(app.page, 'Studio'));
-    await expectVisible(selectors.profileOption(app.page, 'Add bridge'));
+    await expect(selectors.drawerProfileSwitcher(app.page)).toHaveCount(0);
+    await expectVisible(folder);
+    await expectContainedWithin(folder, selectors.drawer(app.page));
+    await expectTouchTarget(folder, 44);
+    await expectStackedVertically([search, folder]);
+    await expectNoOverlap(search, folder);
   });
 
-  test('a new chat shows where it runs without crowding the workspace control', async ({
+  test('a new chat flips between two targets in one tap without crowding the workspace control', async ({
     createApp,
   }) => {
     const app = await createApp({ additionalProfileNames: ['Studio'], chatId: 'new' });
@@ -48,5 +44,25 @@ test.describe('profile switching', () => {
     await expectNoOverlap(capsule, workspace);
     await expectNoOverlap(capsule, selectors.composer(app.page));
     await expect(selectors.localSetupGuide(app.page)).toHaveCount(0);
+    await expect(capsule).toHaveAccessibleName(/^Where agents run, Harness, /);
+
+    await capsule.click();
+    await expect(capsule).toHaveAccessibleName(/^Where agents run, Studio, /);
+  });
+
+  test('a new chat opens the target picker sheet when three or more targets exist', async ({
+    createApp,
+  }) => {
+    const app = await createApp({
+      additionalProfileNames: ['Studio', 'Lab'],
+      chatId: 'new',
+    });
+    const capsule = selectors.newChatProfileSwitcher(app.page);
+    await expectVisible(capsule);
+    await capsule.click();
+    await expectVisible(selectors.profileOption(app.page, 'Harness'));
+    await expectVisible(selectors.profileOption(app.page, 'Studio'));
+    await expectVisible(selectors.profileOption(app.page, 'Lab'));
+    await expectVisible(selectors.profileOption(app.page, 'Add bridge'));
   });
 });
