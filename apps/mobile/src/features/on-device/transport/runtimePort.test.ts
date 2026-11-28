@@ -309,6 +309,53 @@ describe('the local transport over the real on-device runtime', () => {
     ]);
   });
 
+  it('reports warm post-tool prompt progress starting from the KV-cached prefix without resetting to 0%', async () => {
+    const { runtime, activities, createChat, send } = await setup();
+    const threadId = await createChat();
+    mockLlama.holdCompletions = true;
+    mockLlama.emitInitialPromptProgress = true;
+    mockLlama.reply(
+      { toolCalls: [{ name: 'read_file', arguments: { path: 'README.md' } }] },
+      { content: 'It says hello.' },
+    );
+    const sent = send(threadId, 'Read the README');
+    await until(() => mockLlama.completionPending, 'first round completion');
+    await tick();
+    mockLlama.promptProgress(50);
+    await tick();
+    mockLlama.promptProgress(100);
+    await tick();
+    mockLlama.finishCompletion();
+
+    await until(
+      () => mockLlama.executions.length === 2 && mockLlama.completionPending,
+      'second round completion after tool call',
+    );
+    await tick();
+    // Warm round reports progress starting at the reused KV prefix rather than 0%.
+    mockLlama.promptProgress(78);
+    await tick();
+    mockLlama.promptProgress(94);
+    await tick();
+    mockLlama.promptProgress(100);
+    await tick();
+    mockLlama.finishCompletion();
+    await sent;
+    await until(() => runtime.threads.get(threadId).status === 'complete', 'turn completion');
+
+    const seen = activities();
+    const afterTool = seen.slice(seen.indexOf('Reading README.md') + 1);
+    expect(afterTool).not.toContain('Processing prompt · 0%');
+    expect(afterTool).toEqual(
+      expect.arrayContaining([
+        'Processing prompt · 78%',
+        'Processing prompt · 94%',
+        'Generating',
+        'Saving',
+      ]),
+    );
+  });
+
   it('stops a turn while the model loads without recording it, and releases the late context', async () => {
     const { runtime, server, events, activities, createChat, send } = await setup();
     const threadId = await createChat();

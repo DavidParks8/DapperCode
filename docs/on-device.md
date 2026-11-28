@@ -1133,7 +1133,8 @@ model when the composer sends none or a desktop path.
   The loop loads the model before it records the message, so load progress is sent for the turn
   the loop is starting before `RUN_STARTED`; a failed or stopped load stays a rejected send (the
   draft is kept) rather than a run. Phases:
-  `Preparing`, `Loading <model> · N%`, `Processing prompt · N%`, `Generating`, the running tool's
+  `Preparing`, `Loading <model> · N%`, `Processing prompt · N%` (starting from the KV-cached
+  prefix percentage on warm rounds after tool calls), `Generating`, the running tool's
   action (for example
   `Reading README.md`, from `describeLocalTool`), `Stopping`, and `Saving`. The shell shows the
   title (and detail) in the transcript activity row instead of a rotating working phrase; a later
