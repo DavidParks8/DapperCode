@@ -292,6 +292,25 @@
     "recommended": false
   },
   {
+    "id": "qwen35-4b-q4-k-m",
+    "name": "Qwen3.5 4B",
+    "family": "Qwen3.5",
+    "parameters": "4B",
+    "quantization": "Q4_K_M",
+    "sourceUrl": "https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF",
+    "downloadUrl": "https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c/Qwen3.5-4B-Q4_K_M.gguf",
+    "sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
+    "bytes": 3032091584,
+    "license": "Apache-2.0",
+    "contextTokens": 4096,
+    "maxContextTokens": 262144,
+    "kvBytesPerToken": 32768,
+    "workingBytes": 402653184,
+    "stateCacheBytes": 134217728,
+    "minimumDeviceBytes": 8589934592,
+    "recommended": false
+  },
+  {
     "id": "gemma-4-e2b-q4-0",
     "name": "Gemma 4 E2B",
     "family": "Gemma 4",

@@ -533,9 +533,20 @@ appear in the tool transcript and are returned to the model, with no silent offl
 ## Models and memory
 
 The family-first catalog includes **LFM3**, **Bonsai 2**, **Qwen3.5**, and **Gemma 4**, with pinned public GGUF
-variants. Qwen3.5 has 0.8B/2B choices across Q4, Q5, and Q8 formats; Gemma 4 exposes E2B Q4_0/Q8_0.
+variants. Qwen3.5 has 0.8B/2B choices across Q4, Q5, and Q8 formats plus a **4B Q4_K_M**; Gemma 4 exposes E2B Q4_0/Q8_0.
 The original Qwen3 variants remain under **More families**, preserving existing downloads and chats.
 Catalog artifacts are immutable; arbitrary model URLs/imports are not supported.
+
+Qwen3.5 **4B Q4_K_M** uses `ggml-org/Qwen3.5-4B-GGUF` `Qwen3.5-4B-Q4_K_M.gguf`, pinned to revision
+`8d43d974efc48399cb58957ad49c8b26bf5a109c` with publisher SHA-256
+`217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14` and size 3,032,091,584 bytes;
+Apache-2.0. Like the rest of Qwen3.5 it is a hybrid recurrent/full-attention (`qwen35`) model: full
+attention on every fourth of 32 blocks (eight layers), four KV heads, 256-wide FP16 K and V → 32,768
+bytes per token, plus a 128 MiB prompt-state budget and 384 MiB working reserve; ~4.1 GB estimated
+at the 4,096-token minimum context, so admission requires an 8 GiB RAM class. Fresh app headroom
+selects a context up to the native 262,144-token maximum. Vision (`mmproj`), draft-head (`mtp`), and
+BF16 siblings are not offered. The app still applies `enable_thinking`; the catalog does not enable
+reasoning rounds (`thinking` remains LFM3-only).
 
 LFM3 uses Liquid AI's official **1.7B** text GGUFs in **Q4_K_M**, **Q5_K_M**, and **Q8_0**.
 Downloads are pinned to revision `cd0c74c575b5c416f3011b5b4c298077f26ca8c2` with publisher
