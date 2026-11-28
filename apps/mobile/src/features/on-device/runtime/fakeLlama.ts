@@ -48,7 +48,10 @@ export class FakeLlama {
   charactersPerToken = 4;
   holdLoads = false;
   holdCompletions = false;
-  /** Emits synchronous 0% prompt progress when completion starts, mirroring patched llama.rn. */
+  /**
+   * Emits synchronous 0% prompt progress on cold starts (first completion of a context), mirroring
+   * patched llama.rn: warm completions wait for native `loadPrompt()` to report cached progress.
+   */
   emitInitialPromptProgress = false;
   /** Keeps `stopCompletion` pending until `finishStop`, so the stopping phase is observable. */
   holdStops = false;
@@ -179,6 +182,7 @@ export class FakeLlama {
     backend: LocalInferenceBackend,
   ): LocalModelContext {
     let interrupted = false;
+    let completions = 0;
     const context: LocalModelContext = {
       getFormattedChat: async (messages): Promise<FormattedChatResult> => ({
         type: 'jinja',
@@ -201,7 +205,9 @@ export class FakeLlama {
         const emit = (text: string) =>
           callback?.({ token: text, content: text, accumulated_text: text });
         const reportPromptProgress = (percent: number) => onPromptProgress?.(percent);
-        if (this.emitInitialPromptProgress) {
+        const coldStart = completions === 0;
+        completions += 1;
+        if (this.emitInitialPromptProgress && coldStart) {
           reportPromptProgress(0);
         }
         this.tokenCallbacks.push(emit);

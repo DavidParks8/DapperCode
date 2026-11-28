@@ -953,6 +953,30 @@ test('prompt processing progress updates while decoding and clears on completion
   await op1;
   expect(h.session.snapshot()).toMatchObject({ phase: 'ready', promptProgress: null });
 
+  // Warm round after a tool call starts at the KV-cached percentage without resetting to 0%.
+  const warm = deferred<LocalModelReply>();
+  const warmStarted = deferred<void>();
+  let reportWarmPrompt: ((percent: number) => void) | undefined;
+  h.initial.completion.mockImplementationOnce((_params, _onToken, onPromptProgress) => {
+    reportWarmPrompt = onPromptProgress;
+    warmStarted.resolve();
+    return warm.promise;
+  });
+  const opWarm = h.session.generate(messages, [], jest.fn());
+  await warmStarted.promise;
+  const afterWarmStart = h.events.length;
+  reportWarmPrompt?.(78);
+  reportWarmPrompt?.(92);
+  reportWarmPrompt?.(100);
+  expect(h.events.slice(afterWarmStart).map((state) => state.promptProgress)).toEqual([
+    78,
+    92,
+    null,
+  ]);
+  warm.resolve(reply);
+  await opWarm;
+  expect(h.session.snapshot()).toMatchObject({ phase: 'ready', promptProgress: null });
+
   // First token clears promptProgress even if 100% was not sent.
   const second = deferred<LocalModelReply>();
   h.initial.completion.mockImplementationOnce((_params, onToken, onPromptProgress) => {

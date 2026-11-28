@@ -277,11 +277,10 @@ async function exerciseInference() {
     );
     const monotonic = (values: number[]) =>
       values.length >= 2 &&
-      values[0] === 0 &&
       values.at(-1) === 100 &&
       values.every((v, i) => v >= 0 && v <= 100 && (i === 0 || v >= (values[i - 1] ?? 0)));
     check(
-      monotonic(firstPromptProgress),
+      monotonic(firstPromptProgress) && firstPromptProgress[0] === 0,
       'promptProgressCold',
       JSON.stringify({ firstPromptProgress, promptTokens }),
     );
@@ -347,9 +346,18 @@ async function exerciseInference() {
       },
     );
     check(
-      monotonic(secondPromptProgress),
+      monotonic(secondPromptProgress) && (secondPromptProgress[0] ?? 0) > 0,
       'promptProgressWarm',
       JSON.stringify({ secondPromptProgress }),
+    );
+    check(
+      second.timings.prompt_n < promptTokens,
+      'secondRoundReusesKvCache',
+      JSON.stringify({
+        promptTokens,
+        secondRoundPromptTokens: second.timings.prompt_n,
+        secondRoundCachedTokens: second.timings.cache_n,
+      }),
     );
     check(
       second.content.includes('OFFLINE_TOOL_OK'),

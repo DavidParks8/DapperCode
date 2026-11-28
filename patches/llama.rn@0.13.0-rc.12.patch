@@ -26,16 +26,28 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
  
                  bool emitPartial = getPropertyAsBool(params, "emit_partial_completion", false);
  
-@@ -1157,7 +1161,7 @@ namespace rnllama_jsi {
+@@ -1157,7 +1161,19 @@ namespace rnllama_jsi {
                  std::string chat_parser = getPropertyAsString(params, "chat_parser");
                  std::string prefill_text = getPropertyAsString(params, "prefill_text");
  
 -                jsi::Value promise = createPromiseTask(runtime, callInvoker, [runtimePtr = std::shared_ptr<jsi::Runtime>(&runtime, [](jsi::Runtime*){}), contextId, onToken, emitPartial, mediaPaths, chat_format, reasoning_format, generation_prompt, chat_parser, prefill_text, callInvoker]() -> PromiseResultGenerator {
-+                jsi::Value promise = createPromiseTask(runtime, callInvoker, [runtimePtr = std::shared_ptr<jsi::Runtime>(&runtime, [](jsi::Runtime*){}), contextId, onToken, onPromptProgress, emitPartial, mediaPaths, chat_format, reasoning_format, generation_prompt, chat_parser, prefill_text, callInvoker]() -> PromiseResultGenerator {
++                const bool canPrefillHint =
++                    ctx->model != nullptr &&
++                    ctx->completion != nullptr &&
++                    !llama_model_has_encoder(ctx->model) &&
++                    !ctx->completion->shouldUseMTP() &&
++                    !ctx->isVocoderEnabled();
++                const bool emitInitialZero =
++                    onPromptProgress != nullptr &&
++                    canPrefillHint &&
++                    mediaPaths.empty() &&
++                    ctx->completion->embd.empty();
++
++                jsi::Value promise = createPromiseTask(runtime, callInvoker, [runtimePtr = std::shared_ptr<jsi::Runtime>(&runtime, [](jsi::Runtime*){}), contextId, onToken, onPromptProgress, emitInitialZero, emitPartial, mediaPaths, chat_format, reasoning_format, generation_prompt, chat_parser, prefill_text, callInvoker]() -> PromiseResultGenerator {
                      auto ctx = getContextOrThrow(contextId);
                      auto claim = ContextClaim::adopt(ctx);
  
-@@ -1192,6 +1196,107 @@ namespace rnllama_jsi {
+@@ -1192,6 +1208,155 @@ namespace rnllama_jsi {
                              throw std::runtime_error("Context is full");
                          }
  
@@ -44,11 +56,61 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                            ctx->completion->has_next_token = false;
 +                        }
 +
++                        const bool canPrefill =
++                            ctx->model != nullptr &&
++                            !llama_model_has_encoder(ctx->model) &&
++                            !ctx->completion->shouldUseMTP() &&
++                            !ctx->isVocoderEnabled();
++
++                        // On warm rounds of recurrent/hybrid/SWA models, loadPrompt() only
++                        // snapshots start_past and leaves boundary_ckpts empty. Laying a
++                        // checkpoint at the newest message boundary in the uncached suffix
++                        // lets later tool rounds and turns recover right after the tool
++                        // output instead of rolling back and reprocessing it from scratch.
++                        if (canPrefill &&
++                            ctx->completion->has_next_token &&
++                            !ctx->completion->is_interrupted &&
++                            ctx->completion->n_past > 0 &&
++                            (size_t) ctx->completion->n_past < ctx->completion->embd.size()) {
++                            auto& c = *ctx->completion;
++                            const llama_pos start_past = c.n_past;
++                            const size_t total = c.embd.size();
++                            if (c.state_cache_enabled &&
++                                c.state_cache_capture_allowed &&
++                                (total - (size_t) start_past) >= (size_t) c.state_ckpt_min_gap) {
++                                const llama_pos min_pos = c.boundary_ckpts.empty()
++                                    ? start_past
++                                    : std::max(start_past, c.boundary_ckpts.back());
++                                auto pick_boundary = [&](llama_pos min_gap) -> llama_pos {
++                                    const auto boundaries = c.computeMessageBoundaries(c.embd, min_gap);
++                                    for (auto it = boundaries.rbegin(); it != boundaries.rend(); ++it) {
++                                        if (*it > min_pos && (size_t) *it < total) {
++                                            return *it;
++                                        }
++                                    }
++                                    return -1;
++                                };
++                                llama_pos warm_ckpt = pick_boundary(c.state_ckpt_min_gap);
++                                if (warm_ckpt < 0) {
++                                    warm_ckpt = pick_boundary(1);
++                                }
++                                if (warm_ckpt > 0) {
++                                    c.boundary_ckpts.push_back(warm_ckpt);
++                                    std::sort(c.boundary_ckpts.begin(), c.boundary_ckpts.end());
++                                    c.boundary_ckpts.erase(
++                                        std::unique(c.boundary_ckpts.begin(), c.boundary_ckpts.end()),
++                                        c.boundary_ckpts.end());
++                                    c.prompt_checkpoint_pending = true;
++                                }
++                            }
++                        }
++
 +                        if (onPromptProgress &&
++                            canPrefill &&
 +                            ctx->completion->has_next_token &&
 +                            !ctx->completion->is_interrupted) {
 +                            auto& c = *ctx->completion;
-+                            int last_percent = 0;
++                            int last_percent = emitInitialZero ? 0 : -1;
 +                            auto emit_prompt_progress = [&](int percent) {
 +                                const int clamped = std::clamp(percent, 0, 100);
 +                                if (clamped == last_percent) {
@@ -67,15 +129,9 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                                }
 +                            };
 +
-+                            const bool canPrefill =
-+                                ctx->model != nullptr &&
-+                                !llama_model_has_encoder(ctx->model) &&
-+                                !c.shouldUseMTP() &&
-+                                !ctx->isVocoderEnabled();
-+                            if (canPrefill && c.n_past >= 0 && (size_t) c.n_past < c.embd.size()) {
++                            if (c.n_past >= 0 && (size_t) c.n_past < c.embd.size()) {
 +                                const llama_pos start_past = c.n_past;
 +                                const size_t total = c.embd.size();
-+                                const size_t total_to_eval = total - (size_t) start_past;
 +                                const llama_pos prefill_interval =
 +                                    (c.state_cache_enabled && c.prompt_checkpoint_pending && c.boundary_ckpts.empty())
 +                                        ? (llama_pos) c.state_ckpt_prefill_interval
@@ -86,6 +142,10 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                                        ? std::min(ctx->params.n_batch, ctx->params.n_ubatch)
 +                                        : ctx->params.n_batch
 +                                );
++
++                                // Report the KV-cached prefix position before decoding so warm rounds
++                                // show reused context instead of restarting from 0%.
++                                emit_prompt_progress((int) (((size_t) start_past * 100) / total));
 +
 +                                while ((size_t) c.n_past < total && !c.is_interrupted) {
 +                                    llama_pos decode_to = (llama_pos) total;
@@ -125,7 +185,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                                               c.n_past % prefill_interval == 0) {
 +                                        c.captureStateCheckpoint();
 +                                    }
-+                                    const int percent = (int) (((size_t) (c.n_past - start_past) * 100) / total_to_eval);
++                                    const int percent = (int) (((size_t) c.n_past * 100) / total);
 +                                    emit_prompt_progress(percent);
 +                                }
 +                            }
@@ -133,7 +193,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                                c.embd.resize(std::max<llama_pos>(0, c.n_past));
 +                                c.has_next_token = false;
 +                            } else if (c.has_next_token) {
-+                                if (canPrefill && c.prompt_checkpoint_pending && c.n_past >= (llama_pos) c.num_prompt_tokens) {
++                                if (c.prompt_checkpoint_pending && c.n_past >= (llama_pos) c.num_prompt_tokens) {
 +                                    c.prompt_checkpoint_pending = false;
 +                                }
 +                                emit_prompt_progress(100);
@@ -143,6 +203,23 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
                          size_t sent_count = 0;
  
                          while (ctx->completion->has_next_token && !ctx->completion->is_interrupted) {
+@@ -1272,6 +1437,16 @@ namespace rnllama_jsi {
+                     };
+                 }, contextId);
+                 claim.detach();
++                if (emitInitialZero) {
++                    try {
++                        onPromptProgress->call(runtime, jsi::Value(0.0));
++                    } catch (...) {
++                        if (ctx->completion != nullptr) {
++                            ctx->completion->is_interrupted = true;
++                        }
++                        throw;
++                    }
++                }
+                 return promise;
+             }
+         );
 diff --git a/lib/commonjs/index.js b/lib/commonjs/index.js
 index d5f93b61454062ce81a56c6fef82db4b5d0b9861..4a648be26283877bc487c7375ac3b96a5918d6fb 100644
 --- a/lib/commonjs/index.js
@@ -156,14 +233,11 @@ index d5f93b61454062ce81a56c6fef82db4b5d0b9861..4a648be26283877bc487c7375ac3b96a
      const {
        speaker,
        ...rest
-@@ -558,7 +558,10 @@ class LlamaContext {
+@@ -558,7 +558,7 @@ class LlamaContext {
      const {
        llamaCompletion
      } = getJsi();
 -    return llamaCompletion(this.id, nativeParams, callback);
-+    if (onPromptProgress && llamaCompletion.length >= 4) {
-+      onPromptProgress(0);
-+    }
 +    return llamaCompletion(this.id, nativeParams, callback, onPromptProgress);
    }
    stopCompletion() {
@@ -181,14 +255,11 @@ index c4aaa5e530e2f7196b941281668eed950dfc9bc6..8fb0382a93b87927d4b8f5ff94da3fa1
      const {
        speaker,
        ...rest
-@@ -543,7 +543,10 @@ export class LlamaContext {
+@@ -543,7 +543,7 @@ export class LlamaContext {
      const {
        llamaCompletion
      } = getJsi();
 -    return llamaCompletion(this.id, nativeParams, callback);
-+    if (onPromptProgress && llamaCompletion.length >= 4) {
-+      onPromptProgress(0);
-+    }
 +    return llamaCompletion(this.id, nativeParams, callback, onPromptProgress);
    }
    stopCompletion() {
@@ -231,14 +302,11 @@ index c49adbcb005776cad5e2ccb05ed2921a3e5ca7e4..689fa7a8e5c961f70bc662dd4aee0d52
    ): Promise<NativeCompletionResult> {
      const { speaker, ...rest } = params
      const nativeParams: NativeCompletionRequestParams & {
-@@ -1001,7 +1002,10 @@ export class LlamaContext {
+@@ -1001,7 +1002,7 @@ export class LlamaContext {
        throw new Error('Prompt is required')
  
      const { llamaCompletion } = getJsi()
 -    return llamaCompletion(this.id, nativeParams, callback)
-+    if (onPromptProgress && llamaCompletion.length >= 4) {
-+      onPromptProgress(0)
-+    }
 +    return llamaCompletion(this.id, nativeParams, callback, onPromptProgress)
    }
  
