@@ -29,7 +29,9 @@ import {
   activeProfileIdAtom,
   activeProfileIsLocalAtom,
   apiClientAtom,
+  bridgeClientEntriesAtom,
   bridgeConnectedAtom,
+  bridgeConnectedByProfileAtom,
   wsClientAtom,
 } from '@shell/state/bridge/atoms';
 import {
@@ -57,6 +59,7 @@ export function useAppBridgeLifecycle(): void {
   const store = useStore();
   const ws = useAtomValue(wsClientAtom);
   const api = useAtomValue(apiClientAtom);
+  const bridgeEntries = useAtomValue(bridgeClientEntriesAtom);
   const pathname = usePathname();
   const isOnboarding = pathname === '/onboarding' || pathname.endsWith('/connection');
   const isWorkspacePicker = pathname.endsWith('/workspace-picker');
@@ -75,103 +78,155 @@ export function useAppBridgeLifecycle(): void {
   }
   const persistScheduler = persistSchedulerRef.current;
 
+  // Keep every paired bridge connected (even while viewing an on-device chat or another bridge) so
+  // the unified drawer stays live and switching back is instant.
   useEffect(() => {
-    if (!ws) {
-      store.set(bridgeConnectedAtom, false);
-      return;
+    const cleanups: Array<() => void> = [];
+    const initial: Record<string, boolean> = {};
+    for (const entry of bridgeEntries) {
+      initial[entry.profile.id] = entry.ws.isConnected;
+      if (supportsNativePushPresence(Platform.OS)) {
+        cleanups.push(bindPushForegroundPresence(entry.ws));
+      }
+      cleanups.push(bindAppWebSocketLifecycle(entry.ws));
+      cleanups.push(
+        entry.ws.onStatus((connected) => {
+          store.set(bridgeConnectedByProfileAtom, (current) =>
+            current[entry.profile.id] === connected
+              ? current
+              : { ...current, [entry.profile.id]: connected },
+          );
+        }),
+      );
     }
-    if (localProfile) {
-      return;
-    }
-
-    const unbindPresence = supportsNativePushPresence(Platform.OS)
-      ? bindPushForegroundPresence(ws)
-      : () => {};
-    const unbindWebSocket = bindAppWebSocketLifecycle(ws);
+    store.set(bridgeConnectedByProfileAtom, initial);
     return () => {
-      unbindPresence();
-      unbindWebSocket();
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
     };
-  }, [localProfile, store, ws]);
+  }, [bridgeEntries, store]);
 
+  // Sync approval policy across every paired bridge plus the local runtime when active.
   useEffect(() => {
-    if (!api || !ws || !activeProfileId || !settingsLoaded || isOnboarding) {
+    if (!settingsLoaded || isOnboarding) {
       return;
     }
-    let cancelled = false;
-    let inFlight = false;
-    let rerun = false;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    let retryDelay = 1000;
-
-    const attempt = () => {
-      if (cancelled || !ws.isConnected) {
-        return;
-      }
-      if (inFlight) {
-        rerun = true;
-        return;
-      }
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      inFlight = true;
-      const attemptedMode = store.get(approvalModeAtom);
-      void api
-        .setApprovalPolicy(toApprovalPolicyForMode(attemptedMode))
-        .then(() => {
-          retryDelay = 1000;
-        })
-        .catch(() => {
-          if (!cancelled) {
-            retryTimer = setTimeout(attempt, retryDelay);
-            retryDelay = Math.min(retryDelay * 2, 30_000);
-          }
-        })
-        .finally(() => {
-          inFlight = false;
-          const modeChanged = store.get(approvalModeAtom) !== attemptedMode;
-          if (!cancelled && ws.isConnected && (rerun || modeChanged)) {
-            rerun = false;
-            if (retryTimer) {
-              clearTimeout(retryTimer);
-              retryTimer = null;
-            }
-            void Promise.resolve().then(attempt);
-          }
-        });
-    };
-
-    const unsubscribePolicySyncRequests = store.sub(approvalPolicySyncRevisionAtom, attempt);
-    if (ws.isConnected) {
-      attempt();
+    const targets = [
+      ...bridgeEntries.map((entry) => ({
+        profileId: entry.profile.id,
+        api: entry.api,
+        ws: entry.ws,
+      })),
+      ...(localProfile && api && ws && activeProfileId
+        ? [{ profileId: activeProfileId, api, ws }]
+        : []),
+    ];
+    if (targets.length === 0) {
+      return;
     }
-    const unsubscribe = ws.onStatus((connected) => {
-      if (connected) {
+
+    const cleanups = targets.map((target) => {
+      let cancelled = false;
+      let inFlight = false;
+      let rerun = false;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      let retryDelay = 1000;
+
+      const attempt = () => {
+        if (cancelled || !target.ws.isConnected) {
+          return;
+        }
+        if (inFlight) {
+          rerun = true;
+          return;
+        }
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        inFlight = true;
+        const attemptedMode = store.get(approvalModeAtom);
+        void target.api
+          .setApprovalPolicy(toApprovalPolicyForMode(attemptedMode))
+          .then(() => {
+            retryDelay = 1000;
+          })
+          .catch(() => {
+            if (!cancelled) {
+              retryTimer = setTimeout(attempt, retryDelay);
+              retryDelay = Math.min(retryDelay * 2, 30_000);
+            }
+          })
+          .finally(() => {
+            inFlight = false;
+            const modeChanged = store.get(approvalModeAtom) !== attemptedMode;
+            if (!cancelled && target.ws.isConnected && (rerun || modeChanged)) {
+              rerun = false;
+              if (retryTimer) {
+                clearTimeout(retryTimer);
+                retryTimer = null;
+              }
+              void Promise.resolve().then(attempt);
+            }
+          });
+      };
+
+      const unsubscribePolicySyncRequests = store.sub(approvalPolicySyncRevisionAtom, attempt);
+      if (target.ws.isConnected) {
         attempt();
       }
+      const unsubscribe = target.ws.onStatus((connected) => {
+        if (connected) {
+          attempt();
+        }
+      });
+      return () => {
+        cancelled = true;
+        unsubscribe();
+        unsubscribePolicySyncRequests();
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+        }
+      };
     });
+
     return () => {
-      cancelled = true;
-      unsubscribe();
-      unsubscribePolicySyncRequests();
-      if (retryTimer) {
-        clearTimeout(retryTimer);
+      for (const cleanup of cleanups) {
+        cleanup();
       }
     };
-  }, [activeProfileId, api, isOnboarding, settingsLoaded, store, ws]);
+  }, [activeProfileId, api, bridgeEntries, isOnboarding, localProfile, settingsLoaded, store, ws]);
 
+  // Revalidate capabilities for every paired bridge plus the active local transport.
   useEffect(() => {
-    if (!api || !ws || !activeProfileId) {
-      return;
+    const cleanups: Array<() => void> = [];
+    for (const entry of bridgeEntries) {
+      cleanups.push(
+        bindBridgeCapabilitiesRevalidation(entry.ws, () => {
+          void store.set(revalidateBridgeCapabilitiesAtom, {
+            profileId: entry.profile.id,
+            ttlMs: BRIDGE_CAPABILITIES_TTL_MS,
+          });
+        }),
+      );
     }
-    return bindBridgeCapabilitiesRevalidation(ws, () => {
-      void store.set(revalidateBridgeCapabilitiesAtom, {
-        ttlMs: BRIDGE_CAPABILITIES_TTL_MS,
-      });
-    });
-  }, [activeProfileId, api, store, ws]);
+    if (localProfile && api && ws && activeProfileId) {
+      cleanups.push(
+        bindBridgeCapabilitiesRevalidation(ws, () => {
+          void store.set(revalidateBridgeCapabilitiesAtom, {
+            profileId: activeProfileId,
+            ttlMs: BRIDGE_CAPABILITIES_TTL_MS,
+          });
+        }),
+      );
+    }
+    return () => {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+    };
+  }, [activeProfileId, api, bridgeEntries, localProfile, store, ws]);
 
   useEffect(() => {
     if (!api || !ws || !activeProfileId || !isWorkspacePicker) {
@@ -196,49 +251,57 @@ export function useAppBridgeLifecycle(): void {
     });
   }, [store, ws]);
 
+  // Sync push registration for every paired bridge profile (local has no push).
   useEffect(() => {
-    if (!api || !ws || !activeProfileId || isOnboarding || localProfile) {
+    if (isOnboarding || bridgeEntries.length === 0) {
       return;
     }
-    let cancelled = false;
-    let inFlight = false;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    let retryDelay = 1000;
-    const attempt = () => {
-      if (cancelled || inFlight || !ws.isConnected) {
-        return;
-      }
-      inFlight = true;
-      void syncPushRegistration(api, store, activeProfileId)
-        .then(() => {
-          retryDelay = 1000;
-        })
-        .catch(() => {
-          if (!cancelled) {
-            retryTimer = setTimeout(attempt, retryDelay);
-            retryDelay = Math.min(retryDelay * 2, 30_000);
-          }
-        })
-        .finally(() => {
-          inFlight = false;
-        });
-    };
-    if (ws.isConnected) {
-      attempt();
-    }
-    const unsubscribe = ws.onStatus((connected) => {
-      if (connected) {
+    const cleanups = bridgeEntries.map((entry) => {
+      let cancelled = false;
+      let inFlight = false;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      let retryDelay = 1000;
+      const attempt = () => {
+        if (cancelled || inFlight || !entry.ws.isConnected) {
+          return;
+        }
+        inFlight = true;
+        void syncPushRegistration(entry.api, store, entry.profile.id)
+          .then(() => {
+            retryDelay = 1000;
+          })
+          .catch(() => {
+            if (!cancelled) {
+              retryTimer = setTimeout(attempt, retryDelay);
+              retryDelay = Math.min(retryDelay * 2, 30_000);
+            }
+          })
+          .finally(() => {
+            inFlight = false;
+          });
+      };
+      if (entry.ws.isConnected) {
         attempt();
       }
+      const unsubscribe = entry.ws.onStatus((connected) => {
+        if (connected) {
+          attempt();
+        }
+      });
+      return () => {
+        cancelled = true;
+        unsubscribe();
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+        }
+      };
     });
     return () => {
-      cancelled = true;
-      unsubscribe();
-      if (retryTimer) {
-        clearTimeout(retryTimer);
+      for (const cleanup of cleanups) {
+        cleanup();
       }
     };
-  }, [activeProfileId, api, isOnboarding, localProfile, store, ws]);
+  }, [bridgeEntries, isOnboarding, store]);
 
   useEffect(() => {
     if (!api || !ws || isOnboarding) {

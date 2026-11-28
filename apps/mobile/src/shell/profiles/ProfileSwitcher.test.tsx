@@ -123,13 +123,13 @@ async function render(store: ReturnType<typeof storeWith>) {
 const MODEL = 'qwen3-1.7b-q4-k-m';
 
 describe('profile switching', () => {
-  it('switches a bridge chat to On this iPhone, guides setup, and switches back', async () => {
+  it('switches a bridge chat to On this iPhone in one tap, guides setup, and switches back', async () => {
     const store = storeWith(true);
     const result = await render(store);
     expect(screen.getByText('New chat in profile-1')).toBeTruthy();
 
-    // New chat names where it runs and lists every profile with its state.
-    await fireEvent.press(screen.getByTestId('new-chat-profile-switcher'));
+    // Long press still opens the full sheet with live status and "Add bridge".
+    await fireEvent(screen.getByTestId('new-chat-profile-switcher'), 'longPress');
     expect(screen.getByLabelText('Desk').props['accessibilityHint']).toBe('Connected · desk.test');
     expect(screen.getByLabelText('On this iPhone').props['accessibilityHint']).toBe(
       'Private offline models',
@@ -220,9 +220,8 @@ describe('profile switching', () => {
     await act(() => fake.update({ threadMessages: [0, 2] }));
     expect(screen.queryByTestId('local-setup-guide')).toBeNull();
 
-    // The drawer switches back in two taps.
-    await fireEvent.press(screen.getByTestId('drawer-profile-switcher'));
-    await fireEvent.press(screen.getByLabelText('Desk'));
+    // With one bridge and On this iPhone, a single tap on the new-chat capsule flips straight back.
+    await fireEvent.press(screen.getByTestId('new-chat-profile-switcher'));
     await waitFor(() => {
       expect(store.get(activeProfileIdAtom)).toBe('profile-1');
     });
@@ -247,7 +246,6 @@ describe('profile switching', () => {
       store.set(localTransportAtom, transport);
     });
     await fireEvent.press(screen.getByTestId('new-chat-profile-switcher'));
-    await fireEvent.press(screen.getByLabelText('On this iPhone'));
     await waitFor(() => {
       expect(screen.getByText('New chat in on-device')).toBeTruthy();
     });
@@ -283,7 +281,6 @@ describe('profile switching', () => {
       store.set(localTransportAtom, transport);
     });
     await fireEvent.press(screen.getByTestId('new-chat-profile-switcher'));
-    await fireEvent.press(screen.getByLabelText('On this iPhone'));
     await waitFor(() => {
       expect(screen.getByTestId('local-setup-guide')).toBeTruthy();
     });

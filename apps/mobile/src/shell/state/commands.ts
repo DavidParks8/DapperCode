@@ -9,6 +9,8 @@ import type { Chat } from '@bridge/types/types';
 export interface MainScreenCommands {
   openChat: (id: string, optimisticChat?: Chat | null) => void;
   startNewChat: () => void;
+  /** Reads and clears an unsent new-chat draft when switching inference targets before sending. */
+  takeNewChatDraft?: () => string | null;
 }
 
 export const mainScreenCommandsAtom = atom<MainScreenCommands | null>(null);

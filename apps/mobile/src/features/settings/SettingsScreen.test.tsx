@@ -441,8 +441,33 @@ describe('SettingsScreen behavior', () => {
     const { tree } = await renderSettings();
     const root = tree.root as Queryable;
     expect(hasText(root, 'Agents are installed and registered on the desktop host.')).toBe(true);
-    expect(hasText(root, 'Switching profiles opens a new chat there.')).toBe(true);
+    expect(hasText(root, 'Sessions from every paired bridge appear in one list.')).toBe(true);
     expect(hasText(root, 'On this iPhone')).toBe(false);
+    act(() => tree.unmount());
+  });
+
+  it('keeps On this iPhone settings accessible while viewing Settings from a bridge profile', async () => {
+    const store = createSettingsStore({ activeProfileId: 'profile-1' });
+    store.set(localProfileAvailableAtom, true);
+    const fake = createFakeSetupRuntime({
+      modelId: 'qwen3-1.7b-q4-k-m',
+      workspaceId: null,
+      workspaces: [],
+      downloadPhase: 'ready',
+    });
+    store.set(localRuntimeAtom, fake.runtime);
+    const { tree } = await renderSettings({ store });
+    const root = tree.root as Queryable;
+
+    const modelsRow = root.findAll(
+      (node) =>
+        typeof node.props['accessibilityLabel'] === 'string' &&
+        node.props['accessibilityLabel'].startsWith('Models, ') &&
+        typeof node.props['onPress'] === 'function',
+    )[0];
+    expect(modelsRow).toBeDefined();
+    await press(requireTestValue(modelsRow, 'models row'));
+    expect(router.push).toHaveBeenCalledWith(routes.settingsModels('profile-1'));
     act(() => tree.unmount());
   });
 

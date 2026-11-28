@@ -4,7 +4,8 @@ import { router } from 'expo-router';
 import type { Chat } from '@bridge/types/types';
 import { routes } from '@shell/navigation/routes';
 import { pendingBrowserTargetUrlAtom } from '../../features/browser/state/browser';
-import { activeProfileIdAtom } from '@shell/state/bridge/atoms';
+import { bridgeProfilesAtom } from '@shell/state/appState/atoms';
+import { activeProfileIdAtom, activeProfileIsLocalAtom } from '@shell/state/bridge/atoms';
 import {
   activeChatAtom,
   gitChatAtom,
@@ -13,6 +14,8 @@ import {
   newChatRoutePendingAtom,
   pendingMainChatIdAtom,
   pendingMainChatSnapshotAtom,
+  pendingNewChatDraftAtom,
+  pendingProfileNavigationTargetAtom,
   selectedChatIdAtom,
 } from '@shell/state/chat/atoms';
 import {
@@ -34,6 +37,16 @@ function activeChatId(get: Getter): string {
   return get(activeChatAtom)?.id ?? get(selectedChatIdAtom) ?? 'new';
 }
 
+export type SelectChatTarget = string | { profileId: string; chatId: string };
+
+function resolveBridgeProfileId(get: Getter): string | null {
+  const active = activeProfileId(get);
+  if (active && !get(activeProfileIsLocalAtom)) {
+    return active;
+  }
+  return get(bridgeProfilesAtom)[0]?.id ?? null;
+}
+
 export const navigateAtom = atom(null, (get, set, screen: DrawerScreen): void => {
   const profileId = activeProfileId(get);
   if (!profileId) {
@@ -45,9 +58,15 @@ export const navigateAtom = atom(null, (get, set, screen: DrawerScreen): void =>
   }
   set(closeDrawerAtom);
   switch (screen) {
-    case 'Browser':
-      navigateRoot(routes.browser(profileId));
+    case 'Browser': {
+      const targetProfileId = resolveBridgeProfileId(get) ?? profileId;
+      if (targetProfileId !== profileId) {
+        replaceRoot(routes.browser(targetProfileId));
+      } else {
+        navigateRoot(routes.browser(profileId));
+      }
       break;
+    }
     case 'Settings':
       navigateRoot(routes.settings(profileId));
       break;
@@ -58,20 +77,28 @@ export const navigateAtom = atom(null, (get, set, screen: DrawerScreen): void =>
   }
 });
 
-export const selectChatAtom = atom(null, (get, set, id: string): void => {
-  const profileId = activeProfileId(get);
-  if (!profileId) {
+export const selectChatAtom = atom(null, (get, set, target: SelectChatTarget): void => {
+  const currentProfileId = activeProfileId(get);
+  const targetProfileId = typeof target === 'string' ? currentProfileId : target.profileId;
+  const id = typeof target === 'string' ? target : target.chatId;
+  if (!targetProfileId) {
     replaceRoot(routes.onboarding);
     return;
   }
-  const currentChatId = get(activeChatAtom)?.id ?? get(selectedChatIdAtom);
+  set(pendingNewChatDraftAtom, null);
   set(closeDrawerAtom);
+  if (targetProfileId !== currentProfileId) {
+    set(pendingProfileNavigationTargetAtom, { profileId: targetProfileId, chatId: id });
+    replaceRoot(routes.chat(targetProfileId, id));
+    return;
+  }
+  const currentChatId = get(activeChatAtom)?.id ?? get(selectedChatIdAtom);
   if (currentChatId === id) {
-    navigateRoot(routes.chat(profileId, id));
+    navigateRoot(routes.chat(targetProfileId, id));
     return;
   }
   set(openChatWithTransitionAtom, id);
-  navigateRoot(routes.chat(profileId, id));
+  navigateRoot(routes.chat(targetProfileId, id));
 });
 
 export const startNewChatAtom = atom(
@@ -145,8 +172,8 @@ export const openBrowserAtom = atom(
  * connection screen on top while forcing Settings' `index` to load beneath it, so cancelling
  * always lands back on Settings and the screen the drawer was opened from is left untouched.
  */
-export const openBridgeConnectionAtom = atom(null, (get, set): void => {
-  const profileId = activeProfileId(get);
+export const openBridgeConnectionAtom = atom(null, (get, set, targetProfileId?: string): void => {
+  const profileId = targetProfileId ?? resolveBridgeProfileId(get) ?? activeProfileId(get);
   if (!profileId) {
     replaceRoot(routes.onboarding);
     return;

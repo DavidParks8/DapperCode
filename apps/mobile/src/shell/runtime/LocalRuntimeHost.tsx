@@ -9,7 +9,11 @@ import {
 } from '../../features/on-device/runtime/OnDeviceProvider';
 import { createRuntimeAgentPort } from '../../features/on-device/transport/runtimePort';
 import { LocalBridgeServer } from '../../features/on-device/transport/server';
-import { activeProfileIsLocalAtom, localProfileAvailableAtom } from '@shell/state/bridge/atoms';
+import {
+  activeProfileIdAtom,
+  activeProfileIsLocalAtom,
+  localProfileAvailableAtom,
+} from '@shell/state/bridge/atoms';
 import { localDefaultStartCwdAtom } from '@shell/state/appState/settings';
 import {
   localAgentPresenceAtom,
@@ -28,25 +32,25 @@ import { importLegacyLocalDrafts } from './localDraftImport';
 import { LocalRuntimeRecovery } from './LocalRuntimeRecovery';
 
 /**
- * Owns the single on-device runtime for the whole app. It exists only while the local profile is
- * open and disposes the runtime — stopping runs, unloading the model, pausing downloads, cancelling
- * sign-in — as soon as it closes.
- *
- * While the runtime starts, the profile route shows its loading state; if it fails to start, the
- * recovery page covers the shell. Once ready the host renders nothing and only publishes the
- * runtime and its transport.
+ * Owns the single on-device runtime for the whole app. It stays alive whenever any profile is open
+ * so on-device sessions remain in the unified drawer, Settings can manage models/skills from any
+ * chat, and in-flight local runs survive viewing a bridge chat. Startup/recovery UI only covers
+ * the screen while the local profile itself is active.
  */
 export function LocalRuntimeHost() {
   const available = useAtomValue(localProfileAvailableAtom);
+  const activeProfileId = useAtomValue(activeProfileIdAtom);
   const localProfile = useAtomValue(activeProfileIsLocalAtom);
   const pathname = usePathname();
-  // Onboarding never shows local runtime pages, even while a local selection is being closed.
-  if (!available || !localProfile || pathname === '/onboarding') {
+  // Onboarding and closed-profile states never start or show local runtime pages.
+  if (!available || !activeProfileId || pathname === '/onboarding') {
     return null;
   }
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="box-none" testID="local-runtime-host">
-      <OnDeviceProvider fallback={(startup) => <LocalRuntimeRecovery {...startup} />}>
+      <OnDeviceProvider
+        fallback={(startup) => (localProfile ? <LocalRuntimeRecovery {...startup} /> : null)}
+      >
         <LocalTransportBinder />
         <LocalPresencePublisher />
         <LocalIssueAnnouncer />

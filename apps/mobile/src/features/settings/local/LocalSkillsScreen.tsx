@@ -1,4 +1,4 @@
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useState } from 'react';
 
 import { useOnDeviceSelector } from '../../on-device/runtime/OnDeviceProvider';
@@ -62,6 +62,7 @@ export function skillsSummary(listing: LocalSkillListing): string {
  */
 export function LocalSkillsScreen() {
   const router = useRouter();
+  const { profileId = LOCAL_PROFILE_ID } = useLocalSearchParams<{ profileId?: string }>();
   const runtime = useLocalRuntime();
   const [workspaceId, chooseWorkspace] = useSkillWorkspace();
   const { listing, error, reload } = useSkillListing(workspaceId);
@@ -117,7 +118,7 @@ export function LocalSkillsScreen() {
             accessibilityLabel: `${skill.id} details`,
             icon: 'information-circle-outline',
             testID: `settings-local-skill-details-${skill.id}`,
-            onPress: () => router.push(routes.settingsSkill(LOCAL_PROFILE_ID, skill.id, id)),
+            onPress: () => router.push(routes.settingsSkill(profileId, skill.id, id)),
           },
           ...(skill.sourceKind === 'personal'
             ? [
@@ -206,7 +207,7 @@ export function LocalSkillsScreen() {
             <SettingsButtonRow
               label="Add personal skill"
               testID="settings-local-skill-add"
-              onPress={() => router.push(routes.settingsSkillImport(LOCAL_PROFILE_ID, workspaceId))}
+              onPress={() => router.push(routes.settingsSkillImport(profileId, workspaceId))}
             />
           </SettingsGroup>
           <Diagnostics
@@ -228,12 +229,12 @@ export function LocalSkillsScreen() {
           label="Permission rules"
           value={ruleCount === 0 ? 'None' : String(ruleCount)}
           accessory="chevron"
-          onPress={() => router.push(routes.settingsSkillRules(LOCAL_PROFILE_ID))}
+          onPress={() => router.push(routes.settingsSkillRules(profileId))}
         />
         <SettingsRow
           label="Catalogs"
           accessory="chevron"
-          onPress={() => router.push(routes.settingsSkillCatalogs(LOCAL_PROFILE_ID, workspaceId))}
+          onPress={() => router.push(routes.settingsSkillCatalogs(profileId, workspaceId))}
         />
       </SettingsGroup>
       {permissions.sheet}

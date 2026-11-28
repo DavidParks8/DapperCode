@@ -17,14 +17,17 @@ import {
   createDrawerContentStyles,
   type DrawerContentStyles,
 } from '@shell/navigation/drawerContentStyles';
-import { formatCompactCount } from '@shell/navigation/drawerContentHelpers';
+import {
+  bridgeFooterStatus,
+  formatCompactCount,
+  localFooterStatus,
+} from '@shell/navigation/drawerContentHelpers';
 import type { DrawerScreen } from '@shell/navigation/drawerContentTypes';
 import { useDrawerContentAtoms } from '@shell/navigation/drawerContentViewContext';
 import { DrawerChatList } from '@shell/navigation/DrawerChatList';
 import { DrawerToolbar } from '@shell/navigation/DrawerToolbar';
-import { DrawerProfileRow } from '@shell/profiles/ProfileSwitcher';
 import { activeProfileFeaturesAtom, activeProfileIsLocalAtom } from '@shell/state/bridge/atoms';
-import { localAgentPresenceAtom, type LocalAgentPresence } from '@shell/state/local/atoms';
+import { localAgentPresenceAtom } from '@shell/state/local/atoms';
 import {
   formatBulkDeleteLabel,
   formatSelectionSummary,
@@ -136,28 +139,6 @@ const DrawerSelectionToolbar = memo(function DrawerSelectionToolbar({
   );
 });
 
-/** The local agent's own state (model loading, ready, needs a model) instead of a socket state. */
-function localFooterStatus(
-  presence: LocalAgentPresence | null,
-  sessions: string,
-  styles: DrawerContentStyles,
-) {
-  const meta = presence?.status.label ?? sessions;
-  const dots: Record<LocalAgentPresence['status']['kind'], object> = {
-    ready: styles.connectionDotConnected,
-    busy: styles.connectionDotBusy,
-    attention: styles.connectionDotDisconnected,
-    error: styles.connectionDotError,
-  };
-  return {
-    title: 'On this iPhone',
-    meta,
-    label: `On this iPhone, ${meta}. Open settings`,
-    hint: 'Opens Settings for models, workspaces, and profiles.',
-    dot: dots[presence?.status.kind ?? 'ready'],
-  };
-}
-
 interface DrawerFooterProps extends DrawerVisualProps {
   handleNavigate: (screen: DrawerScreen) => void;
   handleOpenConnection: () => void;
@@ -171,28 +152,23 @@ const DrawerFooter = memo(function DrawerFooter({
   inlineToolbar,
 }: DrawerFooterProps) {
   const atoms = useDrawerContentAtoms();
-  const { totalChatCount, wsConnected } = useAtomValue(atoms.footerStateAtom);
+  const { bridgeCount, connectedBridgeCount, totalChatCount } = useAtomValue(atoms.footerStateAtom);
   const localProfile = useAtomValue(activeProfileIsLocalAtom);
   const localPresence = useAtomValue(localAgentPresenceAtom);
   const { browserPreview } = useAtomValue(activeProfileFeaturesAtom);
   const sessions = `${formatCompactCount(totalChatCount)} sessions`;
-  const status = localProfile
-    ? {
-        ...localFooterStatus(localPresence, sessions, styles),
-        onPress: () => handleNavigate('Settings'),
-      }
-    : {
-        title: wsConnected ? 'Bridge connected' : 'Bridge offline',
-        meta: sessions,
-        label: wsConnected
-          ? 'Bridge connected. Edit connection'
-          : 'Bridge offline. Reconnect or edit connection',
-        hint: wsConnected
-          ? 'Opens the bridge connection settings.'
-          : 'Opens the bridge connection settings to reconnect.',
-        dot: wsConnected ? styles.connectionDotConnected : styles.connectionDotDisconnected,
-        onPress: handleOpenConnection,
-      };
+  const openSettings = () => handleNavigate('Settings');
+  const status =
+    localProfile || bridgeCount === 0
+      ? { ...localFooterStatus(localPresence, sessions, styles), onPress: openSettings }
+      : bridgeFooterStatus(
+          bridgeCount,
+          connectedBridgeCount,
+          sessions,
+          styles,
+          handleOpenConnection,
+          openSettings,
+        );
 
   return (
     <View style={styles.footer}>
@@ -405,15 +381,6 @@ const DrawerHeader = memo(function DrawerHeader({
         </Text>
       ) : null}
 
-      <DrawerProfileRow
-        styles={{
-          row: styles.folderFilter,
-          rowPressed: styles.folderFilterPressed,
-          label: styles.folderFilterLabel,
-          value: styles.folderFilterValue,
-        }}
-      />
-
       <Pressable
         accessibilityLabel={`Filter sessions by folder, ${selectedFolderLabel}`}
         accessibilityRole="button"
@@ -503,12 +470,12 @@ const DrawerFolderPicker = memo(function DrawerFolderPicker() {
 
 export interface DrawerContentViewProps {
   handleClose?: () => void;
-  handleDeleteChat: (chatId: string) => Promise<boolean>;
+  handleDeleteChat: (profileId: string, chatId: string) => Promise<boolean>;
   handleDeleteSelectedChats: () => Promise<boolean>;
   handleNavigate: (screen: DrawerScreen) => void;
   handleNewChat: () => void;
   handleOpenConnection: () => void;
-  handleSelectChat: (chatId: string) => void;
+  handleSelectChat: (profileId: string, chatId: string) => void;
   refreshDrawer: () => Promise<void>;
   retryDeepChatListRef: RefObject<() => Promise<void>>;
 }

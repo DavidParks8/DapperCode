@@ -29,6 +29,11 @@ function createChat(id: string, parentThreadId?: string): ChatSummary {
 
 function createRow(id: string): DrawerAttentionRow {
   return {
+    rowKey: id,
+    profileId: '',
+    profileName: '',
+    isLocal: false,
+    sourceLabel: null,
     chat: createChat(id),
     lane: 'recent',
     attentionReason: null,

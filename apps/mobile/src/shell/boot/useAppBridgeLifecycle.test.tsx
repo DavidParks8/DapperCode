@@ -281,7 +281,43 @@ describe('useAppBridgeLifecycle route gates', () => {
     act(() => tree?.unmount());
   });
 
-  it('skips socket lifecycle, presence, and push registration for the local profile', async () => {
+  it('skips socket lifecycle, presence, and push registration for the local profile when no bridges are paired', async () => {
+    const api = {
+      primeChats: jest.fn().mockResolvedValue(undefined),
+      rememberChat: jest.fn(),
+      setApprovalPolicy: jest.fn().mockResolvedValue(undefined),
+    } as unknown as HostBridgeApiClient;
+    const ws = {
+      isConnected: true,
+      onStatus: jest.fn(() => jest.fn()),
+    } as unknown as HostBridgeWsClient;
+    const store = createBridgeTestStore({ api, ws });
+    store.set(localProfileAvailableAtom, true);
+    const snapshot = store.get(appStateSnapshotAtom);
+    store.set(appStateSnapshotAtom, {
+      ...snapshot,
+      data: {
+        ...snapshot.data,
+        bridgeProfiles: { activeProfileId: LOCAL_PROFILE_ID, profiles: [] },
+      },
+    });
+    router.replace('/profiles/on-device/chats/new');
+
+    let tree: ReactTestRenderer | undefined;
+    await act(async () => {
+      tree = renderer.create(withAppStore(store, <Harness />));
+      await Promise.resolve();
+    });
+
+    expect(mockBindAppWebSocketLifecycle).not.toHaveBeenCalled();
+    expect(mockBindPushForegroundPresence).not.toHaveBeenCalled();
+    expect(mockSyncPushRegistration).not.toHaveBeenCalled();
+    // Profile-agnostic lifecycles keep running against the local transport.
+    expect(mockBindCapabilities).toHaveBeenCalledWith(ws, expect.any(Function));
+    act(() => tree?.unmount());
+  });
+
+  it('keeps paired bridge sockets connected while viewing an on-device chat', async () => {
     const api = {
       primeChats: jest.fn().mockResolvedValue(undefined),
       rememberChat: jest.fn(),
@@ -309,10 +345,12 @@ describe('useAppBridgeLifecycle route gates', () => {
       await Promise.resolve();
     });
 
-    expect(mockBindAppWebSocketLifecycle).not.toHaveBeenCalled();
-    expect(mockBindPushForegroundPresence).not.toHaveBeenCalled();
-    expect(mockSyncPushRegistration).not.toHaveBeenCalled();
-    // Profile-agnostic lifecycles keep running against the local transport.
+    // The paired desktop bridge stays connected in the background while on-device does not bind
+    // socket lifecycle, presence, or push registration to the local transport.
+    expect(mockBindAppWebSocketLifecycle).toHaveBeenCalledTimes(1);
+    expect(mockBindAppWebSocketLifecycle).not.toHaveBeenCalledWith(ws);
+    expect(mockBindPushForegroundPresence).not.toHaveBeenCalledWith(ws);
+    expect(mockSyncPushRegistration).not.toHaveBeenCalledWith(api, store, LOCAL_PROFILE_ID);
     expect(mockBindCapabilities).toHaveBeenCalledWith(ws, expect.any(Function));
     act(() => tree?.unmount());
   });

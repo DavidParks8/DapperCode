@@ -5,7 +5,7 @@ import type {
   PendingUserInputRequest,
 } from '@bridge/types/types';
 import type { WorkspaceChatLimit } from '@shell/state/appSettings';
-import { getAgentLabel } from '@shared/agents';
+import { findAgentDescriptor, getAgentLabel } from '@shared/agents';
 import { isSubAgentSource } from '@bridge/client/clientChatListInternals';
 import { buildChatWorkspaceSections } from '@shell/navigation/chatThreadTree';
 import {
@@ -16,6 +16,24 @@ import {
 export type DrawerAttentionLane = 'attention' | 'working' | 'recent';
 export type DrawerAttentionReason = 'approval' | 'input' | 'error' | null;
 
+const SESSION_KEY_SEPARATOR = '\u0000';
+
+/** Stable key identifying a session within its owning profile across the unified drawer. */
+export function drawerSessionKey(profileId: string, chatId: string): string {
+  return profileId ? `${profileId}${SESSION_KEY_SEPARATOR}${chatId}` : chatId;
+}
+
+export function parseDrawerSessionKey(key: string): { profileId: string; chatId: string } {
+  const separatorIndex = key.indexOf(SESSION_KEY_SEPARATOR);
+  if (separatorIndex < 0) {
+    return { profileId: '', chatId: key };
+  }
+  return {
+    profileId: key.slice(0, separatorIndex),
+    chatId: key.slice(separatorIndex + 1),
+  };
+}
+
 export interface DrawerFolderOption {
   key: string | null;
   label: string;
@@ -24,6 +42,12 @@ export interface DrawerFolderOption {
 }
 
 export interface DrawerAttentionRow {
+  rowKey: string;
+  profileId: string;
+  profileName: string;
+  isLocal: boolean;
+  /** Shown on the context line only when needed to distinguish between multiple bridges. */
+  sourceLabel: string | null;
   chat: ChatSummary;
   lane: DrawerAttentionLane;
   attentionReason: DrawerAttentionReason;
@@ -52,6 +76,17 @@ export interface DrawerAttentionModel {
   sessionCount: number;
 }
 
+export interface DrawerAttentionSource {
+  profileId: string;
+  profileName: string;
+  isLocal: boolean;
+  chats: ChatSummary[];
+  agents: AgentDescriptor[];
+  runIndicatorsByThread: DrawerRunIndicatorMap;
+  pendingApprovals: PendingApproval[];
+  pendingUserInputs: PendingUserInputRequest[];
+}
+
 interface PendingInteractionSummary {
   approvalCount: number;
   inputCount: number;
@@ -64,6 +99,12 @@ interface BuildDrawerAttentionModelOptions {
   runIndicatorsByThread: DrawerRunIndicatorMap;
   pendingApprovals: PendingApproval[];
   pendingUserInputs: PendingUserInputRequest[];
+  selectedFolderKey: string | null;
+  workspaceChatLimit: WorkspaceChatLimit;
+}
+
+interface BuildUnifiedDrawerAttentionModelOptions {
+  sources: DrawerAttentionSource[];
   selectedFolderKey: string | null;
   workspaceChatLimit: WorkspaceChatLimit;
 }
@@ -105,90 +146,179 @@ function resolveDrawerAttentionReason(
   return null;
 }
 
-export function buildDrawerAttentionModel({
-  chats,
-  agents,
-  runIndicatorsByThread,
-  pendingApprovals,
-  pendingUserInputs,
+function resolveRowAgentLabel(source: DrawerAttentionSource, chat: ChatSummary): string {
+  if (source.isLocal && !findAgentDescriptor(source.agents, chat.agentId)) {
+    return source.profileName || 'On this iPhone';
+  }
+  return getAgentLabel(source.agents, chat.agentId);
+}
+
+export function buildDrawerAttentionModel(
+  options: BuildDrawerAttentionModelOptions,
+): DrawerAttentionModel {
+  return buildUnifiedDrawerAttentionModel({
+    sources: [
+      {
+        profileId: '',
+        profileName: '',
+        isLocal: false,
+        chats: options.chats,
+        agents: options.agents,
+        runIndicatorsByThread: options.runIndicatorsByThread,
+        pendingApprovals: options.pendingApprovals,
+        pendingUserInputs: options.pendingUserInputs,
+      },
+    ],
+    selectedFolderKey: options.selectedFolderKey,
+    workspaceChatLimit: options.workspaceChatLimit,
+  });
+}
+
+export function buildUnifiedDrawerAttentionModel({
+  sources,
   selectedFolderKey,
   workspaceChatLimit,
-}: BuildDrawerAttentionModelOptions): DrawerAttentionModel {
-  const workspaceSections = buildChatWorkspaceSections(chats);
-  const workspaceByChatId = new Map<string, { key: string; label: string; indentLevel: number }>();
-  for (const section of workspaceSections) {
-    for (const row of section.data) {
-      workspaceByChatId.set(row.chat.id, {
-        key: section.key,
-        label: section.title,
-        indentLevel: row.indentLevel,
-      });
-    }
-  }
+}: BuildUnifiedDrawerAttentionModelOptions): DrawerAttentionModel {
+  const multiSource = sources.length > 1;
+  const bridgeSourceCount = sources.filter((source) => !source.isLocal).length;
 
+  const folderEntries: Array<{
+    key: string;
+    label: string;
+    subtitle?: string;
+    itemCount: number;
+    latestUpdatedAt: string;
+  }> = [];
+  const preparedSources = sources.map((source) => {
+    const workspaceSections = buildChatWorkspaceSections(source.chats);
+    const workspaceByChatId = new Map<
+      string,
+      { key: string; label: string; indentLevel: number }
+    >();
+    const keyedSections = workspaceSections.map((section) => {
+      const scopedKey = multiSource ? drawerSessionKey(source.profileId, section.key) : section.key;
+      for (const row of section.data) {
+        workspaceByChatId.set(row.chat.id, {
+          key: scopedKey,
+          label: section.title,
+          indentLevel: row.indentLevel,
+        });
+      }
+      const subtitle = multiSource
+        ? source.isLocal
+          ? section.subtitle
+            ? `${section.subtitle} · ${source.profileName}`
+            : source.profileName
+          : bridgeSourceCount > 1
+            ? section.subtitle
+              ? `${section.subtitle} · ${source.profileName}`
+              : source.profileName
+            : section.subtitle
+        : section.subtitle;
+      const latestUpdatedAt = section.data[0]?.chat.updatedAt ?? '';
+      folderEntries.push({
+        key: scopedKey,
+        label: section.title,
+        subtitle,
+        itemCount: section.itemCount,
+        latestUpdatedAt,
+      });
+      return { ...section, key: scopedKey };
+    });
+    return {
+      source,
+      workspaceSections: keyedSections,
+      workspaceByChatId,
+      pendingByThread: buildPendingInteractionMap(
+        source.pendingApprovals,
+        source.pendingUserInputs,
+      ),
+    };
+  });
+
+  folderEntries.sort((left, right) => right.latestUpdatedAt.localeCompare(left.latestUpdatedAt));
+
+  const totalChatEntries = sources.reduce((total, source) => total + source.chats.length, 0);
   const folderOptions: DrawerFolderOption[] = [
     {
       key: null,
       label: 'All folders',
-      itemCount: chats.length,
+      itemCount: totalChatEntries,
     },
-    ...workspaceSections.map((section) => ({
-      key: section.key,
-      label: section.title,
-      subtitle: section.subtitle,
-      itemCount: section.itemCount,
+    ...folderEntries.map(({ key, label, subtitle, itemCount }) => ({
+      key,
+      label,
+      subtitle,
+      itemCount,
     })),
   ];
   const selectedFolder = folderOptions.find((option) => option.key === selectedFolderKey);
   const folderPickerLabels = getDrawerFolderPickerLabels(folderOptions);
   const selectedFolderIndex = selectedFolder ? folderOptions.indexOf(selectedFolder) : 0;
   const resolvedFolderKey = selectedFolder?.key ?? null;
-  const pendingByThread = buildPendingInteractionMap(pendingApprovals, pendingUserInputs);
-  const visibleChatIds = buildVisibleChatIdSet(
-    workspaceSections,
-    resolvedFolderKey,
-    workspaceChatLimit,
-    pendingByThread,
-    runIndicatorsByThread,
-  );
 
   const rowsByLane: Record<DrawerAttentionLane, DrawerAttentionRow[]> = {
     attention: [],
     working: [],
     recent: [],
   };
-  for (const chat of chats) {
-    if (!visibleChatIds.has(chat.id)) {
-      continue;
+  const pendingAtByRowKey = new Map<string, string>();
+  let sessionCount = 0;
+
+  for (const prepared of preparedSources) {
+    const { source, workspaceSections, workspaceByChatId, pendingByThread } = prepared;
+    sessionCount += source.chats.filter((chat) => !isSubAgentSource(chat.sourceKind)).length;
+    const visibleChatIds = buildVisibleChatIdSet(
+      workspaceSections,
+      resolvedFolderKey,
+      workspaceChatLimit,
+      pendingByThread,
+      source.runIndicatorsByThread,
+    );
+    const sourceLabel = !source.isLocal && bridgeSourceCount > 1 ? source.profileName : null;
+
+    for (const chat of source.chats) {
+      if (!visibleChatIds.has(chat.id)) {
+        continue;
+      }
+      const workspace = workspaceByChatId.get(chat.id);
+      if (!workspace) {
+        continue;
+      }
+      const pending = pendingByThread.get(chat.id);
+      const running = isDrawerChatRunning(chat, source.runIndicatorsByThread);
+      const lane = resolveDrawerAttentionLane(pending, running, chat);
+      // Sub-agents belong to their parent session and are reported inside its
+      // transcript, so they only earn a row of their own when they need the user.
+      if (lane !== 'attention' && isSubAgentSource(chat.sourceKind)) {
+        continue;
+      }
+      const rowKey = drawerSessionKey(source.profileId, chat.id);
+      if (pending) {
+        pendingAtByRowKey.set(rowKey, pending.latestRequestedAt);
+      }
+      rowsByLane[lane].push({
+        rowKey,
+        profileId: source.profileId,
+        profileName: source.profileName,
+        isLocal: source.isLocal,
+        sourceLabel,
+        chat,
+        lane,
+        attentionReason: resolveDrawerAttentionReason(pending, running, chat),
+        stateLabel: getStateLabel(chat, pending, running),
+        agentLabel: resolveRowAgentLabel(source, chat),
+        workspaceKey: workspace.key,
+        workspaceLabel: workspace.label,
+        indentLevel: workspace.indentLevel,
+      });
     }
-    const workspace = workspaceByChatId.get(chat.id);
-    if (!workspace) {
-      continue;
-    }
-    const pending = pendingByThread.get(chat.id);
-    const running = isDrawerChatRunning(chat, runIndicatorsByThread);
-    const lane = resolveDrawerAttentionLane(pending, running, chat);
-    // Sub-agents belong to their parent session and are reported inside its
-    // transcript, so they only earn a row of their own when they need the user.
-    if (lane !== 'attention' && isSubAgentSource(chat.sourceKind)) {
-      continue;
-    }
-    rowsByLane[lane].push({
-      chat,
-      lane,
-      attentionReason: resolveDrawerAttentionReason(pending, running, chat),
-      stateLabel: getStateLabel(chat, pending, running),
-      agentLabel: getAgentLabel(agents, chat.agentId),
-      workspaceKey: workspace.key,
-      workspaceLabel: workspace.label,
-      indentLevel: workspace.indentLevel,
-    });
   }
 
   for (const rows of Object.values(rowsByLane)) {
     rows.sort((left, right) => {
-      const leftPendingAt = pendingByThread.get(left.chat.id)?.latestRequestedAt;
-      const rightPendingAt = pendingByThread.get(right.chat.id)?.latestRequestedAt;
+      const leftPendingAt = pendingAtByRowKey.get(left.rowKey);
+      const rightPendingAt = pendingAtByRowKey.get(right.rowKey);
       return (rightPendingAt ?? right.chat.updatedAt).localeCompare(
         leftPendingAt ?? left.chat.updatedAt,
       );
@@ -215,7 +345,7 @@ export function buildDrawerAttentionModel({
       rowsByLane.attention.length + rowsByLane.working.length + rowsByLane.recent.length,
     // Sub-agents are reported inside their parent's transcript rather than as sessions of
     // their own, so counting them makes the footer contradict the list above it.
-    sessionCount: chats.filter((chat) => !isSubAgentSource(chat.sourceKind)).length,
+    sessionCount,
   };
 }
 

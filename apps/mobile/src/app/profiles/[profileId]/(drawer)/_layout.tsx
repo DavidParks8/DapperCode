@@ -146,14 +146,12 @@ function RouterDrawerContent({
     store,
   ]);
 
-  // The local profile's clients appear only once its runtime has started; bridge clients exist
-  // synchronously. The drawer needs both, so it waits instead of rendering without a client.
+  // Wait until at least one profile client (paired bridge or local runtime) is ready.
   if (!hasClients) {
     return null;
   }
   return (
     <DrawerContent
-      key={activeProfileId}
       active={docked || drawerStatus === 'open'}
       onClose={docked ? undefined : closeDrawer}
     />

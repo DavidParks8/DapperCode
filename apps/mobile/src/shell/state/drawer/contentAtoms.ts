@@ -1,4 +1,4 @@
-import { atom } from 'jotai';
+import { atom, type Atom } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import { Keyboard } from 'react-native';
 
@@ -6,6 +6,8 @@ import type { ChatSummary, PendingApproval, PendingUserInputRequest } from '@bri
 import { feedback } from '@shared/feedback';
 import {
   buildDrawerAttentionModel,
+  buildUnifiedDrawerAttentionModel,
+  drawerSessionKey,
   type DrawerAttentionLane,
   type DrawerFolderOption,
 } from '@shell/navigation/drawerAttention';
@@ -21,17 +23,42 @@ import {
 } from '@shell/navigation/drawerSelection';
 import type { DrawerRunIndicatorMap } from '@shell/navigation/drawerRuntimeIndicators';
 import { workspaceChatLimitAtom } from '@shell/state/appState/settings';
-import { activeBridgeCapabilitiesResourceAtom } from '@shell/state/bridge/capabilities';
+import { activeProfileIdAtom } from '@shell/state/bridge/atoms';
+import {
+  activeBridgeCapabilitiesResourceAtom,
+  bridgeCapabilitiesByProfileAtom,
+} from '@shell/state/bridge/capabilities';
 import { selectedChatIdAtom } from '@shell/state/chat/atoms';
+import { isLocalProfile, type ShellProfile } from '@shell/state/localProfile';
 
 interface DrawerChatState {
   profileId: string | null;
   chats: ChatSummary[];
 }
 
+export interface DrawerSourceAtoms {
+  chatsAtom: Atom<ChatSummary[]>;
+  runIndicatorsByThreadAtom: Atom<DrawerRunIndicatorMap>;
+  pendingApprovalsAtom: Atom<PendingApproval[]>;
+  pendingUserInputsAtom: Atom<PendingUserInputRequest[]>;
+  loadingAtom: Atom<boolean>;
+  loadingOlderChatsAtom: Atom<boolean>;
+  refreshingAtom: Atom<boolean>;
+  refreshingAttentionRequestsAtom: Atom<boolean>;
+  wsConnectedAtom: Atom<boolean>;
+  attentionRequestErrorAtom: Atom<string | null>;
+  partialHistoryDiagnosticsAtom: Atom<string[]>;
+}
+
+export interface DrawerProfileSourceBundle {
+  profile: ShellProfile;
+  atoms: DrawerSourceAtoms;
+}
+
 interface CreateDrawerContentAtomsOptions {
   profileId: string | null;
   wsConnected: boolean;
+  initialSourceBundles?: DrawerProfileSourceBundle[] | null;
 }
 
 function areFolderOptionsEqual(
@@ -56,7 +83,9 @@ function areFolderOptionsEqual(
 export function createDrawerContentAtoms({
   profileId,
   wsConnected: initiallyConnected,
+  initialSourceBundles = null,
 }: CreateDrawerContentAtomsOptions) {
+  const sourceBundlesAtom = atom<DrawerProfileSourceBundle[] | null>(initialSourceBundles);
   const chatStateAtom = atom<DrawerChatState>({ profileId, chats: [] });
   const runIndicatorsByThreadAtom = atom<DrawerRunIndicatorMap>({});
   const loadingAtom = atom(true);
@@ -81,8 +110,21 @@ export function createDrawerContentAtoms({
   const selectedChatIdsAtom = atom<ReadonlySet<string>>(new Set<string>());
 
   const chatsAtom = atom((get) => {
+    const bundles = get(sourceBundlesAtom);
+    if (bundles) {
+      return bundles.flatMap((bundle) => get(bundle.atoms.chatsAtom));
+    }
     const state = get(chatStateAtom);
     return state.profileId === profileId ? state.chats : [];
+  });
+  const availableSessionKeysAtom = atom((get) => {
+    const bundles = get(sourceBundlesAtom);
+    if (bundles) {
+      return bundles.flatMap((bundle) =>
+        get(bundle.atoms.chatsAtom).map((chat) => drawerSessionKey(bundle.profile.id, chat.id)),
+      );
+    }
+    return get(chatsAtom).map((chat) => chat.id);
   });
   const priorityThreadIdsAtom = atom((get) =>
     Array.from(
@@ -95,8 +137,26 @@ export function createDrawerContentAtoms({
   const partialHistoryDiagnosticsAtom = atom((get) =>
     Array.from(new Set([...get(deepHistoryDiagnosticsAtom), ...get(hydrationDiagnosticsAtom)])),
   );
-  const attentionModelAtom = atom((get) =>
-    buildDrawerAttentionModel({
+  const attentionModelAtom = atom((get) => {
+    const bundles = get(sourceBundlesAtom);
+    if (bundles) {
+      const capabilitiesByProfile = get(bridgeCapabilitiesByProfileAtom);
+      return buildUnifiedDrawerAttentionModel({
+        sources: bundles.map((bundle) => ({
+          profileId: bundle.profile.id,
+          profileName: bundle.profile.name,
+          isLocal: isLocalProfile(bundle.profile),
+          chats: get(bundle.atoms.chatsAtom),
+          agents: capabilitiesByProfile[bundle.profile.id]?.value?.agents ?? [],
+          runIndicatorsByThread: get(bundle.atoms.runIndicatorsByThreadAtom),
+          pendingApprovals: get(bundle.atoms.pendingApprovalsAtom),
+          pendingUserInputs: get(bundle.atoms.pendingUserInputsAtom),
+        })),
+        selectedFolderKey: get(selectedFolderKeyAtom),
+        workspaceChatLimit: normalizeWorkspaceChatLimit(get(workspaceChatLimitAtom)),
+      });
+    }
+    return buildDrawerAttentionModel({
       chats: get(chatsAtom),
       agents: get(activeBridgeCapabilitiesResourceAtom).value?.agents ?? [],
       runIndicatorsByThread: get(runIndicatorsByThreadAtom),
@@ -104,8 +164,8 @@ export function createDrawerContentAtoms({
       pendingUserInputs: get(pendingUserInputsAtom),
       selectedFolderKey: get(selectedFolderKeyAtom),
       workspaceChatLimit: normalizeWorkspaceChatLimit(get(workspaceChatLimitAtom)),
-    }),
-  );
+    });
+  });
   const attentionCountAtom = atom((get) => get(attentionModelAtom).attentionCount);
   const folderOptionsAtom = selectAtom(
     attentionModelAtom,
@@ -145,6 +205,24 @@ export function createDrawerContentAtoms({
   );
   const selectedChatCountAtom = atom((get) => get(selectedChatIdsAtom).size);
   const noticeMessagesAtom = atom((get) => {
+    const bundles = get(sourceBundlesAtom);
+    if (bundles) {
+      const capabilitiesByProfile = get(bridgeCapabilitiesByProfileAtom);
+      const messages = new Set<string>();
+      for (const bundle of bundles) {
+        const attentionError = get(bundle.atoms.attentionRequestErrorAtom);
+        if (attentionError) {
+          messages.add(attentionError);
+        }
+        if (capabilitiesByProfile[bundle.profile.id]?.error) {
+          messages.add('Could not refresh agent names.');
+        }
+        for (const diagnostic of get(bundle.atoms.partialHistoryDiagnosticsAtom)) {
+          messages.add(diagnostic);
+        }
+      }
+      return Array.from(messages);
+    }
     const agentMetadataError = get(activeBridgeCapabilitiesResourceAtom).error
       ? 'Could not refresh agent names.'
       : null;
@@ -153,6 +231,59 @@ export function createDrawerContentAtoms({
       agentMetadataError,
       ...get(partialHistoryDiagnosticsAtom),
     ].filter((message): message is string => Boolean(message));
+  });
+  const resolvedLoadingAtom = atom((get) => {
+    const bundles = get(sourceBundlesAtom);
+    if (!bundles) {
+      return get(loadingAtom);
+    }
+    if (bundles.length === 0) {
+      return false;
+    }
+    // Show chats as soon as any source has data so an offline bridge never blocks local sessions.
+    if (get(chatsAtom).length > 0) {
+      return false;
+    }
+    return bundles.every((bundle) => get(bundle.atoms.loadingAtom));
+  });
+  const resolvedLoadingOlderChatsAtom = atom((get) => {
+    const bundles = get(sourceBundlesAtom);
+    if (!bundles) {
+      return get(loadingOlderChatsAtom);
+    }
+    return bundles.some((bundle) => get(bundle.atoms.loadingOlderChatsAtom));
+  });
+  const resolvedRefreshingAtom = atom((get) => {
+    const bundles = get(sourceBundlesAtom);
+    if (!bundles) {
+      return get(refreshingAtom) || get(refreshingAttentionRequestsAtom);
+    }
+    return bundles.some(
+      (bundle) =>
+        get(bundle.atoms.refreshingAtom) || get(bundle.atoms.refreshingAttentionRequestsAtom),
+    );
+  });
+  const resolvedWsConnectedAtom = atom((get) => {
+    const bundles = get(sourceBundlesAtom);
+    if (!bundles) {
+      return get(wsConnectedAtom);
+    }
+    return bundles.length > 0 && bundles.every((bundle) => get(bundle.atoms.wsConnectedAtom));
+  });
+  const bridgeConnectionSummaryAtom = atom((get) => {
+    const bundles = get(sourceBundlesAtom);
+    if (!bundles) {
+      return {
+        bridgeCount: 1,
+        connectedBridgeCount: get(wsConnectedAtom) ? 1 : 0,
+      };
+    }
+    const bridgeBundles = bundles.filter((bundle) => !isLocalProfile(bundle.profile));
+    return {
+      bridgeCount: bridgeBundles.length,
+      connectedBridgeCount: bridgeBundles.filter((bundle) => get(bundle.atoms.wsConnectedAtom))
+        .length,
+    };
   });
   const resolvedEmptyTitleAtom = atom((get) => {
     const chats = get(chatsAtom);
@@ -203,22 +334,28 @@ export function createDrawerContentAtoms({
     allSelectableChatsSelected: get(allSelectableChatsSelectedAtom),
     selectedChatCount: get(selectedChatCountAtom),
   }));
-  const footerStateAtom = atom((get) => ({
-    totalChatCount: get(totalChatCountAtom),
-    wsConnected: get(wsConnectedAtom),
-  }));
+  const footerStateAtom = atom((get) => {
+    const { bridgeCount, connectedBridgeCount } = get(bridgeConnectionSummaryAtom);
+    return {
+      bridgeCount,
+      connectedBridgeCount,
+      totalChatCount: get(totalChatCountAtom),
+      wsConnected: get(resolvedWsConnectedAtom),
+    };
+  });
   const folderPickerStateAtom = atom((get) => ({
     folderOptions: get(folderOptionsAtom),
     selectedFolderKey: get(selectedFolderKeyAtom),
     visible: get(folderPickerVisibleAtom),
   }));
   const listStateAtom = atom((get) => ({
+    activeProfileId: get(activeProfileIdAtom),
     collapsedLaneKeys: get(collapsedLaneKeysAtom),
     isSearching: get(isSearchingAtom),
-    loading: get(loadingAtom),
-    loadingOlderChats: get(loadingOlderChatsAtom),
+    loading: get(resolvedLoadingAtom),
+    loadingOlderChats: get(resolvedLoadingOlderChatsAtom),
     noticeMessages: get(noticeMessagesAtom),
-    refreshing: get(refreshingAtom) || get(refreshingAttentionRequestsAtom),
+    refreshing: get(resolvedRefreshingAtom),
     resolvedEmptyHint: get(resolvedEmptyHintAtom),
     resolvedEmptyTitle: get(resolvedEmptyTitleAtom),
     searchQuery: get(searchQueryAtom),
@@ -226,7 +363,7 @@ export function createDrawerContentAtoms({
     selectedChatIds: get(selectedChatIdsAtom),
     selectionMode: get(selectionModeAtom),
     visibleAttentionSections: get(visibleAttentionSectionsAtom),
-    wsConnected: get(wsConnectedAtom),
+    wsConnected: get(resolvedWsConnectedAtom),
   }));
 
   const setSearchQueryAtom = atom(null, (_get, set, value: string): void => {
@@ -270,9 +407,9 @@ export function createDrawerContentAtoms({
     set(resetSelectionAtom);
     void feedback.selection();
   });
-  const toggleChatSelectionAtom = atom(null, (get, set, chatId: string): void => {
+  const toggleChatSelectionAtom = atom(null, (get, set, sessionKey: string): void => {
     void feedback.selection();
-    set(selectedChatIdsAtom, toggleSelectedChatId(get(selectedChatIdsAtom), chatId));
+    set(selectedChatIdsAtom, toggleSelectedChatId(get(selectedChatIdsAtom), sessionKey));
   });
   const toggleSelectAllChatsAtom = atom(null, (get, set): void => {
     void feedback.selection();
@@ -289,13 +426,7 @@ export function createDrawerContentAtoms({
     if (previous.size === 0) {
       return;
     }
-    set(
-      selectedChatIdsAtom,
-      pruneSelectedChatIds(
-        previous,
-        get(chatsAtom).map((chat) => chat.id),
-      ),
-    );
+    set(selectedChatIdsAtom, pruneSelectedChatIds(previous, get(availableSessionKeysAtom)));
   });
   const resetCollapsedLanesAtom = atom(null, (_get, set): void => {
     set(collapsedLaneKeysAtom, new Set());
@@ -345,6 +476,7 @@ export function createDrawerContentAtoms({
     selectionModeAtom,
     selectionToolbarStateAtom,
     setSearchQueryAtom,
+    sourceBundlesAtom,
     toggleAttentionSectionAtom,
     toggleChatSelectionAtom,
     toggleSelectAllChatsAtom,

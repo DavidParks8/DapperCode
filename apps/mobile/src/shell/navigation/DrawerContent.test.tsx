@@ -35,7 +35,10 @@ import { LAPTOP_RAIL_WIDTH } from '@shell/layout/windowLayout';
 import { createBridgeTestStore, withAppStore } from '@shell/state/testing';
 import { appStateSnapshotAtom } from '@shell/state/appState/atoms';
 import { localProfileAvailableAtom } from '@shell/state/bridge/atoms';
-import { localAgentPresenceAtom } from '@shell/state/local/atoms';
+import { localAgentPresenceAtom, localTransportAtom } from '@shell/state/local/atoms';
+import { LocalBridgeServer } from '../../features/on-device/transport/server';
+import { FakeAgentPort } from '../../features/on-device/transport/testing';
+import { LocalBridgeWsClient } from '@shell/runtime/LocalBridgeWsClient';
 import { LOCAL_PROFILE_ID } from '@shell/state/localProfile';
 import type { AppStore } from '@shell/state/types';
 import type { WorkspaceChatLimit } from '@shell/state/appSettings';
@@ -3417,5 +3420,79 @@ describe('DrawerContent bulk selection', () => {
     expect(hasText(root, 'Agent activity')).toBe(true);
     expect(findOptionalByLabel(root, 'Select all sessions')).toBeUndefined();
     act(() => tree.unmount());
+  });
+});
+
+describe('DrawerContent unified bridge and on-device sessions', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (ChatSummaryCache.loadChatSummaryCache as jest.Mock).mockImplementation((profileId: string) =>
+      Promise.resolve(createEmptyChatSummaryCache(profileId)),
+    );
+  });
+
+  it('merges bridge and On this iPhone sessions in one list, opens cross-profile chats directly, and routes deletes to the owning host', async () => {
+    const bridgeChat = createChat({
+      id: 'bridge-session-1',
+      title: 'Desktop refactor',
+      cwd: '/repo/desktop',
+      agentId: 'codex',
+      updatedAt: '2026-07-20T00:29:00.000Z',
+    });
+    const harness = createHarness({ chats: [bridgeChat] });
+    const port = new FakeAgentPort();
+    const localThread = await port.createThread(port.workspaces()[0]!.id, 'qwen3-1.7b-q4-k-m');
+    await port.updateThread(localThread.id, { title: 'Offline notes' });
+    const deleteThreadSpy = jest.spyOn(port, 'deleteThread');
+    const localTransport = new LocalBridgeWsClient(new LocalBridgeServer(port));
+    localTransport.connect();
+
+    const store = createDrawerStore(harness.api, harness.ws, {
+      selectedChatId: bridgeChat.id,
+    });
+    store.set(localProfileAvailableAtom, true);
+    store.set(localTransportAtom, localTransport);
+    store.set(confirmSessionDeletionAtom, false);
+
+    const tree = await renderDrawer(harness, { store, selectedChatId: bridgeChat.id });
+    const root = tree.root as Queryable;
+
+    // Unified list shows both hosts simultaneously without a "Runs on" switcher in the drawer.
+    expect(root.findAll((node) => node.props['testID'] === 'drawer-profile-switcher')).toHaveLength(
+      0,
+    );
+    expect(hasText(root, 'Desktop refactor')).toBe(true);
+    expect(hasText(root, 'Offline notes')).toBe(true);
+    expect(hasText(root, 'On this iPhone')).toBe(true);
+
+    // Tapping a local session while viewing a bridge chat routes straight to the local session.
+    const localRow = root.findAll(
+      (node) =>
+        node.props['testID'] === `drawer-chat-row-${localThread.id}` &&
+        typeof node.props['onPress'] === 'function',
+    )[0];
+    if (!localRow) {
+      throw new Error('Expected local session row');
+    }
+    await press(localRow);
+    expect(router.replace).toHaveBeenCalledWith(routes.chat(LOCAL_PROFILE_ID, localThread.id));
+
+    // Deleting the local session routes to the local runtime, never the desktop bridge.
+    const deleteLocal = root.findAll(
+      (node) =>
+        node.props['accessibilityLabel'] === 'Delete Offline notes' &&
+        typeof node.props['onPress'] === 'function',
+    )[0];
+    if (!deleteLocal) {
+      throw new Error('Expected delete button for local session');
+    }
+    await press(deleteLocal);
+    expect(deleteThreadSpy).toHaveBeenCalledWith(localThread.id);
+    expect(harness.api.deleteChat).not.toHaveBeenCalledWith(localThread.id);
+    expect(hasText(root, 'Offline notes')).toBe(false);
+    expect(hasText(root, 'Desktop refactor')).toBe(true);
+
+    act(() => tree.unmount());
+    localTransport.dispose();
   });
 });
