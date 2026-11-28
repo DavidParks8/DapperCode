@@ -20,8 +20,14 @@ function chat(title: string, updatedAt: string, statusUpdatedAt = updatedAt): Ch
 }
 
 function row(overrides: Partial<DrawerAttentionRow> = {}): DrawerAttentionRow {
+  const entry = overrides.chat ?? chat('Fix login bug', '2026-07-20T00:00:00.000Z');
   return {
-    chat: chat('Fix login bug', '2026-07-20T00:00:00.000Z'),
+    rowKey: entry.id,
+    profileId: '',
+    profileName: '',
+    isLocal: false,
+    sourceLabel: null,
+    chat: entry,
     lane: 'recent',
     attentionReason: null,
     stateLabel: 'Idle',

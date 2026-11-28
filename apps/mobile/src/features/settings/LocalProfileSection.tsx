@@ -1,11 +1,12 @@
 import { useAtomValue } from 'jotai';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 
 import { localModelDisplayName } from '../on-device/models/catalog';
 import { OnDeviceRuntimeScope, useOnDeviceSelector } from '../on-device/runtime/OnDeviceProvider';
 import type { OnDeviceRuntime } from '../on-device/runtime/runtime';
 import type { OnDeviceRuntimeSlice } from '../on-device/runtime/types';
 import { routes } from '@shell/navigation/routes';
+import { activeProfileIdAtom } from '@shell/state/bridge/atoms';
 import { localRuntimeAtom } from '@shell/state/local/atoms';
 import { LOCAL_PROFILE_ID } from '@shell/state/localProfile';
 import { useSkillListing, useSkillWorkspace } from './local/hooks';
@@ -81,6 +82,9 @@ function LocalProfileGroup({
   skills: string | undefined;
 }) {
   const router = useRouter();
+  const { profileId: routeProfileId } = useLocalSearchParams<{ profileId?: string }>();
+  const activeProfileId = useAtomValue(activeProfileIdAtom);
+  const targetProfileId = routeProfileId ?? activeProfileId ?? LOCAL_PROFILE_ID;
   return (
     <SettingsGroup
       title="On this iPhone"
@@ -90,19 +94,19 @@ function LocalProfileGroup({
         label="Models"
         value={models}
         accessory="chevron"
-        onPress={() => router.push(routes.settingsModels(LOCAL_PROFILE_ID))}
+        onPress={() => router.push(routes.settingsModels(targetProfileId))}
       />
       <SettingsRow
         label={LOCAL_GIT_ACCOUNT_TITLE}
         value={account}
         accessory="chevron"
-        onPress={() => router.push(routes.settingsGitHub(LOCAL_PROFILE_ID))}
+        onPress={() => router.push(routes.settingsGitHub(targetProfileId))}
       />
       <SettingsRow
         label={LOCAL_SKILLS_TITLE}
         value={skills}
         accessory="chevron"
-        onPress={() => router.push(routes.settingsSkills(LOCAL_PROFILE_ID))}
+        onPress={() => router.push(routes.settingsSkills(targetProfileId))}
       />
     </SettingsGroup>
   );

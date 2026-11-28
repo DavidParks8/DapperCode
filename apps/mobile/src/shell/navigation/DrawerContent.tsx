@@ -1,12 +1,17 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { Alert, AppState, Keyboard } from 'react-native';
+import type { ChatSummary } from '@bridge/types/types';
 import { useAccessibilityAnnouncement } from '@shared/accessibility';
 import { confirmAction } from '@shared/ui/confirm';
 import { feedback } from '@shared/feedback';
 import { confirmSessionDeletionAtom } from '@shell/state/appState/settings';
-import { useBridgeApi, useBridgeWs } from '@shell/state/bridge/hooks';
-import { useBridgeCapabilitiesResource } from '@shell/state/bridge/capabilities';
+import {
+  activeProfileIdAtom,
+  allProfileClientsAtom,
+  type ProfileClientEntry,
+} from '@shell/state/bridge/atoms';
+import { revalidateBridgeCapabilitiesAtom } from '@shell/state/bridge/capabilities';
 import { selectedChatIdAtom } from '@shell/state/chat/atoms';
 import {
   createDrawerContentAtoms,
@@ -24,7 +29,9 @@ import {
   deleteChatFamilies,
   deleteChatFamily,
   restoreChatFamilies,
+  type ChatDeletionFamily,
 } from '@shell/navigation/chatDeletion';
+import { drawerSessionKey, parseDrawerSessionKey } from '@shell/navigation/drawerAttention';
 import type { DrawerContentProps, DrawerScreen } from '@shell/navigation/drawerContentTypes';
 import { DrawerContentView } from '@shell/navigation/DrawerContentView';
 import {
@@ -37,24 +44,144 @@ import { useDrawerChatLoading } from '@shell/navigation/useDrawerChatLoading';
 
 const DRAWER_EVENT_REFRESH_DEBOUNCE_MS = 250;
 
+interface ProfileSourceActions {
+  entry: ProfileClientEntry;
+  atoms: DrawerContentAtoms;
+  loadChats: (showRefresh?: boolean, forceRefresh?: boolean) => Promise<void>;
+  removeChat: (chatId: string) => void;
+  restoreChat: (chat: ChatSummary) => void;
+  retryDeepChatList: () => Promise<void>;
+  cancelChatListStream: () => void;
+  resetPollTimer: (delay?: number, forceRefresh?: boolean) => void;
+  refreshAttentionRequests: () => Promise<void>;
+}
+
+interface ProfileBulkDeletionPlan {
+  profileId: string;
+  source: ProfileSourceActions;
+  families: ChatDeletionFamily[];
+  affectedChatIds: Set<string>;
+}
+
+function buildUnifiedBulkDeletionPlans(
+  selectedSessionKeys: ReadonlySet<string>,
+  registry: ReadonlyMap<string, ProfileSourceActions>,
+  readChats: (atoms: DrawerContentAtoms) => ChatSummary[],
+): { plans: ProfileBulkDeletionPlan[]; linkedCount: number } {
+  const onlyProfileId = registry.size === 1 ? (Array.from(registry.keys())[0] ?? '') : '';
+  const selectedByProfile = new Map<string, Set<string>>();
+  for (const key of selectedSessionKeys) {
+    const { profileId, chatId } = parseDrawerSessionKey(key);
+    const targetProfileId = profileId || onlyProfileId;
+    if (!targetProfileId) {
+      continue;
+    }
+    const ids = selectedByProfile.get(targetProfileId) ?? new Set<string>();
+    ids.add(chatId);
+    selectedByProfile.set(targetProfileId, ids);
+  }
+
+  const plans: ProfileBulkDeletionPlan[] = [];
+  let linkedCount = 0;
+  for (const [profileId, selectedIds] of selectedByProfile) {
+    const source = registry.get(profileId);
+    if (!source) {
+      continue;
+    }
+    const { families, affectedChatIds } = buildBulkDeletionPlan(
+      readChats(source.atoms),
+      selectedIds,
+    );
+    if (families.length === 0) {
+      continue;
+    }
+    for (const chatId of affectedChatIds) {
+      if (!selectedIds.has(chatId)) {
+        linkedCount += 1;
+      }
+    }
+    plans.push({ profileId, source, families, affectedChatIds });
+  }
+  return { plans, linkedCount };
+}
+
+interface ProfileDrawerSourceProps {
+  active: boolean;
+  atoms: DrawerContentAtoms;
+  entry: ProfileClientEntry;
+  registryRef: React.RefObject<Map<string, ProfileSourceActions>>;
+}
+
+/**
+ * Headless per-profile loader feeding the unified drawer. Reuses the existing chat-loading and
+ * attention hooks unchanged for each paired bridge and for On this iPhone.
+ */
+const ProfileDrawerSource = memo(function ProfileDrawerSource({
+  active,
+  atoms,
+  entry,
+  registryRef,
+}: ProfileDrawerSourceProps) {
+  const priorityThreadIds = useAtomValue(atoms.priorityThreadIdsAtom);
+  const revalidateCapabilities = useSetAtom(revalidateBridgeCapabilitiesAtom);
+  const { refreshAttentionRequests } = useDrawerAttentionRequests(
+    entry.api,
+    entry.ws,
+    active,
+    atoms,
+  );
+  const {
+    loadChats,
+    removeChat,
+    restoreChat,
+    retryDeepChatListRef,
+    cancelChatListStream,
+    resetPollTimer,
+  } = useDrawerChatLoading(entry.api, entry.ws, active, priorityThreadIds, entry.profile.id, atoms);
+
+  useEffect(() => {
+    void revalidateCapabilities({ profileId: entry.profile.id });
+  }, [entry.api, entry.profile.id, revalidateCapabilities]);
+
+  useLayoutEffect(() => {
+    const registry = registryRef.current;
+    const actions: ProfileSourceActions = {
+      entry,
+      atoms,
+      loadChats,
+      removeChat,
+      restoreChat,
+      retryDeepChatList: () => retryDeepChatListRef.current(),
+      cancelChatListStream,
+      resetPollTimer,
+      refreshAttentionRequests,
+    };
+    registry.set(entry.profile.id, actions);
+    return () => {
+      if (registry.get(entry.profile.id) === actions) {
+        registry.delete(entry.profile.id);
+      }
+    };
+  }, [
+    atoms,
+    cancelChatListStream,
+    entry,
+    loadChats,
+    refreshAttentionRequests,
+    registryRef,
+    removeChat,
+    resetPollTimer,
+    restoreChat,
+    retryDeepChatListRef,
+  ]);
+
+  return null;
+});
+
 interface DrawerContentStateEffectsProps {
   active: boolean;
   refreshAttentionRequests: () => Promise<void>;
   resetPollTimer: (delay?: number, forceRefresh?: boolean) => void;
-}
-
-function useProfileDrawerContentAtoms(
-  profileId: string | null,
-  wsConnected: boolean,
-): DrawerContentAtoms {
-  const scopeRef = useRef<{ atoms: DrawerContentAtoms; profileId: string | null } | null>(null);
-  if (!scopeRef.current || scopeRef.current.profileId !== profileId) {
-    scopeRef.current = {
-      atoms: createDrawerContentAtoms({ profileId, wsConnected }),
-      profileId,
-    };
-  }
-  return scopeRef.current.atoms;
 }
 
 function DrawerContentStateEffects({
@@ -126,58 +253,118 @@ export const DrawerContent = memo(function DrawerContentComponent({
   active,
   onClose,
 }: DrawerContentProps) {
-  const api = useBridgeApi();
-  const ws = useBridgeWs();
+  const entries = useAtomValue(allProfileClientsAtom);
   const store = useStore();
-  const contentAtoms = useProfileDrawerContentAtoms(api.profileId, ws.isConnected);
-  const priorityThreadIds = useAtomValue(contentAtoms.priorityThreadIdsAtom);
+  const revalidateCapabilities = useSetAtom(revalidateBridgeCapabilitiesAtom);
   const onSelectChat = useSetAtom(selectChatAtom);
   const onNewChat = useSetAtom(startNewChatAtom);
   const onNavigate = useSetAtom(navigateAtom);
   const onOpenConnection = useSetAtom(openBridgeConnectionAtom);
-  const { refreshAttentionRequests } = useDrawerAttentionRequests(api, ws, active, contentAtoms);
-  const {
-    loadChats,
-    removeChat,
-    restoreChat,
-    retryDeepChatListRef,
-    cancelChatListStream,
-    resetPollTimer,
-  } = useDrawerChatLoading(api, ws, active, priorityThreadIds, api.profileId, contentAtoms);
-  const { refresh: refreshAgentMetadata } = useBridgeCapabilitiesResource();
+  const sourceAtomsByProfileRef = useRef<Map<string, DrawerContentAtoms>>(new Map());
+  const sourceRegistryRef = useRef<Map<string, ProfileSourceActions>>(new Map());
+
+  const sourceBundles = useMemo(() => {
+    const map = sourceAtomsByProfileRef.current;
+    const activeIds = new Set(entries.map((entry) => entry.profile.id));
+    for (const id of map.keys()) {
+      if (!activeIds.has(id)) {
+        map.delete(id);
+      }
+    }
+    return entries.map((entry) => {
+      let atoms = map.get(entry.profile.id);
+      if (!atoms) {
+        atoms = createDrawerContentAtoms({
+          profileId: entry.profile.id,
+          wsConnected: entry.ws.isConnected,
+        });
+        map.set(entry.profile.id, atoms);
+      }
+      return { profile: entry.profile, atoms };
+    });
+  }, [entries]);
+
+  const unifiedAtomsRef = useRef<DrawerContentAtoms | null>(null);
+  if (!unifiedAtomsRef.current) {
+    unifiedAtomsRef.current = createDrawerContentAtoms({
+      profileId: null,
+      wsConnected: entries.every((entry) => entry.ws.isConnected),
+      initialSourceBundles: sourceBundles,
+    });
+  }
+  const contentAtoms = unifiedAtomsRef.current;
+
+  useLayoutEffect(() => {
+    store.set(contentAtoms.sourceBundlesAtom, sourceBundles);
+  }, [contentAtoms, sourceBundles, store]);
+
+  const cancelChatListStreams = useCallback(() => {
+    for (const source of sourceRegistryRef.current.values()) {
+      source.cancelChatListStream();
+    }
+  }, []);
+
+  const refreshAttentionRequests = useCallback(async () => {
+    await Promise.all(
+      Array.from(sourceRegistryRef.current.values(), (source) => source.refreshAttentionRequests()),
+    );
+  }, []);
+
+  const resetPollTimer = useCallback((delay?: number, forceRefresh?: boolean) => {
+    for (const source of sourceRegistryRef.current.values()) {
+      source.resetPollTimer(delay, forceRefresh);
+    }
+  }, []);
+
+  const retryDeepChatListRef = useRef<() => Promise<void>>(async () => {
+    await Promise.all(
+      Array.from(sourceRegistryRef.current.values(), (source) => source.retryDeepChatList()),
+    );
+  });
 
   const handleOpenConnection = useCallback(() => {
-    cancelChatListStream();
+    cancelChatListStreams();
     onOpenConnection();
-  }, [cancelChatListStream, onOpenConnection]);
+  }, [cancelChatListStreams, onOpenConnection]);
 
   const refreshDrawer = useCallback(async () => {
-    await Promise.all([loadChats(true, true), refreshAttentionRequests(), refreshAgentMetadata()]);
-  }, [loadChats, refreshAgentMetadata, refreshAttentionRequests]);
+    const sources = Array.from(sourceRegistryRef.current.values());
+    await Promise.all(
+      sources.flatMap((source) => [
+        source.loadChats(true, true),
+        source.refreshAttentionRequests(),
+        revalidateCapabilities({ profileId: source.entry.profile.id, force: true }),
+      ]),
+    );
+  }, [revalidateCapabilities]);
 
   const handleSelectChat = useCallback(
-    (chatId: string) => {
+    (profileId: string, chatId: string) => {
       void feedback.selection();
-      cancelChatListStream();
+      cancelChatListStreams();
       onClose?.();
-      onSelectChat(chatId);
+      onSelectChat(profileId ? { profileId, chatId } : chatId);
     },
-    [cancelChatListStream, onClose, onSelectChat],
+    [cancelChatListStreams, onClose, onSelectChat],
   );
 
   const handleNewChat = useCallback(() => {
     Keyboard.dismiss();
-    cancelChatListStream();
+    cancelChatListStreams();
     onNewChat();
-  }, [cancelChatListStream, onNewChat]);
+  }, [cancelChatListStreams, onNewChat]);
 
   /**
-   * Removes the row before the bridge answers so the list feels immediate, and puts it back when
-   * the agent refuses so the drawer never lies about what still exists.
+   * Removes the row before the owning host answers so the list feels immediate, and puts it back
+   * when the agent refuses so the drawer never lies about what still exists.
    */
   const handleDeleteChat = useCallback(
-    async (chatId: string): Promise<boolean> => {
-      const chats = store.get(contentAtoms.chatsAtom);
+    async (profileId: string, chatId: string): Promise<boolean> => {
+      const source = sourceRegistryRef.current.get(profileId);
+      if (!source) {
+        return false;
+      }
+      const chats = store.get(source.atoms.chatsAtom);
       const family = buildChatDeletionFamily(chats, chatId);
       if (store.get(confirmSessionDeletionAtom)) {
         const chat = chats.find((entry) => entry.id === chatId);
@@ -200,11 +387,11 @@ export const DrawerContent = memo(function DrawerContentComponent({
       }
       void feedback.destructive();
       for (const affectedChatId of family.chatIds) {
-        removeChat(affectedChatId);
+        source.removeChat(affectedChatId);
       }
-      const deletedChatIds = await deleteChatFamily(api, family);
+      const deletedChatIds = await deleteChatFamily(source.entry.api, family);
       if (!deletedChatIds) {
-        restoreChatFamilies([family], restoreChat);
+        restoreChatFamilies([family], source.restoreChat);
         Alert.alert(
           'Could not delete session',
           'The session was restored. Check the bridge connection and try again.',
@@ -212,43 +399,44 @@ export const DrawerContent = memo(function DrawerContentComponent({
         return false;
       }
       const selectedChatId = store.get(selectedChatIdAtom);
-      if (selectedChatId && family.chatIds.has(selectedChatId)) {
+      const activeProfileId = store.get(activeProfileIdAtom);
+      if (selectedChatId && activeProfileId === profileId && family.chatIds.has(selectedChatId)) {
         onNewChat({ keepDrawerOpen: true });
       }
       return true;
     },
-    [api, contentAtoms, onNewChat, removeChat, restoreChat, store],
+    [onNewChat, store],
   );
 
   const handleNavigate = useCallback(
     (screen: DrawerScreen) => {
-      cancelChatListStream();
+      cancelChatListStreams();
       onNavigate(screen);
     },
-    [cancelChatListStream, onNavigate],
+    [cancelChatListStreams, onNavigate],
   );
 
   /**
-   * Bulk sibling of `handleDeleteChat`: one confirmation for the whole selection, one optimistic
-   * removal pass, then a per-session delete. Sessions the bridge refuses are restored and stay
-   * selected so the user can retry exactly those without rebuilding the selection.
+   * Bulk sibling of `handleDeleteChat` across every profile in the unified drawer: one
+   * confirmation for the whole selection, one optimistic removal pass, then per-profile deletes
+   * routed to each session's owning host.
    */
   const handleDeleteSelectedChats = useCallback(async (): Promise<boolean> => {
-    const selectedChatIds = store.get(contentAtoms.selectedChatIdsAtom);
-    if (selectedChatIds.size === 0) {
+    const selectedSessionKeys = store.get(contentAtoms.selectedChatIdsAtom);
+    if (selectedSessionKeys.size === 0) {
       return false;
     }
-    const chats = store.get(contentAtoms.chatsAtom);
-    const { families, affectedChatIds } = buildBulkDeletionPlan(chats, selectedChatIds);
-    if (families.length === 0) {
+    const { plans, linkedCount } = buildUnifiedBulkDeletionPlans(
+      selectedSessionKeys,
+      sourceRegistryRef.current,
+      (atoms) => store.get(atoms.chatsAtom),
+    );
+    if (plans.length === 0) {
       store.set(contentAtoms.resetSelectionAtom);
       return false;
     }
     if (store.get(confirmSessionDeletionAtom)) {
-      const linkedCount = Array.from(affectedChatIds).filter(
-        (chatId) => !selectedChatIds.has(chatId),
-      ).length;
-      const { title, message } = describeBulkDeletion(selectedChatIds.size, linkedCount);
+      const { title, message } = describeBulkDeletion(selectedSessionKeys.size, linkedCount);
       const confirmed = await confirmAction({
         title,
         message,
@@ -260,29 +448,68 @@ export const DrawerContent = memo(function DrawerContentComponent({
       }
     }
     void feedback.destructive();
-    for (const chatId of affectedChatIds) {
-      removeChat(chatId);
+    for (const plan of plans) {
+      for (const chatId of plan.affectedChatIds) {
+        plan.source.removeChat(chatId);
+      }
     }
-    const { failedFamilies, deletedChatIds } = await deleteChatFamilies(api, families);
-    if (failedFamilies.length > 0) {
-      const restoredChatIds = restoreChatFamilies(failedFamilies, restoreChat);
-      const { title, message } = describeBulkDeleteFailure(failedFamilies.length);
+
+    let failedCount = 0;
+    const restoredKeys = new Set<string>();
+    const activeProfileId = store.get(activeProfileIdAtom);
+    const selectedChatId = store.get(selectedChatIdAtom);
+    let deletedActiveChat = false;
+    for (const plan of plans) {
+      const { failedFamilies, deletedChatIds } = await deleteChatFamilies(
+        plan.source.entry.api,
+        plan.families,
+      );
+      failedCount += failedFamilies.length;
+      for (const chatId of restoreChatFamilies(failedFamilies, plan.source.restoreChat)) {
+        restoredKeys.add(drawerSessionKey(plan.profileId, chatId));
+      }
+      if (
+        selectedChatId &&
+        activeProfileId === plan.profileId &&
+        deletedChatIds.has(selectedChatId)
+      ) {
+        deletedActiveChat = true;
+      }
+    }
+
+    if (failedCount > 0) {
+      const { title, message } = describeBulkDeleteFailure(failedCount);
       Alert.alert(title, message);
       store.set(
         contentAtoms.selectedChatIdsAtom,
-        new Set(Array.from(selectedChatIds).filter((chatId) => restoredChatIds.has(chatId))),
+        new Set(Array.from(selectedSessionKeys).filter((key) => restoredKeys.has(key))),
       );
     } else {
       store.set(contentAtoms.resetSelectionAtom);
     }
-    const selectedChatId = store.get(selectedChatIdAtom);
-    if (selectedChatId && deletedChatIds.has(selectedChatId)) {
+    if (deletedActiveChat) {
       onNewChat({ keepDrawerOpen: true });
     }
-    return failedFamilies.length === 0;
-  }, [api, contentAtoms, onNewChat, removeChat, restoreChat, store]);
+    return failedCount === 0;
+  }, [contentAtoms, onNewChat, store]);
+
   return (
     <DrawerContentAtomsContext.Provider value={contentAtoms}>
+      {entries.map((entry, index) => {
+        const bundle = sourceBundles[index];
+        if (!bundle) {
+          return null;
+        }
+        return (
+          <ProfileDrawerSource
+            key={entry.profile.id}
+            active={active}
+            atoms={bundle.atoms}
+            entry={entry}
+            registryRef={sourceRegistryRef}
+          />
+        );
+      })}
       <DrawerContentStateEffects
         active={active}
         refreshAttentionRequests={refreshAttentionRequests}

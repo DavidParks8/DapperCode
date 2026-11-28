@@ -60,6 +60,6 @@ export function installedAgentsFooter(profile: ShellProfile | null): string {
 
 export function profilesFooter(profiles: readonly ShellProfile[]): string {
   return profiles.some(isLocalProfile)
-    ? `Switching profiles opens a new chat there. ${LOCAL_PROFILE_NAME} runs private models offline; a bridge runs the agents installed on your computer.`
-    : 'Switching profiles opens a new chat there.';
+    ? `Sessions from every host appear in one list. ${LOCAL_PROFILE_NAME} runs private models offline; a bridge runs the agents installed on your computer.`
+    : 'Sessions from every paired bridge appear in one list.';
 }

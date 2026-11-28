@@ -13,9 +13,14 @@ import { bridgeProfileStoreAtom } from '@shell/state/appState/atoms';
 import { dispatchDurableAppStateAtom } from '@shell/state/appState/actions';
 import {
   applyRestoredChatSnapshotAtom,
+  openChatWithTransitionAtom,
   resetChatSessionStateAtom,
 } from '@shell/state/chat/actions';
-import { chatSnapshotCacheAtom } from '@shell/state/chat/atoms';
+import {
+  chatSnapshotCacheAtom,
+  newChatRoutePendingAtom,
+  pendingProfileNavigationTargetAtom,
+} from '@shell/state/chat/atoms';
 import { activeBridgeProfileAtom, bridgeProfileTransitioningAtom } from '@shell/state/bridge/atoms';
 
 function selectedSnapshotOf(cache: ChatSnapshotCache | null) {
@@ -111,13 +116,28 @@ export const saveBridgeProfileAtom = atom(
 
 export const switchBridgeProfileAtom = atom(
   null,
-  async (_get, set, profileId: string): Promise<void> => {
+  async (get, set, profileId: string): Promise<void> => {
     set(bridgeProfileTransitioningAtom, true);
     try {
+      const pendingTarget = get(pendingProfileNavigationTargetAtom);
+      const matchedTarget = pendingTarget?.profileId === profileId ? pendingTarget : null;
+      if (matchedTarget) {
+        set(pendingProfileNavigationTargetAtom, null);
+      }
       const nextCache = await loadChatSnapshotCache(profileId);
       await set(dispatchDurableAppStateAtom, { type: 'profiles/switch', profileId });
       set(resetChatSessionStateAtom);
-      set(applyRestoredCacheAtom, nextCache);
+      if (matchedTarget?.chatId === 'new') {
+        set(chatSnapshotCacheAtom, nextCache);
+        set(newChatRoutePendingAtom, true);
+      } else if (matchedTarget) {
+        set(chatSnapshotCacheAtom, nextCache);
+        const cachedSnapshot =
+          nextCache?.entries.find((entry) => entry.chat.id === matchedTarget.chatId)?.chat ?? null;
+        set(openChatWithTransitionAtom, matchedTarget.chatId, cachedSnapshot);
+      } else {
+        set(applyRestoredCacheAtom, nextCache);
+      }
     } finally {
       set(bridgeProfileTransitioningAtom, false);
     }

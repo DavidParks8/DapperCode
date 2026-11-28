@@ -33,6 +33,7 @@ export function useMainScreenAgentThreadSelectorState(
     chatIdRef,
     agentDetailThreadId,
     closeAgentDetail,
+    draftController,
     onPendingOpenChatHandled,
     openAgentDetail,
     openAgentThreadSelectorRef,
@@ -201,11 +202,29 @@ export function useMainScreenAgentThreadSelectorState(
         closeAgentDetail();
         startNewChat();
       },
+      takeNewChatDraft: () => {
+        if (chatIdRef.current !== null) {
+          return null;
+        }
+        const currentDraft = draftController.snapshot().value;
+        if (!currentDraft.trim()) {
+          return null;
+        }
+        draftController.clearDraft();
+        return currentDraft;
+      },
     });
     return () => {
       setMainScreenCommands(null);
     };
-  }, [closeAgentDetail, openChatThread, setMainScreenCommands, startNewChat]);
+  }, [
+    chatIdRef,
+    closeAgentDetail,
+    draftController,
+    openChatThread,
+    setMainScreenCommands,
+    startNewChat,
+  ]);
 
   useLayoutEffect(() => {
     if (!pendingOpenChatId) {

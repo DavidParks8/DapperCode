@@ -19,8 +19,8 @@ import { relativeTime } from '@shell/navigation/drawerContentHelpers';
 import { useDrawerContentAtoms } from '@shell/navigation/drawerContentViewContext';
 
 export interface DrawerChatListProps {
-  handleDeleteChat: (chatId: string) => Promise<boolean>;
-  handleSelectChat: (chatId: string) => void;
+  handleDeleteChat: (profileId: string, chatId: string) => Promise<boolean>;
+  handleSelectChat: (profileId: string, chatId: string) => void;
   refreshDrawer: () => Promise<void>;
   retryDeepChatListRef: RefObject<() => Promise<void>>;
   styles: DrawerContentStyles;
@@ -37,6 +37,7 @@ export const DrawerChatList = memo(function DrawerChatList({
 }: DrawerChatListProps) {
   const atoms = useDrawerContentAtoms();
   const {
+    activeProfileId,
     collapsedLaneKeys,
     isSearching,
     loading,
@@ -138,7 +139,7 @@ export const DrawerChatList = memo(function DrawerChatList({
   return (
     <SectionList
       sections={visibleAttentionSections}
-      keyExtractor={(item) => item.chat.id}
+      keyExtractor={(item) => item.rowKey}
       style={styles.list}
       contentContainerStyle={styles.listContent}
       showsVerticalScrollIndicator={false}
@@ -214,17 +215,23 @@ export const DrawerChatList = memo(function DrawerChatList({
       }}
       renderSectionFooter={() => <View style={styles.laneFooter} />}
       renderItem={({ item, index, section }) => {
-        const isSelected = item.chat.id === selectedChatId;
-        const isChecked = selectedChatIds.has(item.chat.id);
+        const isSelected =
+          item.chat.id === selectedChatId &&
+          (!item.profileId || item.profileId === activeProfileId);
+        const isChecked = selectedChatIds.has(item.rowKey);
         const isLast = index === section.data.length - 1;
         const chatIndent = Math.min(item.indentLevel, 4) * 12;
         const chatTitle = item.chat.title || 'Untitled session';
+        const contextParts = item.sourceLabel
+          ? [item.workspaceLabel, item.agentLabel, item.sourceLabel]
+          : [item.workspaceLabel, item.agentLabel];
+        const contextLabel = contextParts.join(' · ');
         return (
           <SwipeToDeleteRow
             contentBackgroundColor={theme.colors.transparent}
             deleteAccessibilityLabel={`Delete ${chatTitle}`}
             enabled={!selectionMode}
-            onDelete={() => handleDeleteChat(item.chat.id)}
+            onDelete={() => handleDeleteChat(item.profileId, item.chat.id)}
             style={[
               styles.chatItemFrame,
               item.indentLevel > 0 && {
@@ -234,7 +241,7 @@ export const DrawerChatList = memo(function DrawerChatList({
             ]}
           >
             <Pressable
-              accessibilityLabel={`${chatTitle}, ${item.workspaceLabel}, ${item.agentLabel}, ${item.stateLabel}`}
+              accessibilityLabel={`${chatTitle}, ${contextParts.join(', ')}, ${item.stateLabel}`}
               accessibilityHint={
                 selectionMode ? 'Toggles this session for deletion.' : 'Opens this session.'
               }
@@ -250,11 +257,13 @@ export const DrawerChatList = memo(function DrawerChatList({
               }
               onAccessibilityAction={(event) => {
                 if (event.nativeEvent.actionName === 'delete') {
-                  void handleDeleteChat(item.chat.id);
+                  void handleDeleteChat(item.profileId, item.chat.id);
                 }
               }}
               onPress={() =>
-                selectionMode ? toggleChatSelection(item.chat.id) : handleSelectChat(item.chat.id)
+                selectionMode
+                  ? toggleChatSelection(item.rowKey)
+                  : handleSelectChat(item.profileId, item.chat.id)
               }
               testID={`drawer-chat-row-${item.chat.id}`}
             >
@@ -295,7 +304,7 @@ export const DrawerChatList = memo(function DrawerChatList({
                       {item.chat.title || 'Untitled'}
                     </Text>
                     <Text style={styles.chatContext} numberOfLines={1}>
-                      {`${item.workspaceLabel} · ${item.agentLabel}`}
+                      {contextLabel}
                     </Text>
                   </View>
                   <View style={styles.chatItemMeta}>

@@ -319,19 +319,34 @@ describe('new chat run target states', () => {
     expect(store.get(localSetupDismissedAtom)).toBe(false);
   });
 
-  it('scales the capsule while pressed and opens the sheet', async () => {
-    const store = storeWith({
+  it('scales the capsule while pressed, toggles in one tap with two targets, and opens the sheet with three', async () => {
+    const twoTargets = storeWith({
       profiles: [bridge('desk', 'Desk')],
       activeProfileId: 'desk',
       localAvailable: true,
     });
-    await renderIn(store, <NewChatRunTarget />);
+    const view = await renderIn(twoTargets, <NewChatRunTarget />);
 
     expect((await pressedStyle('new-chat-profile-switcher', false))['transform']).toBeUndefined();
     expect((await pressedStyle('new-chat-profile-switcher', true))['transform']).toEqual([
       { scale: 0.97 },
     ]);
 
+    // With two profiles (one bridge + On this iPhone), one tap flips directly without a sheet.
+    await fireEvent.press(screen.getByTestId('new-chat-profile-switcher'));
+    expect(router.replace).toHaveBeenLastCalledWith({
+      pathname: '/profiles/[profileId]/chats/[chatId]',
+      params: { profileId: LOCAL_PROFILE_ID, chatId: 'new' },
+    });
+    await view.unmount();
+
+    // With multiple bridges + On this iPhone, tapping opens the selection sheet.
+    const threeTargets = storeWith({
+      profiles: [bridge('desk', 'Desk'), bridge('lab', 'Lab')],
+      activeProfileId: 'desk',
+      localAvailable: true,
+    });
+    await renderIn(threeTargets, <NewChatRunTarget />);
     await fireEvent.press(screen.getByTestId('new-chat-profile-switcher'));
     expect(expandedState('new-chat-profile-switcher')).toBe(true);
   });

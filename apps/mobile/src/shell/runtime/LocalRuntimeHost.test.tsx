@@ -101,7 +101,7 @@ const mockRuntime = () =>
     '../../features/on-device/runtime/OnDeviceProvider',
   ).mockRuntime;
 
-function storeWith(activeProfileId: string, available = true) {
+function storeWith(activeProfileId: string | null, available = true) {
   const data = createDefaultAppStateData();
   data.bridgeProfiles = {
     activeProfileId,
@@ -121,7 +121,7 @@ function storeWith(activeProfileId: string, available = true) {
   return store;
 }
 
-function setActive(store: ReturnType<typeof storeWith>, activeProfileId: string) {
+function setActive(store: ReturnType<typeof storeWith>, activeProfileId: string | null) {
   const snapshot = store.get(appStateSnapshotAtom);
   store.set(appStateSnapshotAtom, {
     ...snapshot,
@@ -145,18 +145,25 @@ describe('LocalRuntimeHost', () => {
     act(() => router.replace('/profiles/bridge-1/chats/new'));
   });
 
-  it('owns a runtime and transport only while the local profile is open', () => {
+  it('keeps the local runtime alive across bridge and local profiles, and disposes when closed', () => {
     const store = storeWith('bridge-1');
     const tree = render(store);
-    expect(store.get(localTransportAtom)).toBeNull();
-
-    act(() => setActive(store, LOCAL_PROFILE_ID));
     const transport = store.get(localTransportAtom);
     expect(transport?.isConnected).toBe(true);
+    expect(store.get(localRuntimeAtom)).toMatchObject({ id: 'runtime' });
+    expect(store.get(wsClientAtom)).not.toBe(transport);
+
+    act(() => setActive(store, LOCAL_PROFILE_ID));
+    expect(store.get(localTransportAtom)).toBe(transport);
     expect(store.get(wsClientAtom)).toBe(transport);
+
+    // Returning to a desktop bridge keeps the local runtime alive for the unified sessions list.
+    act(() => setActive(store, 'bridge-1'));
+    expect(store.get(localTransportAtom)).toBe(transport);
     expect(store.get(localRuntimeAtom)).toMatchObject({ id: 'runtime' });
 
-    act(() => setActive(store, 'bridge-1'));
+    // Closing the active profile disposes the local runtime and transport cleanly.
+    act(() => setActive(store, null));
     expect(store.get(localTransportAtom)).toBeNull();
     expect(store.get(localRuntimeAtom)).toBeNull();
     expect(transport?.isConnected).toBe(false);
@@ -184,7 +191,7 @@ describe('LocalRuntimeHost', () => {
     });
     expect(store.get(localAgentPresenceAtom)?.status.kind).toBe('attention');
 
-    act(() => setActive(store, 'bridge-1'));
+    act(() => setActive(store, null));
     expect(store.get(localAgentPresenceAtom)).toBeNull();
     act(() => mockRuntime.change({ downloaded: true }));
     act(() => tree.unmount());
@@ -322,8 +329,8 @@ describe('LocalRuntimeHost', () => {
     act(() => tree.unmount());
   });
 
-  it('owns no runtime outside the local profile, even at a retired /on-device link, or where unsupported', () => {
-    const store = storeWith('bridge-1');
+  it('owns no runtime when no profile is open or where unsupported', () => {
+    const store = storeWith(null);
     act(() => router.replace('/on-device/models'));
     const tree = render(store);
     expect(store.get(localRuntimeAtom)).toBeNull();

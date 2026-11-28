@@ -6,6 +6,8 @@ import type {
 } from '@bridge/types/types';
 import {
   buildDrawerAttentionModel,
+  buildUnifiedDrawerAttentionModel,
+  drawerSessionKey,
   getDrawerFolderPickerLabels,
 } from '@shell/navigation/drawerAttention';
 
@@ -332,5 +334,103 @@ describe('the drawer footer count agrees with the list above it', () => {
 
     expect(model.sessionCount).toBe(2);
     expect(model.sessionCount).toBe(model.visibleChatCount);
+  });
+});
+
+describe('unified multi-host drawer attention model', () => {
+  it('merges sessions from multiple bridges and On this iPhone into one list with distinct keys and source labels', () => {
+    const model = buildUnifiedDrawerAttentionModel({
+      sources: [
+        {
+          profileId: 'bridge-desk',
+          profileName: 'Desk',
+          isLocal: false,
+          chats: [
+            chat('shared-id', {
+              title: 'Desk review',
+              cwd: '/repo/mobile',
+              agentId: 'codex',
+              updatedAt: '2026-07-20T00:28:00.000Z',
+            }),
+          ],
+          agents,
+          runIndicatorsByThread: {},
+          pendingApprovals: [],
+          pendingUserInputs: [],
+        },
+        {
+          profileId: 'bridge-lab',
+          profileName: 'Lab',
+          isLocal: false,
+          chats: [
+            chat('shared-id', {
+              title: 'Lab build',
+              cwd: '/repo/mobile',
+              agentId: 'copilot',
+              status: 'running',
+              updatedAt: '2026-07-20T00:29:00.000Z',
+            }),
+          ],
+          agents,
+          runIndicatorsByThread: {},
+          pendingApprovals: [],
+          pendingUserInputs: [],
+        },
+        {
+          profileId: 'on-device',
+          profileName: 'On this iPhone',
+          isLocal: true,
+          chats: [
+            chat('local-1', {
+              title: 'Offline draft',
+              cwd: '/On this iPhone/Demo',
+              agentId: 'on-device',
+              updatedAt: '2026-07-20T00:27:00.000Z',
+            }),
+          ],
+          agents: [],
+          runIndicatorsByThread: {},
+          pendingApprovals: [],
+          pendingUserInputs: [],
+        },
+      ],
+      selectedFolderKey: null,
+      workspaceChatLimit: 5,
+    });
+
+    expect(model.sessionCount).toBe(3);
+    expect(model.workingCount).toBe(1);
+    expect(model.recentCount).toBe(2);
+
+    const rows = model.sections.flatMap((section) => section.data);
+    expect(rows.map((row) => row.rowKey)).toEqual([
+      drawerSessionKey('bridge-lab', 'shared-id'),
+      drawerSessionKey('bridge-desk', 'shared-id'),
+      drawerSessionKey('on-device', 'local-1'),
+    ]);
+    // Multi-bridge rows tag their computer; local rows label themselves On this iPhone even before
+    // capabilities load.
+    expect(rows[0]).toMatchObject({
+      profileId: 'bridge-lab',
+      sourceLabel: 'Lab',
+      agentLabel: 'GitHub Copilot',
+    });
+    expect(rows[1]).toMatchObject({
+      profileId: 'bridge-desk',
+      sourceLabel: 'Desk',
+      agentLabel: 'Codex',
+    });
+    expect(rows[2]).toMatchObject({
+      profileId: 'on-device',
+      isLocal: true,
+      sourceLabel: null,
+      agentLabel: 'On this iPhone',
+    });
+    expect(getDrawerFolderPickerLabels(model.folderOptions)).toEqual([
+      'All folders',
+      'mobile — /repo/mobile · Lab',
+      'mobile — /repo/mobile · Desk',
+      'Demo',
+    ]);
   });
 });

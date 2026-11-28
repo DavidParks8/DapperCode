@@ -15,6 +15,7 @@ import {
 import { SettingsGroup, SettingsRow } from '../../features/settings/SettingsList';
 import { openWorkspaceModalAtom } from '../../features/workspace/state/workspaceActions';
 import { controlAccessibilityState, decorativeAccessibilityProps } from '@shared/accessibility';
+import { feedback } from '@shared/feedback';
 import { useAppTheme, type AppTheme } from '@shared/theme';
 import { GlassSurface } from '@shared/ui/glass/GlassSurface';
 import { SelectionSheet } from '@shared/ui/SelectionSheet';
@@ -45,7 +46,7 @@ function ProfileSwitcherSheet({
       visible={visible}
       eyebrow="Profiles"
       title={PROFILE_SWITCHER_TITLE}
-      subtitle="Each profile keeps its own chats. Switching opens a new chat there."
+      subtitle="Choose where this new chat runs. Once started, a session stays on that host."
       options={choices.options(onClose)}
       onClose={onClose}
     />
@@ -192,14 +193,30 @@ export function NewChatRunTarget({ readinessReason }: { readinessReason?: string
   if (!choices.offerChoice) {
     return null;
   }
+  const quickTarget = choices.quickToggleTarget;
+  const handlePress = () => {
+    void feedback.selection();
+    if (quickTarget) {
+      choices.toggleTarget();
+      return;
+    }
+    setVisible(true);
+  };
   return (
     <>
       <Pressable
         accessibilityLabel={switcherLabel(choices)}
-        accessibilityHint="Chooses where this new chat runs."
+        accessibilityHint={
+          quickTarget
+            ? `Switches to ${quickTarget.name} for this new chat. Long press for more options.`
+            : 'Chooses where this new chat runs.'
+        }
         accessibilityRole="button"
-        accessibilityState={controlAccessibilityState({ expanded: visible })}
-        onPress={() => setVisible(true)}
+        accessibilityState={
+          quickTarget ? undefined : controlAccessibilityState({ expanded: visible })
+        }
+        onPress={handlePress}
+        onLongPress={quickTarget ? () => setVisible(true) : undefined}
         style={({ pressed }) => [styles.capsule, pressed && styles.capsulePressed]}
         testID="new-chat-profile-switcher"
       >
@@ -220,7 +237,7 @@ export function NewChatRunTarget({ readinessReason }: { readinessReason?: string
           ) : null}
           <Ionicons
             {...decorativeAccessibilityProps}
-            name="chevron-down"
+            name={quickTarget ? 'swap-horizontal-outline' : 'chevron-down'}
             size={12}
             color={theme.colors.textSecondary}
           />

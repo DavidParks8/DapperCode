@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef } from 'react';
 
 import type { HostBridgeApiClient } from '@bridge/client/client';
 import type { BridgeCapabilities } from '@bridge/types/types';
-import { activeProfileAtom, apiClientAtom } from '@shell/state/bridge/atoms';
+import { activeProfileAtom, allProfileClientsAtom, apiClientAtom } from '@shell/state/bridge/atoms';
 import { profileIdentityKey } from '@shell/state/localProfile';
 
 export const BRIDGE_CAPABILITIES_TTL_MS = 60_000;
@@ -22,6 +22,7 @@ interface BridgeCapabilitiesCacheEntry extends BridgeCapabilitiesResource {
 type BridgeCapabilitiesCache = Record<string, BridgeCapabilitiesCacheEntry | undefined>;
 
 interface RevalidateBridgeCapabilitiesOptions {
+  profileId?: string;
   force?: boolean;
   ttlMs?: number;
 }
@@ -46,6 +47,29 @@ const activeBridgeCapabilitiesIdentityAtom = atom((get) => {
     ? { profileId: profile.id, identityKey: profileIdentityKey(profile), client }
     : null;
 });
+
+/** Validated capability resources by profile id, for surfaces spanning multiple profiles. */
+export const bridgeCapabilitiesByProfileAtom = atom<Record<string, BridgeCapabilitiesResource>>(
+  (get) => {
+    const cache = get(bridgeCapabilitiesCacheAtom);
+    const entries = get(allProfileClientsAtom);
+    const result: Record<string, BridgeCapabilitiesResource> = {};
+    for (const entry of entries) {
+      const identityKey = profileIdentityKey(entry.profile);
+      const cached = cache[entry.profile.id];
+      result[entry.profile.id] =
+        cached?.identityKey === identityKey
+          ? {
+              value: cached.value,
+              fetchedAt: cached.fetchedAt,
+              refreshing: cached.refreshing,
+              error: cached.error,
+            }
+          : EMPTY_RESOURCE;
+    }
+    return result;
+  },
+);
 
 export const activeBridgeCapabilitiesResourceAtom = atom<BridgeCapabilitiesResource>((get) => {
   const identity = get(activeBridgeCapabilitiesIdentityAtom);
@@ -97,7 +121,20 @@ export const revalidateBridgeCapabilitiesAtom = atom(
     set,
     options: RevalidateBridgeCapabilitiesOptions = {},
   ): Promise<BridgeCapabilities | null> => {
-    const identity = get(activeBridgeCapabilitiesIdentityAtom);
+    const identity = options.profileId
+      ? (() => {
+          const entry = get(allProfileClientsAtom).find(
+            (candidate) => candidate.profile.id === options.profileId,
+          );
+          return entry
+            ? {
+                profileId: entry.profile.id,
+                identityKey: profileIdentityKey(entry.profile),
+                client: entry.api,
+              }
+            : null;
+        })()
+      : get(activeBridgeCapabilitiesIdentityAtom);
     if (!identity) {
       return null;
     }

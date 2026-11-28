@@ -38,6 +38,8 @@ import {
   activeProfileIsLocalAtom,
   apiClientAtom,
   bridgeConnectedAtom,
+  bridgeConnectedByProfileAtom,
+  localProfileAvailableAtom,
   shellProfilesAtom,
 } from '@shell/state/bridge/atoms';
 import type { ShellProfile } from '@shell/state/localProfile';
@@ -82,6 +84,7 @@ function cycleWorkspaceChatLimit(current: WorkspaceChatLimit): WorkspaceChatLimi
 interface ConnectionSectionProps {
   activeProfile: ShellProfile | null;
   bridgeConnected: boolean;
+  bridgeConnectedByProfile: Record<string, boolean>;
   /** Whether the open profile has a bridge URL and token to edit. */
   connectionSettings: boolean;
   profiles: ShellProfile[];
@@ -92,6 +95,7 @@ interface ConnectionSectionProps {
 function ConnectionSection({
   activeProfile,
   bridgeConnected,
+  bridgeConnectedByProfile,
   connectionSettings,
   profiles,
   profileId,
@@ -99,12 +103,19 @@ function ConnectionSection({
 }: ConnectionSectionProps) {
   const localSetup = useLocalSetup();
   const openProfile = useSetAtom(openProfileAtom);
-  const present = (profile: ShellProfile) =>
-    describeProfile(profile, {
-      active: profile.id === activeProfile?.id,
-      bridgeConnected,
+  const present = (profile: ShellProfile) => {
+    const hasKnownConnection = Object.prototype.hasOwnProperty.call(
+      bridgeConnectedByProfile,
+      profile.id,
+    );
+    return describeProfile(profile, {
+      active: profile.id === activeProfile?.id || hasKnownConnection,
+      bridgeConnected: hasKnownConnection
+        ? Boolean(bridgeConnectedByProfile[profile.id])
+        : bridgeConnected,
       localSetup,
     });
+  };
   const activeStatus = activeProfile ? present(activeProfile).status : null;
   return (
     <>
@@ -313,9 +324,11 @@ export function SettingsScreen() {
   const styles = useMemo(() => createStyles(theme), [theme]);
   const api = useAtomValue(apiClientAtom);
   const bridgeConnected = useAtomValue(bridgeConnectedAtom);
+  const bridgeConnectedByProfile = useAtomValue(bridgeConnectedByProfileAtom);
   const activeProfile = useAtomValue(activeProfileAtom);
   const activeBridgeProfileId = useAtomValue(activeBridgeProfileAtom)?.id ?? null;
   const localProfile = useAtomValue(activeProfileIsLocalAtom);
+  const localProfileAvailable = useAtomValue(localProfileAvailableAtom);
   const profileId = routeProfileId ?? activeProfile?.id ?? '';
   const profiles = useAtomValue(shellProfilesAtom);
   const features = useAtomValue(activeProfileFeaturesAtom);
@@ -401,12 +414,13 @@ export function SettingsScreen() {
           <ConnectionSection
             activeProfile={activeProfile}
             bridgeConnected={bridgeConnected}
+            bridgeConnectedByProfile={bridgeConnectedByProfile}
             connectionSettings={features.connectionSettings}
             profiles={profiles}
             profileId={profileId}
             router={router}
           />
-          {localProfile ? <LocalProfileSection /> : null}
+          {localProfileAvailable ? <LocalProfileSection /> : null}
 
           <CallingIntegrationSection
             connected={bridgeConnected}

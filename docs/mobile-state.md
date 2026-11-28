@@ -105,10 +105,14 @@ the only cold-start preference; a persisted `preferredExecutionTarget` from olde
 into it when app state loads. Generic state/cache hydration runs once independently of bridge
 effects.
 
-The local native owner is scoped to the shell's `LocalRuntimeHost`, which exists only while the
-local profile is open, and exposes synchronous revision subscriptions through
-`useSyncExternalStore`. It owns native contexts and serialized document writes;
-it never places native promises in atoms or reuses desktop turn/replay state. Local documents are
+The local native owner is scoped to the shell's `LocalRuntimeHost`, which stays mounted whenever
+any profile is open so on-device sessions appear in the unified drawer, On this iPhone settings stay
+accessible from any chat, and in-flight local runs survive viewing a bridge chat (startup/recovery
+overlays only render while the local profile itself is active). Paired bridge profiles likewise keep
+persistent WS/API clients in `bridgeClientEntriesAtom` / `allProfileClientsAtom` so all bridges and
+On this iPhone feed the unified session list simultaneously. It exposes synchronous revision
+subscriptions through `useSyncExternalStore`, owns native contexts and serialized document writes,
+and never places native promises in atoms or reuses desktop turn/replay state. Local documents are
 atomically written in Application Support, separately from desktop profiles and chat caches.
 Interrupted tools are recovered as uncertain, not replayed. See [on-device mode](on-device.md).
 

@@ -32,7 +32,7 @@ import {
 } from '../transcript/controllers/continuationController';
 import type { MainScreenBaseContext } from '../screen/useBaseContext';
 import { useMountTimestampRef } from '../screen/useMountTimestampRef';
-import { interruptedChatCreationAtom } from '@shell/state/chat/atoms';
+import { interruptedChatCreationAtom, pendingNewChatDraftAtom } from '@shell/state/chat/atoms';
 import { consumeInterruptedChatCreationAtom } from '@shell/state/chat/actions';
 import { submissionScopeKey } from '../turn/controllers/submissionController';
 
@@ -210,6 +210,19 @@ export function useMainScreenCoreBootstrap(context: MainScreenCoreBootstrapConte
     undefined,
     draftRecovery,
   );
+  const { draft, setDraft } = draftController;
+  useEffect(() => {
+    if (selectedChatId !== null) {
+      return;
+    }
+    const carried = store.get(pendingNewChatDraftAtom);
+    if (carried && carried.targetProfileId === bridgeProfileId) {
+      store.set(pendingNewChatDraftAtom, null);
+      if (carried.draft.trim().length > 0) {
+        setDraft(carried.draft);
+      }
+    }
+  }, [bridgeProfileId, selectedChatId, setDraft, store]);
   useEffect(() => {
     setError((current) => {
       if (interrupted && selectedChatId === (interrupted.createdChatId ?? null)) {
@@ -218,7 +231,6 @@ export function useMainScreenCoreBootstrap(context: MainScreenCoreBootstrapConte
       return current === INTERRUPTED_CHAT_NOTICE ? null : current;
     });
   }, [interrupted, selectedChatId, setError]);
-  const { draft, setDraft } = draftController;
   const streamingTextRef = useRef<string | null>(null);
   const setStreamingText = useCallback(
     (next: string | null | ((previous: string | null) => string | null)) => {

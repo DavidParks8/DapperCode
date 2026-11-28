@@ -1,6 +1,8 @@
 import type { ChatSummary } from '@bridge/types/types';
 import { DEFAULT_WORKSPACE_CHAT_LIMIT, type WorkspaceChatLimit } from '@shell/state/appSettings';
 import type { DrawerAttentionRow, DrawerAttentionSection } from '@shell/navigation/drawerAttention';
+import type { DrawerContentStyles } from '@shell/navigation/drawerContentStyles';
+import type { LocalAgentPresence } from '@shell/state/local/atoms';
 
 export function sortChats(chats: ChatSummary[]): ChatSummary[] {
   return [...chats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -123,6 +125,8 @@ export function matchesDrawerSearch(row: DrawerAttentionRow, query: string): boo
     row.workspaceLabel,
     row.agentLabel,
     row.chat.agentId,
+    row.profileName,
+    row.sourceLabel,
     row.stateLabel,
   ];
   return haystacks.some(
@@ -150,4 +154,67 @@ export function filterDrawerAttentionSections(
       return { ...section, data, itemCount: data.length };
     })
     .filter((section) => section.data.length > 0);
+}
+
+/** Footer presentation for the local agent (model loading, ready, needs a model). */
+export function localFooterStatus(
+  presence: LocalAgentPresence | null,
+  sessions: string,
+  styles: DrawerContentStyles,
+) {
+  const meta = presence?.status.label ?? sessions;
+  const dots: Record<LocalAgentPresence['status']['kind'], object> = {
+    ready: styles.connectionDotConnected,
+    busy: styles.connectionDotBusy,
+    attention: styles.connectionDotDisconnected,
+    error: styles.connectionDotError,
+  };
+  return {
+    title: 'On this iPhone',
+    meta,
+    label: `On this iPhone, ${meta}. Open settings`,
+    hint: 'Opens Settings for models, workspaces, and profiles.',
+    dot: dots[presence?.status.kind ?? 'ready'],
+  };
+}
+
+/** Footer presentation for one or more paired desktop bridges. */
+export function bridgeFooterStatus(
+  bridgeCount: number,
+  connectedBridgeCount: number,
+  sessions: string,
+  styles: DrawerContentStyles,
+  onOpenConnection: () => void,
+  onOpenSettings: () => void,
+) {
+  const anyConnected = connectedBridgeCount > 0;
+  const dot = anyConnected ? styles.connectionDotConnected : styles.connectionDotDisconnected;
+  if (bridgeCount === 1) {
+    return {
+      title: anyConnected ? 'Bridge connected' : 'Bridge offline',
+      meta: sessions,
+      label: anyConnected
+        ? 'Bridge connected. Edit connection'
+        : 'Bridge offline. Reconnect or edit connection',
+      hint: anyConnected
+        ? 'Opens the bridge connection settings.'
+        : 'Opens the bridge connection settings to reconnect.',
+      dot,
+      onPress: onOpenConnection,
+    };
+  }
+  const title =
+    connectedBridgeCount === bridgeCount
+      ? 'All bridges connected'
+      : anyConnected
+        ? `${String(connectedBridgeCount)} of ${String(bridgeCount)} bridges connected`
+        : 'Bridges offline';
+  return {
+    title,
+    meta: sessions,
+    label: `${title}. Open settings`,
+    hint: 'Opens Settings to manage paired bridges.',
+    dot,
+    onPress: onOpenSettings,
+  };
 }

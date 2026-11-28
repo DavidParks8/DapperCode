@@ -18,5 +18,17 @@ export const pendingMainChatSnapshotAtom = atom<Chat | null>(null);
 // navigation to `/new` is still settling.
 export const newChatRoutePendingAtom = atom(false);
 
+/** One-shot chat destination for a cross-profile navigation (unified drawer or new-chat toggle). */
+export const pendingProfileNavigationTargetAtom = atom<{
+  profileId: string;
+  chatId: string;
+} | null>(null);
+
+/** Unsent new-chat draft carried over when switching inference target before sending. */
+export const pendingNewChatDraftAtom = atom<{
+  targetProfileId: string;
+  draft: string;
+} | null>(null);
+
 // `undefined` means startup restoration is still in progress; `null` means it completed empty.
 export const chatSnapshotCacheAtom = atom<ChatSnapshotCache | null | undefined>(undefined);

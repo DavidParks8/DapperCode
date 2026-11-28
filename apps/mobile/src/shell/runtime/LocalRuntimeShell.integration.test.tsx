@@ -326,7 +326,10 @@ async function press(root: Node, label: string): Promise<void> {
   await settle();
 }
 
-function setActiveProfile(store: ReturnType<typeof createTestStore>, activeProfileId: string) {
+function setActiveProfile(
+  store: ReturnType<typeof createTestStore>,
+  activeProfileId: string | null,
+) {
   const snapshot = store.get(appStateSnapshotAtom);
   store.set(appStateSnapshotAtom, {
     ...snapshot,
@@ -660,7 +663,7 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
         });
         await settle();
       } else if (action === 'profile') {
-        act(() => setActiveProfile(store, 'bridge-1'));
+        act(() => setActiveProfile(store, null));
         await settle();
       } else {
         act(() => tree.unmount());
@@ -1672,7 +1675,7 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
     try {
       await press(root, 'Model, Bonsai 2 2B Q2_0');
       await drive(() => modelPickerOption(root, TRANSITION_B).onPress());
-      act(() => setActiveProfile(store, 'bridge-1'));
+      act(() => setActiveProfile(store, null));
       await settle();
       expect(store.get(localRuntimeAtom)).toBeNull();
       act(() => setActiveProfile(store, LOCAL_PROFILE_ID));
@@ -1722,7 +1725,7 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
     await settle();
     expect(composerText(root)).toBe('Persist this B draft.');
     const executions = [...mockLlama.executions];
-    act(() => setActiveProfile(store, 'bridge-1'));
+    act(() => setActiveProfile(store, null));
     await settle();
     expect(store.get(localRuntimeAtom)).toBeNull();
     expect(mockLlama.resident.size).toBe(0);
@@ -2440,7 +2443,7 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
     act(() => tree.unmount());
   });
 
-  it('disposes the runtime when switching to a desktop profile and restores chats on return', async () => {
+  it('keeps the local runtime alive when viewing a bridge chat, and disposes it when closed', async () => {
     const { tree, root, store, runtime } = await renderShell();
     mockLlama.holdCompletions = true;
     await submit(root, 'Explain the workspace');
@@ -2448,9 +2451,18 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
     const [thread] = runtime.threads.list();
     expect(labeled(root, 'Stop agent')).toBeTruthy();
 
-    // Leaving the profile settles its work: the run stops and the model is released.
+    // Viewing a bridge profile keeps the local runtime alive so unified sessions stay live.
     await act(async () => {
       setActiveProfile(store, 'bridge-1');
+      await flush();
+    });
+    await settle();
+    expect(store.get(localRuntimeAtom)).toBe(runtime);
+    expect(mockLlama.stops).toBe(0);
+
+    // Closing the active profile settles local work: the run stops and the model is released.
+    await act(async () => {
+      setActiveProfile(store, null);
       await flush();
     });
     await settle();

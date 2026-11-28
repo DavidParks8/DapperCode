@@ -156,6 +156,7 @@ import type { PropsWithChildren } from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { getMessageText } from '@bridge/messages';
+import { selectChatAtom } from '@shell/navigation/actions';
 import { LocalBridgeServer } from '../../features/on-device/transport/server';
 import { FakeAgentPort } from '../../features/on-device/transport/testing';
 import { selectedChatAtom } from '../../features/chat/state/session';
@@ -289,5 +290,42 @@ describe('switching from On this iPhone to a desktop bridge', () => {
       mockRemoteCalls.find((call) => call.method === 'bridge/thread/queue/send')?.params,
     ).toMatchObject({ threadId: MOCK_CREATED_THREAD_ID, content: 'Hi' });
     expect(mockRemoteCalls.filter(namesLocalThread)).toEqual([]);
+
+    // Once the desktop session has started, the new-chat target switcher is gone (frozen in place).
+    expect(screen.queryByTestId('new-chat-profile-switcher')).toBeNull();
+
+    // Selecting the earlier on-device session directly from the unified list opens it on on-device
+    // without manual profile switching and stays frozen on on-device.
+    await act(async () => {
+      store.set(selectChatAtom, { profileId: LOCAL_PROFILE_ID, chatId: localThreadId });
+    });
+    await waitFor(() => expect(store.get(activeProfileIdAtom)).toBe(LOCAL_PROFILE_ID));
+    await waitFor(() =>
+      expect(result.getPathname()).toBe(`/profiles/on-device/chats/${localThreadId}`),
+    );
+    await waitFor(() => expect(store.get(selectedChatAtom)?.id).toBe(localThreadId));
+    expect(screen.queryByTestId('new-chat-profile-switcher')).toBeNull();
+  });
+
+  it('toggles a new chat between bridge and On this iPhone in one tap while carrying the unsent draft', async () => {
+    const { store, result } = await renderLocalChat();
+
+    // Move to a new desktop chat first.
+    await fireEvent.press(screen.getByTestId('drawer-profile-switcher'));
+    await fireEvent.press(screen.getByLabelText('Desk'));
+    await waitFor(() => expect(store.get(activeProfileIdAtom)).toBe('desk'));
+    await waitFor(() => expect(result.getPathname()).toBe('/profiles/desk/chats/new'));
+    await waitFor(() => expect(screen.getByTestId('new-chat-profile-switcher')).toBeTruthy());
+
+    // Type an unsent draft on the desktop new-chat screen, then tap the capsule once to flip to
+    // On this iPhone.
+    await fireEvent.changeText(screen.getByLabelText('Message'), 'Carry this prompt across');
+    await fireEvent.press(screen.getByTestId('new-chat-profile-switcher'));
+
+    await waitFor(() => expect(store.get(activeProfileIdAtom)).toBe(LOCAL_PROFILE_ID));
+    expect(result.getPathname()).toBe('/profiles/on-device/chats/new');
+    await waitFor(() =>
+      expect(screen.getByLabelText('Message').props['value']).toBe('Carry this prompt across'),
+    );
   });
 });

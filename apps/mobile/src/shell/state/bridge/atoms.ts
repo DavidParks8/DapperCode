@@ -6,7 +6,7 @@ import { MOBILE_BRIDGE_CLIENT_NAME, MOBILE_BRIDGE_CLIENT_TYPE } from '@bridge/ws
 import { HostBridgeWsClient } from '@bridge/ws/ws';
 import { isUserPresentAppState, supportsNativePushPresence } from '@shell/session/appVisibility';
 import { detectLocalProfileSupport } from '@shell/runtime/localProfileSupport';
-import { getActiveBridgeProfile } from '@shell/state/bridgeProfiles';
+import { getActiveBridgeProfile, type BridgeProfile } from '@shell/state/bridgeProfiles';
 import {
   isLocalProfile,
   LOCAL_PROFILE,
@@ -125,9 +125,123 @@ export const bridgeWorkspaceIdAtom = atom(
 const wsClientOverrideAtom = atom<HostBridgeWsClient | null>(null);
 const apiClientOverrideAtom = atom<HostBridgeApiClient | null>(null);
 
+export interface ProfileClientEntry {
+  profile: ShellProfile;
+  ws: HostBridgeWsClient;
+  api: HostBridgeApiClient;
+}
+
+const bridgeClientCache = new WeakMap<
+  BridgeProfile,
+  { ws: HostBridgeWsClient; api: HostBridgeApiClient }
+>();
+const localApiCache = new WeakMap<HostBridgeWsClient, HostBridgeApiClient>();
+
+function getOrCreateBridgeClientPair(profile: BridgeProfile): {
+  ws: HostBridgeWsClient;
+  api: HostBridgeApiClient;
+} {
+  const cached = bridgeClientCache.get(profile);
+  if (cached) {
+    return cached;
+  }
+  const supportsPushPresence = supportsNativePushPresence(Platform.OS);
+  const authToken = profile.bridgeToken ?? env.hostBridgeToken;
+  const ws = new HostBridgeWsClient(profile.bridgeUrl, {
+    authToken,
+    workspaceId: profile.workspaceId ?? null,
+    clientType: supportsPushPresence ? MOBILE_BRIDGE_CLIENT_TYPE : Platform.OS,
+    clientName: MOBILE_BRIDGE_CLIENT_NAME,
+    getClientForeground: supportsPushPresence
+      ? () => isUserPresentAppState(AppState.currentState)
+      : undefined,
+    allowQueryTokenAuth: env.allowWsQueryTokenAuth,
+  });
+  const api = new HostBridgeApiClient({
+    ws,
+    bridgeUrl: profile.bridgeUrl,
+    authToken,
+    profileId: profile.id,
+  });
+  const pair = { ws, api };
+  bridgeClientCache.set(profile, pair);
+  return pair;
+}
+
+function getOrCreateLocalApiClient(ws: HostBridgeWsClient): HostBridgeApiClient {
+  const cached = localApiCache.get(ws);
+  if (cached) {
+    return cached;
+  }
+  // Local models download and load while the app runs, so the list is always read fresh. The
+  // local runtime stores the whole conversation, so its snapshots replace cached transcripts.
+  const api = new HostBridgeApiClient({
+    ws,
+    bridgeUrl: undefined,
+    authToken: null,
+    profileId: LOCAL_PROFILE_ID,
+    modelListCacheTtlMs: 0,
+    authoritativeHistory: true,
+  });
+  localApiCache.set(ws, api);
+  return api;
+}
+
+/** Persistent WS/API client pairs for every saved bridge profile, keyed by profile identity. */
+export const bridgeClientEntriesAtom = atom<ProfileClientEntry[]>((get) => {
+  const profiles = get(bridgeProfilesAtom);
+  const activeId = get(activeProfileIdAtom);
+  const wsOverride = get(wsClientOverrideAtom);
+  const apiOverride = get(apiClientOverrideAtom);
+  return profiles.map((profile) => {
+    if (profile.id === activeId && (wsOverride || apiOverride)) {
+      if (wsOverride && apiOverride) {
+        return { profile, ws: wsOverride, api: apiOverride };
+      }
+      const pair = getOrCreateBridgeClientPair(profile);
+      const ws = wsOverride ?? pair.ws;
+      const api =
+        apiOverride ??
+        (wsOverride
+          ? new HostBridgeApiClient({
+              ws,
+              bridgeUrl: profile.bridgeUrl,
+              authToken: profile.bridgeToken ?? env.hostBridgeToken,
+              profileId: profile.id,
+            })
+          : pair.api);
+      return { profile, ws, api };
+    }
+    return { profile, ...getOrCreateBridgeClientPair(profile) };
+  });
+});
+
+/** Client pair for the built-in local agent when its runtime host has published a transport. */
+export const localClientEntryAtom = atom<ProfileClientEntry | null>((get) => {
+  if (!get(localProfileAvailableAtom)) {
+    return null;
+  }
+  const activeIsLocal = get(activeProfileIsLocalAtom);
+  const wsOverride = activeIsLocal ? get(wsClientOverrideAtom) : null;
+  const apiOverride = activeIsLocal ? get(apiClientOverrideAtom) : null;
+  const ws = wsOverride ?? get(localTransportAtom);
+  if (!ws) {
+    return null;
+  }
+  const api = apiOverride ?? getOrCreateLocalApiClient(ws);
+  return { profile: LOCAL_PROFILE, ws, api };
+});
+
+/** Every ready profile client pair (all paired bridges + On this iPhone), for unified surfaces. */
+export const allProfileClientsAtom = atom<ProfileClientEntry[]>((get) => {
+  const bridges = get(bridgeClientEntriesAtom);
+  const local = get(localClientEntryAtom);
+  return local ? [...bridges, local] : bridges;
+});
+
 /**
- * The clients are derived from the active bridge profile. Writing to these atoms installs an
- * override, which is the injection seam used by tests.
+ * The clients are derived from the active profile's persistent entry. Writing to these atoms
+ * installs an override, which is the injection seam used by tests.
  */
 export const wsClientAtom = atom(
   (get) => {
@@ -138,23 +252,13 @@ export const wsClientAtom = atom(
     if (get(activeProfileIsLocalAtom)) {
       return get(localTransportAtom);
     }
-    const bridgeUrl = get(bridgeUrlAtom);
-    if (!bridgeUrl) {
+    const activeBridge = get(activeBridgeProfileAtom);
+    if (!activeBridge) {
       return null;
     }
-    const supportsPushPresence = supportsNativePushPresence(Platform.OS);
-    return new HostBridgeWsClient(bridgeUrl, {
-      authToken: get(bridgeTokenAtom) ?? env.hostBridgeToken,
-      workspaceId: get(bridgeWorkspaceIdAtom),
-      clientType: supportsPushPresence ? MOBILE_BRIDGE_CLIENT_TYPE : Platform.OS,
-      clientName: MOBILE_BRIDGE_CLIENT_NAME,
-      getClientForeground: supportsPushPresence
-        ? () => isUserPresentAppState(AppState.currentState)
-        : undefined,
-      allowQueryTokenAuth: env.allowWsQueryTokenAuth,
-    });
+    return getOrCreateBridgeClientPair(activeBridge).ws;
   },
-  (get, set, client: HostBridgeWsClient | null) => {
+  (_get, set, client: HostBridgeWsClient | null) => {
     set(wsClientOverrideAtom, client);
   },
 );
@@ -165,26 +269,34 @@ export const apiClientAtom = atom(
     if (override) {
       return override;
     }
-    const ws = get(wsClientAtom);
-    const bridgeUrl = get(bridgeUrlAtom);
-    if (!ws) {
+    const wsOverride = get(wsClientOverrideAtom);
+    if (wsOverride) {
+      const local = get(activeProfileIsLocalAtom);
+      return new HostBridgeApiClient({
+        ws: wsOverride,
+        bridgeUrl: get(bridgeUrlAtom) ?? undefined,
+        authToken: local ? null : (get(bridgeTokenAtom) ?? env.hostBridgeToken),
+        profileId: get(activeProfileIdAtom),
+        ...(local ? { modelListCacheTtlMs: 0, authoritativeHistory: true } : {}),
+      });
+    }
+    if (get(activeProfileIsLocalAtom)) {
+      const transport = get(localTransportAtom);
+      return transport ? getOrCreateLocalApiClient(transport) : null;
+    }
+    const activeBridge = get(activeBridgeProfileAtom);
+    if (!activeBridge) {
       return null;
     }
-    const local = get(activeProfileIsLocalAtom);
-    return new HostBridgeApiClient({
-      ws,
-      bridgeUrl: bridgeUrl ?? undefined,
-      authToken: local ? null : (get(bridgeTokenAtom) ?? env.hostBridgeToken),
-      profileId: get(activeProfileIdAtom),
-      // Local models download and load while the app runs, so the list is always read fresh. The
-      // local runtime stores the whole conversation, so its snapshots replace cached transcripts.
-      ...(local ? { modelListCacheTtlMs: 0, authoritativeHistory: true } : {}),
-    });
+    return getOrCreateBridgeClientPair(activeBridge).api;
   },
-  (get, set, client: HostBridgeApiClient | null) => {
+  (_get, set, client: HostBridgeApiClient | null) => {
     set(apiClientOverrideAtom, client);
   },
 );
+
+/** Live WebSocket connection status per bridge profile id. */
+export const bridgeConnectedByProfileAtom = atom<Record<string, boolean>>({});
 
 /** Connection status published by the active WebSocket client. */
 export const bridgeConnectedAtom = atom(false);

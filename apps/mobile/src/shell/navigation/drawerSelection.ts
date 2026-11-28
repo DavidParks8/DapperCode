@@ -1,17 +1,18 @@
 import type { ChatSummary } from '@bridge/types/types';
 import type { DrawerAttentionSection } from '@shell/navigation/drawerAttention';
 
-/** Chat ids currently rendered by the drawer list, in visual order. */
+/** Session keys currently rendered by the drawer list, in visual order. */
 export function collectSelectableChatIds(sections: DrawerAttentionSection[]): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const section of sections) {
     for (const row of section.data) {
-      if (seen.has(row.chat.id)) {
+      const key = row.rowKey || row.chat.id;
+      if (seen.has(key)) {
         continue;
       }
-      seen.add(row.chat.id);
-      ids.push(row.chat.id);
+      seen.add(key);
+      ids.push(key);
     }
   }
   return ids;

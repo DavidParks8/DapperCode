@@ -68,7 +68,7 @@ describe('profile presentation', () => {
       'Agents are installed and registered on the desktop host.',
     );
     expect(installedAgentsFooter(LOCAL_PROFILE)).not.toMatch(/desktop/);
-    expect(profilesFooter([bridge])).toBe('Switching profiles opens a new chat there.');
+    expect(profilesFooter([bridge])).toBe('Sessions from every paired bridge appear in one list.');
     expect(profilesFooter([bridge, LOCAL_PROFILE])).toMatch(/On this iPhone runs private models/);
   });
 });
