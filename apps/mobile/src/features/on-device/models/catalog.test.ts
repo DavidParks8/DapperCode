@@ -68,6 +68,48 @@ test('LFM3 offers pinned text quants with hybrid-state memory admission', () => 
   );
 });
 
+test('Qwen3.5 4B Q4_K_M is a pinned hybrid-attention Qwen3.5 entry with matching memory admission', () => {
+  const model = localModelDefinition('qwen35-4b-q4-k-m');
+  expect(model).toMatchObject({
+    name: 'Qwen3.5 4B',
+    family: 'Qwen3.5',
+    parameters: '4B',
+    quantization: 'Q4_K_M',
+    sourceUrl: 'https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF',
+    downloadUrl:
+      'https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c/Qwen3.5-4B-Q4_K_M.gguf',
+    sha256: '217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14',
+    bytes: 3032091584,
+    license: 'Apache-2.0',
+    contextTokens: 4096,
+    maxContextTokens: 262144,
+    // Eight full-attention layers (every fourth of 32 blocks); four KV heads each; 256-wide K and V; FP16 K + V.
+    kvBytesPerToken: 8 * 4 * 256 * 2 * 2,
+    workingBytes: 402653184,
+    // Hybrid recurrent/full-attention model: prompt-state checkpoints need a budget.
+    stateCacheBytes: 134217728,
+    minimumDeviceBytes: 8 * 1024 ** 3,
+    recommended: false,
+  });
+  expect(model.thinking).not.toBe(true);
+  expect(model.runtimeIssue).toBeUndefined();
+  expect(() => requireLocalModelRuntime(model)).not.toThrow();
+  // FP16 KV at the usable minimum context plus working, state-cache, reserve, and weights.
+  expect(modelMemoryBytes(model)).toBe(4_105_833_408);
+  const memory = {
+    physicalBytes: model.minimumDeviceBytes,
+    availableBytes: modelMemoryBytes(model),
+    isSimulator: false,
+  };
+  expect(modelMemoryAdmission(model, memory).status).toBe('ready');
+  expect(modelMemoryAdmission(model, { ...memory, physicalBytes: 4 * 1024 ** 3 }).status).toBe(
+    'unsupported',
+  );
+  expect(modelMemoryAdmission(model, { ...memory, availableBytes: 1 }).status).toBe(
+    'memory_pressure',
+  );
+});
+
 test('catalog licenses retain publisher terms and family copy never refers to another page', () => {
   for (const model of LOCAL_MODEL_CATALOG) {
     expect(model.license).toBe(model.family === 'LFM3' ? 'LFM Open License v1.0' : 'Apache-2.0');

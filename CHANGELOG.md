@@ -4,6 +4,16 @@ All notable DapperCode changes are documented here.
 
 ## 0.1.0 - Unreleased
 
+### Added
+
+- On-device (local) inference gains **Qwen3.5 4B Q4_K_M** in the Qwen3.5 family: a pinned public
+  GGUF (`ggml-org/Qwen3.5-4B-GGUF`, revision `8d43d974efc48399cb58957ad49c8b26bf5a109c`, SHA-256
+  `217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14`, 3,032,091,584 bytes,
+  Apache-2.0) with hybrid-attention memory admission (`kvBytesPerToken` 32,768, 128 MiB prompt-state
+  budget, 384 MiB working reserve, ~4.1 GB at the 4,096-token minimum context, 8 GiB RAM-class
+  floor, up to 262,144-token context). Vision (`mmproj`), draft-head (`mtp`), and BF16 siblings are
+  not offered; no arbitrary model import.
+
 ### Fixed
 
 - The model picker's Close button no longer sits in the rounded bottom corner of the phone screen
