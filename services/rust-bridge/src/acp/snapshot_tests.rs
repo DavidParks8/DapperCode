@@ -121,6 +121,63 @@ fn message_repositioning_handles_duplicates_self_anchors_and_stale_indexes() {
 }
 
 #[test]
+fn message_repositioning_leaves_stale_target_indexes_untouched() {
+    let mut snapshot = SessionSnapshot::new("agent".into(), "thread".into());
+    snapshot.append_message("anchor".into(), MessageRole::User, "anchor".into(), None);
+    snapshot.append_message(
+        "history-only".into(),
+        MessageRole::User,
+        "history only".into(),
+        None,
+    );
+    snapshot
+        .timeline
+        .retain(|entry| entry.canonical_id != "history-only");
+    snapshot.append_message(
+        "timeline-only".into(),
+        MessageRole::User,
+        "timeline only".into(),
+        None,
+    );
+    snapshot
+        .history
+        .retain(|entry| entry.canonical_id != "timeline-only");
+
+    let timeline_before = snapshot
+        .timeline
+        .iter()
+        .map(|entry| (entry.canonical_id.clone(), entry.sequence))
+        .collect::<Vec<_>>();
+    let history_before = snapshot
+        .history
+        .iter()
+        .map(|entry| (entry.canonical_id.clone(), entry.sequence))
+        .collect::<Vec<_>>();
+
+    snapshot.reposition_message_after("history-only", "anchor");
+    snapshot.reposition_message_after("timeline-only", "anchor");
+    snapshot.reposition_message_at_start("missing");
+    snapshot.reposition_message_at_start("timeline-only");
+
+    assert_eq!(
+        snapshot
+            .timeline
+            .iter()
+            .map(|entry| (entry.canonical_id.clone(), entry.sequence))
+            .collect::<Vec<_>>(),
+        timeline_before,
+    );
+    assert_eq!(
+        snapshot
+            .history
+            .iter()
+            .map(|entry| (entry.canonical_id.clone(), entry.sequence))
+            .collect::<Vec<_>>(),
+        history_before,
+    );
+}
+
+#[test]
 fn tool_timing_keeps_first_observation_and_freezes_terminal_time() {
     let mut snapshot = SessionSnapshot::new("agent".to_string(), "thread".to_string());
     snapshot.apply_at(&tool("tool", None, ToolCallStatus::InProgress), 1_000);

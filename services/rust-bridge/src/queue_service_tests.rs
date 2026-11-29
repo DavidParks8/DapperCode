@@ -1,19 +1,20 @@
 use super::{
-    definitive_settlement_was_interrupted, json, mpsc, normalize_queue_pending, Arc, AtomicBool,
-    AtomicU64, BridgeQueueService, BridgeQueueSubmissionReceipt, BridgeQueuedMessageEntry,
-    BridgeThreadQueueCancelRequest, BridgeThreadQueueDisposition,
-    BridgeThreadQueueEditCommitRequest, BridgeThreadQueueEditRequest, BridgeThreadQueueError,
-    BridgeThreadQueueRuntime, BridgeThreadQueueSendRequest, BridgeThreadQueueSendResponse,
-    BridgeThreadQueueSteerRequest, CanonicalHubEvent, ClientHub, DurableQueueReceipt,
-    DurableQueueReceiptFile, DurableQueueSubmissions, Duration, HashMap, HashSet, Notify, Ordering,
-    PendingApproval, PendingSteerDispatch, PendingUserInputRequest, QueueCompletionDisposition,
-    QueueRuntimeDispatcher, QueueRuntimeSnapshot, QueueSubmissionCancelOutcome,
-    ThreadRetirementFence, Value, VecDeque, DEFINITIVE_SETTLEMENT_INTERRUPTED_PREFIX,
-    INDETERMINATE_OPERATION_PREFIX, INTERNAL_NOTIFICATION_CHANNEL_CAPACITY, PUSH_ID_MAX_BYTES,
-    QUEUE_COMPLETION_DISPOSITION_LIMIT, QUEUE_IDENTIFIER_MAX_BYTES, QUEUE_MAX_BYTES_PER_THREAD,
-    QUEUE_MAX_CONTENT_BYTES, QUEUE_MAX_ITEMS_PER_THREAD, QUEUE_MAX_ITEM_BYTES,
-    QUEUE_RECEIPT_STORE_MAX_BYTES, SCHEDULED_PROMPT_PUBLIC_ACTION_ERROR,
-    SCHEDULED_PROMPT_SUBMISSION_PREFIX, SUBMISSION_DEDUPE_LIMIT,
+    definitive_settlement_was_interrupted, json, mpsc, normalize_queue_pending,
+    replace_turn_start_text, Arc, AtomicBool, AtomicU64, BridgeQueueService,
+    BridgeQueueSubmissionReceipt, BridgeQueuedMessageEntry, BridgeThreadQueueCancelRequest,
+    BridgeThreadQueueDisposition, BridgeThreadQueueEditCommitRequest, BridgeThreadQueueEditRequest,
+    BridgeThreadQueueError, BridgeThreadQueueRuntime, BridgeThreadQueueSendRequest,
+    BridgeThreadQueueSendResponse, BridgeThreadQueueSteerRequest, CanonicalHubEvent, ClientHub,
+    DurableQueueReceipt, DurableQueueReceiptFile, DurableQueueSubmissions, Duration, HashMap,
+    HashSet, Notify, Ordering, PendingApproval, PendingSteerDispatch, PendingUserInputRequest,
+    QueueCompletionDisposition, QueueRuntimeDispatcher, QueueRuntimeSnapshot,
+    QueueSubmissionCancelOutcome, ThreadRetirementFence, Value, VecDeque,
+    DEFINITIVE_SETTLEMENT_INTERRUPTED_PREFIX, INDETERMINATE_OPERATION_PREFIX,
+    INTERNAL_NOTIFICATION_CHANNEL_CAPACITY, PUSH_ID_MAX_BYTES, QUEUE_COMPLETION_DISPOSITION_LIMIT,
+    QUEUE_IDENTIFIER_MAX_BYTES, QUEUE_MAX_BYTES_PER_THREAD, QUEUE_MAX_CONTENT_BYTES,
+    QUEUE_MAX_ITEMS_PER_THREAD, QUEUE_MAX_ITEM_BYTES, QUEUE_RECEIPT_STORE_MAX_BYTES,
+    SCHEDULED_PROMPT_PUBLIC_ACTION_ERROR, SCHEDULED_PROMPT_SUBMISSION_PREFIX,
+    SUBMISSION_DEDUPE_LIMIT,
 };
 use std::sync::Mutex as StdMutex;
 
@@ -4029,6 +4030,150 @@ async fn queued_message_edit_rejects_dispatch_and_steer_races() {
 }
 
 #[tokio::test]
+async fn queued_message_edit_rejects_remaining_busy_and_non_front_states() {
+    let edit_request = || BridgeThreadQueueEditRequest {
+        thread_id: "thread".to_string(),
+        item_id: "item".to_string(),
+    };
+
+    let (service, _) = service_with_runtime(&["item"], &[]).await;
+    service
+        .threads
+        .write()
+        .await
+        .get_mut("thread")
+        .unwrap()
+        .turn_start_in_flight = true;
+    assert!(service
+        .start_message_edit(edit_request())
+        .await
+        .expect_err("an in-flight turn start blocks editing")
+        .contains("busy"));
+
+    let (service, _) = service_with_runtime(&["item"], &[]).await;
+    service
+        .threads
+        .write()
+        .await
+        .get_mut("thread")
+        .unwrap()
+        .action_in_flight_item_id = Some("item".to_string());
+    assert!(service
+        .start_message_edit(edit_request())
+        .await
+        .expect_err("an in-flight queue action blocks editing")
+        .contains("busy"));
+
+    let (service, _) = service_with_runtime(&["item"], &[]).await;
+    let (_, agent_message, _) = agent_message_fixture("readonly");
+    service
+        .threads
+        .write()
+        .await
+        .get_mut("thread")
+        .unwrap()
+        .items
+        .front_mut()
+        .unwrap()
+        .agent_message = Some(agent_message);
+    assert!(service
+        .start_message_edit(edit_request())
+        .await
+        .expect_err("agent messages are read-only")
+        .contains("read-only"));
+
+    let (service, _) = service_with_runtime(&["item"], &[]).await;
+    service
+        .threads
+        .write()
+        .await
+        .get_mut("thread")
+        .unwrap()
+        .steer_prepare_in_flight = true;
+    assert!(service
+        .start_message_edit(edit_request())
+        .await
+        .expect_err("steer preparation blocks editing")
+        .contains("steering"));
+
+    let (service, _) = service_with_runtime(&["item"], &[]).await;
+    service
+        .threads
+        .write()
+        .await
+        .get_mut("thread")
+        .unwrap()
+        .steer_dispatch_in_flight = Some(PendingSteerDispatch {
+        entry: queued("steer"),
+        expected_turn_id: "turn".to_string(),
+        expected_run_id: "run".to_string(),
+        prompt_generation: 7,
+        crossed_completion_boundary: false,
+    });
+    assert!(service
+        .start_message_edit(edit_request())
+        .await
+        .expect_err("steer dispatch blocks editing")
+        .contains("steering"));
+
+    let (service, _) = service_with_runtime(&["other", "item"], &[]).await;
+    let other_edit = service
+        .start_message_edit(BridgeThreadQueueEditRequest {
+            thread_id: "thread".to_string(),
+            item_id: "other".to_string(),
+        })
+        .await
+        .expect("the first queue item starts editing");
+    assert_eq!(other_edit.queue.editing_item_id.as_deref(), Some("other"));
+    assert!(service
+        .start_message_edit(edit_request())
+        .await
+        .expect_err("another item is being edited")
+        .contains("another queued message"));
+    assert_eq!(
+        service
+            .read_queue("thread")
+            .await
+            .editing_item_id
+            .as_deref(),
+        Some("other"),
+    );
+
+    let (service, _) = service_with_runtime(&["first", "item"], &[]).await;
+    assert!(service
+        .start_message_edit(edit_request())
+        .await
+        .expect_err("only the next queued message can be edited")
+        .contains("only the next"));
+
+    let (service, _) = service_with_runtime(&["item"], &[]).await;
+    {
+        let mut threads = service.threads.write().await;
+        let runtime = threads.get_mut("thread").unwrap();
+        runtime.editing_item_id = Some("item".to_string());
+        runtime.last_error = Some(BridgeThreadQueueError {
+            message: "preserved while editing".to_string(),
+            operation: "dispatch".to_string(),
+            at: "before edit".to_string(),
+            item_id: Some("item".to_string()),
+        });
+    }
+    let resumed = service
+        .start_message_edit(edit_request())
+        .await
+        .expect("the same item can resume editing");
+    assert_eq!(resumed.queue.editing_item_id.as_deref(), Some("item"));
+    assert_eq!(
+        resumed
+            .queue
+            .last_error
+            .as_ref()
+            .map(|error| error.message.as_str()),
+        Some("preserved while editing"),
+    );
+}
+
+#[tokio::test]
 async fn queued_message_edit_enforces_thread_byte_budget() {
     let (service, _) = service_with_runtime(&["item", "other"], &[]).await;
     {
@@ -4064,6 +4209,144 @@ async fn queued_message_edit_enforces_thread_byte_budget() {
             .editing_item_id
             .as_deref(),
         Some("item"),
+    );
+}
+
+#[tokio::test]
+async fn queued_message_edit_rejects_invalid_content_and_turn_shapes() {
+    let (service, _) = service_with_runtime(&["item"], &[]).await;
+    let edit_request = || BridgeThreadQueueEditRequest {
+        thread_id: "thread".to_string(),
+        item_id: "item".to_string(),
+    };
+    let commit_request = |content: String| BridgeThreadQueueEditCommitRequest {
+        thread_id: "thread".to_string(),
+        item_id: "item".to_string(),
+        content,
+    };
+
+    assert!(service
+        .commit_message_edit(commit_request(" \n ".to_string()))
+        .await
+        .expect_err("empty edited content is rejected")
+        .contains("must not be empty"));
+    assert!(service
+        .commit_message_edit(commit_request("x".repeat(QUEUE_MAX_CONTENT_BYTES + 1)))
+        .await
+        .expect_err("oversized edited content is rejected")
+        .contains("exceeds"));
+    assert!(service
+        .commit_message_edit(commit_request("valid".to_string()))
+        .await
+        .expect_err("an edit must be started before committing")
+        .contains("not being edited"));
+    assert!(service
+        .cancel_message_edit(edit_request())
+        .await
+        .expect_err("an edit must be started before cancelling")
+        .contains("not being edited"));
+
+    service
+        .start_message_edit(edit_request())
+        .await
+        .expect("edit starts");
+    for (turn_start, expected_error) in [
+        (json!({"payload": "missing input"}), "input is unavailable"),
+        (json!({"input": []}), "text input is unavailable"),
+    ] {
+        service
+            .threads
+            .write()
+            .await
+            .get_mut("thread")
+            .unwrap()
+            .items
+            .front_mut()
+            .unwrap()
+            .turn_start = turn_start;
+        assert!(service
+            .commit_message_edit(commit_request("valid".to_string()))
+            .await
+            .expect_err("malformed turnStart is rejected")
+            .contains(expected_error));
+    }
+
+    let original_content = "content-item";
+    let replacement = "y".repeat(QUEUE_MAX_CONTENT_BYTES - 1);
+    let empty_turn_start = json!({
+        "input": [{"type": "text", "text": "old"}],
+        "payload": "",
+    });
+    let empty_turn_start_bytes = serde_json::to_vec(&empty_turn_start)
+        .expect("empty turnStart serializes")
+        .len();
+    let target_turn_start_bytes = QUEUE_MAX_ITEM_BYTES
+        .saturating_sub(replacement.len())
+        .saturating_sub(16);
+    let payload_len = target_turn_start_bytes.saturating_sub(empty_turn_start_bytes);
+    let turn_start = json!({
+        "input": [{"type": "text", "text": "old"}],
+        "payload": "x".repeat(payload_len),
+    });
+    let encoded_turn_start_bytes = serde_json::to_vec(&turn_start)
+        .expect("turnStart serializes")
+        .len();
+    assert!(encoded_turn_start_bytes + original_content.len() <= QUEUE_MAX_ITEM_BYTES);
+    assert!(replacement.len() < QUEUE_MAX_CONTENT_BYTES);
+    assert!(encoded_turn_start_bytes + replacement.len() < QUEUE_MAX_ITEM_BYTES);
+    let mut updated_turn_start = turn_start.clone();
+    replace_turn_start_text(&mut updated_turn_start, replacement.as_str())
+        .expect("valid turnStart accepts replacement text");
+    let updated_turn_start_bytes = serde_json::to_vec(&updated_turn_start)
+        .expect("updated turnStart serializes")
+        .len();
+    assert!(updated_turn_start_bytes + replacement.len() > QUEUE_MAX_ITEM_BYTES);
+
+    service
+        .threads
+        .write()
+        .await
+        .get_mut("thread")
+        .unwrap()
+        .items
+        .front_mut()
+        .unwrap()
+        .turn_start = turn_start;
+    assert!(service
+        .commit_message_edit(commit_request(replacement))
+        .await
+        .expect_err("oversized encoded queue item is rejected")
+        .contains("queue item exceeds"));
+    let queue = service.read_queue("thread").await;
+    assert_eq!(queue.editing_item_id.as_deref(), Some("item"));
+    assert_eq!(queue.items[0].content, "content-item");
+}
+
+#[tokio::test]
+async fn queue_edit_actions_reject_missing_thread_state() {
+    let (backend, _) = fake_dispatcher();
+    let service = BridgeQueueService::new(backend, Arc::new(ClientHub::new()));
+
+    assert_eq!(
+        service
+            .start_message_edit(BridgeThreadQueueEditRequest {
+                thread_id: "missing".to_string(),
+                item_id: "item".to_string(),
+            })
+            .await
+            .expect_err("edit requires existing queue state"),
+        "queue state unavailable",
+    );
+    assert_eq!(
+        service
+            .commit_message_edit(BridgeThreadQueueEditCommitRequest {
+                thread_id: "missing".to_string(),
+                item_id: "item".to_string(),
+                content: "replacement".to_string(),
+            })
+            .await
+            .expect_err("edit commit requires existing queue state"),
+        "queue state unavailable",
     );
 }
 

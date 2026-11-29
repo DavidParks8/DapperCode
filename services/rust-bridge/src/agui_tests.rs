@@ -1,15 +1,18 @@
 use super::{
     apply_structured_updates, bounded, canonical_run_mut, discovered_subagent_session, envelope,
     field_value, generated_event, json, linked_subagent_activity_envelope,
-    messages_snapshot_envelope, parse_task_header, parse_task_subagent, snapshot_content_lines,
+    messages_snapshot_envelope, parse_task_header, parse_task_subagent,
+    remove_oldest_snapshot_message_group, snapshot_content_lines, snapshot_message_text,
     subagent_activity_envelope, summarize_task_result, task_progress_preview, tool_snapshot_text,
     utf8_chunks, AgUiEvent, AgUiEventContent, AgUiEventEnvelope, AgUiEventRole, AgUiEventType,
-    AgUiProjector, AgUiRunState, AgentSessionId, CanonicalEvent, CanonicalProjection, ClientHub,
-    Delta, FieldUpdate, HashMap, HashSet, MessageRole, PendingApproval, PendingApprovalOption,
-    PendingUserInputQuestion, PendingUserInputQuestionOption, PendingUserInputRequest,
-    SnapshotTool, SubagentActivityContext, Value, AG_UI_EVENT_METHOD, CLOSED_THREAD_CAPACITY,
-    MAX_MESSAGE_TOTAL_BYTES, MAX_STRUCTURED_TOOL_BYTES, MAX_TOOL_TOTAL_BYTES,
-    MESSAGES_SNAPSHOT_MAX_BYTES, OBSERVED_RUN_CAPACITY, TOOL_META_INTERRUPTED_FIELD,
+    AgUiMessageRole, AgUiProjector, AgUiRunState, AgentSessionId, CanonicalEvent,
+    CanonicalProjection, ClientHub, Delta, FieldUpdate, Function, HashMap, HashSet, Message,
+    MessageRole, PendingApproval, PendingApprovalOption, PendingUserInputQuestion,
+    PendingUserInputQuestionOption, PendingUserInputRequest, SnapshotMessage, SnapshotTool,
+    SubagentActivityContext, ToolCall, ToolCallType, Value, AG_UI_EVENT_METHOD,
+    CLOSED_THREAD_CAPACITY, MAX_MESSAGE_TOTAL_BYTES, MAX_STRUCTURED_TOOL_BYTES,
+    MAX_TOOL_TOTAL_BYTES, MESSAGES_SNAPSHOT_MAX_BYTES, OBSERVED_RUN_CAPACITY,
+    TOOL_META_INTERRUPTED_FIELD,
 };
 
 #[test]
@@ -57,6 +60,140 @@ fn protocol_serialization_omits_optional_nulls_and_preserves_opaque_null_payload
 }
 use crate::acp::snapshot::SessionSnapshot;
 use agent_client_protocol::v1::schema::{StopReason, ToolCallStatus, ToolKind};
+
+fn snapshot_tool_message(
+    id: &str,
+    role: AgUiMessageRole,
+    tool_calls: Option<Vec<ToolCall>>,
+    tool_call_id: Option<&str>,
+) -> Message {
+    Message {
+        content: None,
+        encrypted_value: None,
+        id: id.to_string(),
+        metadata: None,
+        name: None,
+        role,
+        subagent_run_id: None,
+        tool_calls,
+        error: None,
+        tool_call_id: tool_call_id.map(str::to_string),
+        activity_type: None,
+    }
+}
+
+fn snapshot_tool_call(id: &str) -> ToolCall {
+    ToolCall {
+        encrypted_value: None,
+        function: Function {
+            arguments: "{}".to_string(),
+            name: "read".to_string(),
+        },
+        id: id.to_string(),
+        metadata: None,
+        tool_call_type: ToolCallType::Function,
+    }
+}
+
+#[test]
+fn truncated_snapshot_message_text_preserves_content_and_handles_empty_parts() {
+    let message = SnapshotMessage {
+        id: "answer".to_string(),
+        role: MessageRole::Agent,
+        parts: vec![json!("partial answer")],
+        truncated: true,
+        usage: None,
+        agent_message: None,
+    };
+    assert_eq!(
+        snapshot_message_text(&message),
+        "partial answer\n[message content truncated]",
+    );
+
+    let empty = SnapshotMessage {
+        id: "empty".to_string(),
+        role: MessageRole::Agent,
+        parts: Vec::new(),
+        truncated: true,
+        usage: None,
+        agent_message: None,
+    };
+    assert_eq!(snapshot_message_text(&empty), "[message content truncated]");
+    let complete = SnapshotMessage {
+        id: "complete".to_string(),
+        role: MessageRole::Agent,
+        parts: Vec::new(),
+        truncated: false,
+        usage: None,
+        agent_message: None,
+    };
+    assert!(snapshot_message_text(&complete).is_empty());
+}
+
+#[test]
+fn removing_snapshot_messages_also_removes_their_tool_call_pairs() {
+    let mut messages = vec![
+        snapshot_tool_message(
+            "assistant",
+            AgUiMessageRole::Assistant,
+            Some(vec![snapshot_tool_call("call")]),
+            None,
+        ),
+        snapshot_tool_message("tool", AgUiMessageRole::Tool, None, Some("call")),
+        snapshot_tool_message(
+            "unrelated-assistant",
+            AgUiMessageRole::Assistant,
+            Some(vec![snapshot_tool_call("other-call")]),
+            None,
+        ),
+        snapshot_tool_message(
+            "unrelated-tool",
+            AgUiMessageRole::Tool,
+            None,
+            Some("other-call"),
+        ),
+        snapshot_tool_message("next", AgUiMessageRole::User, None, None),
+    ];
+    remove_oldest_snapshot_message_group(&mut messages);
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>(),
+        ["unrelated-assistant", "unrelated-tool", "next"],
+    );
+
+    let mut reverse_pair = vec![
+        snapshot_tool_message("tool", AgUiMessageRole::Tool, None, Some("call")),
+        snapshot_tool_message(
+            "assistant",
+            AgUiMessageRole::Assistant,
+            Some(vec![snapshot_tool_call("call")]),
+            None,
+        ),
+        snapshot_tool_message(
+            "unrelated-assistant",
+            AgUiMessageRole::Assistant,
+            Some(vec![snapshot_tool_call("other-call")]),
+            None,
+        ),
+        snapshot_tool_message(
+            "unrelated-tool",
+            AgUiMessageRole::Tool,
+            None,
+            Some("other-call"),
+        ),
+        snapshot_tool_message("next", AgUiMessageRole::User, None, None),
+    ];
+    remove_oldest_snapshot_message_group(&mut reverse_pair);
+    assert_eq!(
+        reverse_pair
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>(),
+        ["unrelated-assistant", "unrelated-tool", "next"],
+    );
+}
 
 #[test]
 fn tool_snapshot_text_renders_structured_content_without_raw_json() {
@@ -776,6 +913,118 @@ fn the_first_sub_agent_card_can_be_opened() {
         meta["receiverThreadIds"].as_array().map(Vec::len),
         Some(1),
         "the first card must carry its child thread: {card}",
+    );
+}
+
+#[test]
+fn subagent_links_remain_bounded_and_existing_links_are_idempotent() {
+    let mut projector = AgUiProjector::default();
+    projector.project_canonical(&canonical_run_started());
+
+    for index in 0..super::SUBAGENT_LINK_CAPACITY {
+        let child_thread_id = format!("child-{index:04}");
+        assert!(projector.link_subagent(
+            TEST_THREAD,
+            "run-1",
+            Some("turn-1".to_string()),
+            &format!("task-{index}"),
+            &child_thread_id,
+        ));
+    }
+
+    let newest_thread_id = format!("child-{:04}", super::SUBAGENT_LINK_CAPACITY);
+    assert!(projector.link_subagent(
+        TEST_THREAD,
+        "run-1",
+        Some("turn-1".to_string()),
+        "task-newest",
+        &newest_thread_id,
+    ));
+    assert_eq!(
+        projector.subagent_links.len(),
+        super::SUBAGENT_LINK_CAPACITY,
+    );
+    assert!(projector.subagent_links.contains_key(&newest_thread_id));
+    assert_eq!(
+        (0..super::SUBAGENT_LINK_CAPACITY)
+            .filter(|index| projector
+                .subagent_links
+                .contains_key(&format!("child-{index:04}")))
+            .count(),
+        super::SUBAGENT_LINK_CAPACITY - 1,
+    );
+    projector.project_canonical(&CanonicalEvent::RunStarted {
+        agent_id: "alpha-agent".to_string(),
+        thread_id: newest_thread_id.clone(),
+        run_id: "child-run".to_string(),
+        source_turn_id: "child-turn".to_string(),
+        generation: 9,
+    });
+    let keys_before_duplicate = projector
+        .subagent_links
+        .keys()
+        .cloned()
+        .collect::<HashSet<_>>();
+    let link_before_duplicate = projector
+        .subagent_links
+        .get(&newest_thread_id)
+        .expect("newest link remains present")
+        .clone();
+    assert_eq!(
+        link_before_duplicate.child_run_id.as_deref(),
+        Some("child-run"),
+    );
+    assert_eq!(link_before_duplicate.child_generation, Some(9));
+    assert!(!projector.link_subagent(
+        TEST_THREAD,
+        "run-1",
+        Some("turn-1".to_string()),
+        "task-newest",
+        &newest_thread_id,
+    ));
+    assert_eq!(
+        projector
+            .subagent_links
+            .keys()
+            .cloned()
+            .collect::<HashSet<_>>(),
+        keys_before_duplicate,
+    );
+    let link_after_duplicate = projector
+        .subagent_links
+        .get(&newest_thread_id)
+        .expect("duplicate link remains present");
+    assert_eq!(
+        link_after_duplicate.parent_thread_id,
+        link_before_duplicate.parent_thread_id,
+    );
+    assert_eq!(
+        link_after_duplicate.parent_run_id,
+        link_before_duplicate.parent_run_id,
+    );
+    assert_eq!(
+        link_after_duplicate.parent_source_turn_id,
+        link_before_duplicate.parent_source_turn_id,
+    );
+    assert_eq!(
+        link_after_duplicate.tool_call_id,
+        link_before_duplicate.tool_call_id,
+    );
+    assert_eq!(
+        link_after_duplicate.child_thread_id,
+        link_before_duplicate.child_thread_id,
+    );
+    assert_eq!(
+        link_after_duplicate.child_run_id,
+        link_before_duplicate.child_run_id,
+    );
+    assert_eq!(
+        link_after_duplicate.child_generation,
+        link_before_duplicate.child_generation,
+    );
+    assert_eq!(
+        link_after_duplicate.minimum_child_generation,
+        link_before_duplicate.minimum_child_generation,
     );
 }
 

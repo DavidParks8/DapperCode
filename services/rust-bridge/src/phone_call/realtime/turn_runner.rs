@@ -488,3 +488,7 @@ pub(super) async fn poll_active_realtime_turn(
         None => std::future::pending().await,
     }
 }
+
+#[cfg(test)]
+#[path = "turn_runner_tests.rs"]
+mod tests;

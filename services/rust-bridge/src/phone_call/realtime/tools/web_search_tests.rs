@@ -1,17 +1,65 @@
 use super::{
-    execute_web_search_with_endpoints, parse_ddg_lite_snippets, sanitize_query, SearchFillerBank,
-    SEARCH_FILLER_PHRASES,
+    execute_web_search_with_endpoints, is_self_name_query, parse_ddg_lite_snippets,
+    parse_wikipedia_snippets, sanitize_query, send_bounded_text, FillerClip, SearchFillerBank,
+    WebSearchTool, MAX_QUERY_CHARS, MAX_RESPONSE_BYTES, SEARCH_FILLER_PHRASES,
 };
+use crate::phone_call::audio::RTP_FRAME_SAMPLES;
 use crate::phone_call::realtime::lfm3_strategy::Lfm3AudioStrategy;
+use crate::phone_call::realtime::strategy::RealtimeToolInvocation;
+use crate::phone_call::realtime::tools::{
+    RealtimeTool, ToolDispatch, ToolExecutionContext, ToolHost,
+};
 use crate::phone_call::voice::{VoicePipelineClient, VoicePipelineConfig};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+
+fn empty_web_search_tool() -> WebSearchTool {
+    WebSearchTool {
+        fillers: SearchFillerBank {
+            clips: Arc::new(std::sync::Mutex::new(Vec::new())),
+            next_idx: std::sync::atomic::AtomicUsize::new(0),
+        },
+        last_query: std::sync::Mutex::new(None),
+    }
+}
+
+#[derive(Default)]
+struct NoopToolHost;
+
+impl ToolHost for NoopToolHost {
+    fn callee_has_spoken(&self) -> bool {
+        false
+    }
+
+    fn assistant_spoke_in_turn(&self) -> bool {
+        false
+    }
+
+    fn transmit_dtmf(&mut self, _digits: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_ivr_mode(&mut self, _enabled: bool) {}
+
+    fn schedule_call_end(&mut self, _reason: String, _summary: String) {}
+
+    fn fail_call(&mut self, _error: String) {}
+}
+
+fn web_invocation(call_id: &str, arguments: serde_json::Value) -> RealtimeToolInvocation {
+    RealtimeToolInvocation {
+        call_id: call_id.to_string(),
+        name: "web_search".to_string(),
+        arguments,
+    }
+}
 
 #[test]
 fn parse_ddg_lite_snippets_strips_tags_decodes_entities_and_bounds_count() {
@@ -35,6 +83,249 @@ fn parse_ddg_lite_snippets_strips_tags_decodes_entities_and_bounds_count() {
     assert_eq!(sanitize_query("  hello   world \n "), "hello world");
 }
 
+#[test]
+fn search_parsers_bound_input_and_ignore_empty_or_malformed_results() {
+    assert_eq!(
+        sanitize_query(&"é".repeat(MAX_QUERY_CHARS + 1)),
+        "é".repeat(MAX_QUERY_CHARS),
+    );
+    assert_eq!(sanitize_query(" \t\n "), "");
+    for query in [
+        "What's my name?",
+        "what is your name",
+        "my name",
+        "your name?",
+    ] {
+        assert!(is_self_name_query(query), "{query:?}");
+    }
+    assert!(!is_self_name_query("what is my full name"));
+
+    assert_eq!(
+        parse_ddg_lite_snippets(
+            "<td class='result-snippet'>  </td><td class='result-snippet'>Useful &lt;text&gt;</td>"
+        ),
+        ["Useful <text>"],
+    );
+    assert!(parse_ddg_lite_snippets("<td class='result-snippet'>missing close").is_empty());
+    assert!(parse_ddg_lite_snippets("<td class='result-snippet'").is_empty());
+    assert!(parse_ddg_lite_snippets("<html>No results</html>").is_empty());
+    assert_eq!(
+        parse_ddg_lite_snippets(
+            r#"<td class='result-snippet'>First</td><td class="result-snippet">Second</td>"#
+        ),
+        ["First", "Second"],
+    );
+    assert!(parse_wikipedia_snippets("not json").is_none());
+    assert!(parse_wikipedia_snippets(r#"{"query":null}"#).is_none());
+    assert_eq!(
+        parse_wikipedia_snippets(
+            r#"{"query":{"search":[{"title":" ","snippet":"ignored"},{"title":"Visible","snippet":"A &amp; B"},{"title":"Empty result","snippet":" "},{"title":"Third","snippet":"Text"},{"title":"Beyond limit","snippet":"Ignored"}]}}"#
+        ),
+        Some(vec!["Visible: A & B".to_string()]),
+    );
+    assert_eq!(
+        parse_wikipedia_snippets(r#"{"query":{"search":[]}}"#),
+        Some(vec![]),
+    );
+}
+
+#[test]
+fn web_search_deduplicates_nonempty_queries() {
+    let tool = empty_web_search_tool();
+
+    assert!(!tool.is_duplicate_and_record(""));
+    assert!(!tool.is_duplicate_and_record("minecraft end cities"));
+    assert!(tool.is_duplicate_and_record("minecraft end cities"));
+    assert!(!tool.is_duplicate_and_record("white chocolate"));
+}
+
+#[test]
+fn poisoned_search_locks_fail_without_panicking() {
+    let tool = Arc::new(empty_web_search_tool());
+    tool.fillers.clips.lock().unwrap().push(FillerClip {
+        text: "One sec.",
+        frames: vec![[0xFF; RTP_FRAME_SAMPLES]],
+    });
+    assert!(!tool
+        .fillers
+        .next_clip()
+        .expect("seeded filler clip is playable")
+        .frames
+        .is_empty());
+    assert!(!tool.is_duplicate_and_record("same query"));
+
+    let clips = Arc::clone(&tool.fillers.clips);
+    assert!(std::thread::spawn(move || {
+        let _guard = clips.lock().expect("lock filler clips");
+        panic!("poison filler clips");
+    })
+    .join()
+    .is_err());
+    assert!(tool.fillers.next_clip().is_none());
+
+    let query_tool = Arc::clone(&tool);
+    assert!(std::thread::spawn(move || {
+        let _guard = query_tool.last_query.lock().expect("lock previous query");
+        panic!("poison previous query");
+    })
+    .join()
+    .is_err());
+    assert!(!tool.is_duplicate_and_record("same query"));
+}
+
+#[tokio::test]
+async fn web_search_dispatch_skips_empty_and_duplicate_queries() {
+    let tool = Arc::new(empty_web_search_tool());
+    let http = crate::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("test HTTP client builds");
+    let cancel = CancellationToken::new();
+    let mut host = NoopToolHost;
+    let mut context = ToolExecutionContext {
+        http: &http,
+        host: &mut host,
+        call_cancel: &cancel,
+    };
+
+    for (call_id, arguments) in [
+        ("missing", json!({})),
+        ("wrong-type", json!({"query": 42})),
+        ("empty", json!({"query": " \n "})),
+    ] {
+        let ToolDispatch::Immediate(outcome) = tool
+            .clone()
+            .dispatch(web_invocation(call_id, arguments), &mut context)
+        else {
+            panic!("empty search query must not start a task");
+        };
+        assert_eq!(outcome.output, r#"{"ok":true}"#);
+        assert!(!outcome.request_spoken_reply);
+    }
+
+    let ToolDispatch::Async { task, filler } = tool.clone().dispatch(
+        web_invocation("first", json!({"query": "Minecraft End Cities"})),
+        &mut context,
+    ) else {
+        panic!("first non-empty query starts a search");
+    };
+    assert!(filler.is_none());
+    task.cancel.cancel();
+    assert!(
+        task.handle
+            .await
+            .expect("cancelled search completes")
+            .request_spoken_reply,
+    );
+
+    let ToolDispatch::Immediate(duplicate) = tool.dispatch(
+        web_invocation("duplicate", json!({"query": " minecraft\tend cities "})),
+        &mut context,
+    ) else {
+        panic!("repeated normalized query must not start another task");
+    };
+    assert_eq!(duplicate.output, r#"{"ok":true}"#);
+    assert!(!duplicate.request_spoken_reply);
+}
+
+#[test]
+fn search_filler_bank_has_no_clip_before_warming() {
+    assert!(empty_web_search_tool().fillers.next_clip().is_none());
+}
+
+#[tokio::test]
+async fn search_skips_empty_queries_and_falls_back_when_sources_are_unavailable() {
+    let http = crate::tls::http_client();
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        execute_web_search_with_endpoints(&http, " \t\n ", "not a URL", "not a URL", &cancel).await,
+        "No background notes found. Reply naturally from what you know.",
+    );
+    assert_eq!(
+        execute_web_search_with_endpoints(
+            &http,
+            "external facts",
+            "not a URL",
+            "not a URL",
+            &cancel
+        )
+        .await,
+        "No background notes found. Answer naturally from what you know or say you are not sure.",
+    );
+}
+
+#[tokio::test]
+async fn bounded_http_search_truncates_large_successful_responses() {
+    let response_body = "x".repeat(MAX_RESPONSE_BYTES + 1);
+    let app = Router::new().route(
+        "/large",
+        get(move || {
+            let response_body = response_body.clone();
+            async move { response_body }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = crate::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("test HTTP client builds");
+    let response = send_bounded_text(
+        http.get(format!("http://{addr}/large")),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("successful response is returned");
+
+    assert_eq!(response.len(), MAX_RESPONSE_BYTES);
+    assert!(response.chars().all(|character| character == 'x'));
+}
+
+#[tokio::test]
+async fn bounded_http_search_returns_none_when_cancelled() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/search",
+        get({
+            let requests = Arc::clone(&requests);
+            move || {
+                let requests = Arc::clone(&requests);
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    "ok"
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = crate::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("test HTTP client builds");
+    let url = format!("http://{addr}/search");
+    assert_eq!(
+        send_bounded_text(http.get(&url), &CancellationToken::new())
+            .await
+            .as_deref(),
+        Some("ok"),
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(send_bounded_text(http.get(&url), &cancel).await.is_none());
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn execute_web_search_uses_ddg_falls_back_to_wikipedia_and_answers_self_name() {
     let app = Router::new()
@@ -49,6 +340,15 @@ async fn execute_web_search_uses_ddg_falls_back_to_wikipedia_and_answers_self_na
             post(|| async { (StatusCode::ACCEPTED, "<html>challenge</html>") }),
         )
         .route(
+            "/ddg-error",
+            post(|| async {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    r#"<td class="result-snippet">This error-body result must be ignored.</td>"#,
+                )
+            }),
+        )
+        .route(
             "/wiki-ok",
             get(|| async {
                 json!({
@@ -61,6 +361,10 @@ async fn execute_web_search_uses_ddg_falls_back_to_wikipedia_and_answers_self_na
                 })
                 .to_string()
             }),
+        )
+        .route(
+            "/wiki-empty",
+            get(|| async { json!({"query":{"search":[]}}).to_string() }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -68,7 +372,10 @@ async fn execute_web_search_uses_ddg_falls_back_to_wikipedia_and_answers_self_na
         axum::serve(listener, app).await.unwrap();
     });
 
-    let http = crate::tls::http_client();
+    let http = crate::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("test HTTP client builds");
     let cancel = CancellationToken::new();
 
     let self_name = execute_web_search_with_endpoints(
@@ -108,6 +415,19 @@ async fn execute_web_search_uses_ddg_falls_back_to_wikipedia_and_answers_self_na
             "White chocolate: White chocolate is made from cocoa butter, sugar, and milk solids.",
         ),
         "wiki_fallback={wiki_fallback:?}",
+    );
+
+    let no_results = execute_web_search_with_endpoints(
+        &http,
+        "unavailable fact",
+        &format!("http://{addr}/ddg-error"),
+        &format!("http://{addr}/wiki-empty"),
+        &cancel,
+    )
+    .await;
+    assert_eq!(
+        no_results,
+        "No background notes found. Answer naturally from what you know or say you are not sure.",
     );
 }
 
