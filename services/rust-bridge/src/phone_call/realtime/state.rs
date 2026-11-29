@@ -163,3 +163,7 @@ pub(super) struct RealtimeLoopState {
     pub session: Option<Box<dyn RealtimeModelSession>>,
     pub active_turn: Option<ActiveRealtimeTurn>,
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

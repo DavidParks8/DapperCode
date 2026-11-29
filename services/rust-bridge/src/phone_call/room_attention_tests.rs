@@ -1,4 +1,4 @@
-use super::{AttentionDecision, RoomAttentionTracker, UtteranceAcoustics};
+use super::{relative_ratio_pct, AttentionDecision, RoomAttentionTracker, UtteranceAcoustics};
 use crate::phone_call::audio::RTP_FRAME_SAMPLES;
 use std::time::{Duration, Instant};
 
@@ -138,4 +138,99 @@ fn vocative_position_caller_name_and_cooldown_filter_side_conversations() {
             "must not filter speech directed at Lily: {directed:?}",
         );
     }
+}
+
+#[test]
+fn empty_and_untrained_speech_use_safe_attention_defaults() {
+    let empty = UtteranceAcoustics::from_pcm_8k(&[]);
+    assert_eq!(
+        empty,
+        UtteranceAcoustics {
+            active_p50_mean: 0,
+            active_p90_mean: 0,
+            peak_abs: 0,
+            active_frames: 0,
+        },
+    );
+    assert_eq!(relative_ratio_pct(400, 0), 100);
+
+    let mut tracker = RoomAttentionTracker::new("Lily");
+    let now = Instant::now();
+    let low_volume = UtteranceAcoustics::from_pcm_8k(&synthetic_pcm(100, 5));
+    tracker.note_assistant_turn_finished(" \t ", now);
+    tracker.note_directed_user_turn(&empty, now);
+    tracker.note_directed_user_turn(&low_volume, now);
+    assert_eq!(tracker.primary_speaker_p90, None);
+    assert_eq!(tracker.calibrated_turns, 0);
+
+    assert!(!tracker.should_drop_before_asr(&empty, now + Duration::from_secs(30)));
+    assert!(!tracker.should_precheck_for_side_talk(&empty, now));
+    assert_eq!(
+        tracker.classify_transcribed_utterance(" \n ", &empty, now),
+        AttentionDecision::SideConversation,
+    );
+    assert!(!tracker.is_other_person_address(""));
+    assert!(!tracker.is_other_person_address("Lily, look at daddy."));
+    assert!(!tracker.is_other_person_address(
+        "one two three four five six seven eight nine ten eleven twelve daddy"
+    ));
+}
+
+#[test]
+fn weak_second_turn_completes_calibration_and_transient_peaks_prevent_drops() {
+    let mut tracker = RoomAttentionTracker::new("Sam");
+    let t0 = Instant::now();
+    let primary = UtteranceAcoustics::from_pcm_8k(&synthetic_pcm(1_400, 20));
+    let quiet = UtteranceAcoustics::from_pcm_8k(&synthetic_pcm(400, 20));
+
+    tracker.note_directed_user_turn(&primary, t0);
+    tracker.note_assistant_turn_finished("How can I help?", t0 + Duration::from_secs(1));
+    let idle_before_second_turn = t0 + Duration::from_secs(20);
+    assert!(!tracker.should_drop_before_asr(&quiet, idle_before_second_turn));
+    assert!(!tracker.should_precheck_for_side_talk(&quiet, idle_before_second_turn));
+
+    tracker.note_directed_user_turn(&quiet, t0 + Duration::from_secs(21));
+    tracker.note_assistant_turn_finished("Thanks for telling me.", t0 + Duration::from_secs(22));
+
+    let idle = t0 + Duration::from_secs(40);
+    assert!(tracker.should_drop_before_asr(&quiet, idle));
+    assert!(!tracker.should_drop_before_asr(
+        &UtteranceAcoustics {
+            active_p50_mean: 400,
+            active_p90_mean: 400,
+            peak_abs: 3_000,
+            active_frames: 20,
+        },
+        idle,
+    ));
+    assert!(!tracker.should_precheck_for_side_talk(&primary, idle));
+}
+
+#[test]
+fn recent_activity_and_caller_aliases_gate_side_talk_classification() {
+    let mut tracker = RoomAttentionTracker::new("Sam");
+    let t0 = Instant::now();
+    let primary = UtteranceAcoustics::from_pcm_8k(&synthetic_pcm(1_400, 20));
+    let quiet = UtteranceAcoustics::from_pcm_8k(&synthetic_pcm(400, 20));
+    tracker.note_assistant_turn_finished("Ready?", t0);
+    tracker.note_directed_user_turn(&primary, t0);
+    tracker.note_directed_user_turn(&primary, t0 + Duration::from_secs(1));
+
+    assert!(!tracker.should_precheck_for_side_talk(&quiet, t0 + Duration::from_secs(2)));
+    assert_eq!(
+        tracker.classify_transcribed_utterance(
+            "Mommy, look at this.",
+            &primary,
+            t0 + Duration::from_secs(3),
+        ),
+        AttentionDecision::SideConversation,
+    );
+    assert!(tracker.should_precheck_for_side_talk(&primary, t0 + Duration::from_secs(4)));
+    assert!(!tracker.should_drop_before_asr(&primary, t0 + Duration::from_secs(4)));
+
+    assert!(tracker.is_other_person_address("Sam, take a look."));
+    assert!(!RoomAttentionTracker::new("Al").is_other_person_address("Al, take a look."));
+    assert!(!RoomAttentionTracker::new("Local").is_other_person_address("Local, take a look."));
+    assert!(!RoomAttentionTracker::new("User").is_other_person_address("User, take a look."));
+    assert!(RoomAttentionTracker::new("David").is_other_person_address("David, take a look."));
 }

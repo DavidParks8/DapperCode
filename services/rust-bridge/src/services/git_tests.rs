@@ -7,7 +7,7 @@ use super::{
     validate_transport_config_output, GitSwitchTarget,
 };
 use crate::GitBranchSummary;
-use dappercode_bridge_core::resource_limits::GIT_STATUS_MAX_FILES;
+use dappercode_bridge_core::resource_limits::{GIT_DIFF_MAX_BYTES, GIT_STATUS_MAX_FILES};
 use dappercode_bridge_path_policy::PathPolicy;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1009,6 +1009,35 @@ async fn diff_covers_staged_only_new_repo_and_stderr_error_fallback() {
     fs::write(repo.0.join("staged.txt"), "changed content\n").expect("modify staged file");
     let working_diff = service.get_diff(None).await.expect("working diff");
     assert!(working_diff.diff.contains("changed"));
+}
+
+#[tokio::test]
+async fn diff_truncates_a_large_file_before_returning_later_files() {
+    let repo = TestDir::new("diff-truncated");
+    repo.init();
+    let service = repo.service();
+    let large_path = repo.0.join("a-large.txt");
+    let later_path = repo.0.join("z-later.txt");
+    fs::write(&large_path, "a".repeat(GIT_DIFF_MAX_BYTES)).expect("write initial large file");
+    fs::write(&later_path, "before\n").expect("write later file");
+    repo.git(&["add", "a-large.txt", "z-later.txt"]);
+    repo.git(&["commit", "-m", "initial"]);
+
+    fs::write(&large_path, "b".repeat(GIT_DIFF_MAX_BYTES)).expect("modify large file");
+    let large_only_diff = service
+        .get_diff(None)
+        .await
+        .expect("diff with only the large file modified");
+    fs::write(&later_path, "after\n").expect("modify later file");
+    let diff = service.get_diff(None).await.expect("bounded diff");
+
+    assert!(diff.truncated);
+    assert_eq!(diff.max_bytes, GIT_DIFF_MAX_BYTES);
+    assert_eq!(diff.returned_bytes, GIT_DIFF_MAX_BYTES);
+    assert!(diff.original_bytes > diff.max_bytes);
+    assert_eq!(diff.original_bytes, large_only_diff.original_bytes);
+    assert!(diff.diff.contains("a-large.txt"));
+    assert!(!diff.diff.contains("z-later.txt"));
 }
 
 #[tokio::test]
