@@ -36,6 +36,7 @@ const REASONING_PREVIEW_OVERFLOW_EPSILON = 1;
 const REASONING_PREVIEW_TAIL_CHAR_LIMIT = 2000;
 const MASK_VISIBLE = 'rgba(0, 0, 0, 1)';
 const MASK_HIDDEN = 'rgba(0, 0, 0, 0)';
+const MASK_COLORS: [string, string] = [MASK_HIDDEN, MASK_VISIBLE];
 const VERTICAL_START = { x: 0.5, y: 0 };
 const VERTICAL_END = { x: 0.5, y: 1 };
 const WEB_TOP_FADE_STYLE = {
@@ -48,11 +49,18 @@ interface PreviewWindow {
   truncatedHead: boolean;
 }
 
+interface WindowGeometry {
+  firstVisibleLineY: number;
+  lastVisibleBottom: number;
+  lastLineHeight: number;
+  minWindowHeight: number;
+}
+
 interface PreviewMeasurement {
   text: string;
   clipped: boolean;
   windowHeight: number;
-  firstVisibleLineY: number | null;
+  windowGeometry: WindowGeometry | null;
 }
 
 /**
@@ -88,42 +96,94 @@ function resolveReasoningClipped(
   return measurement?.clipped ?? false;
 }
 
+/**
+ * Uses `contentHeight - firstVisibleLineY` only when `contentHeight` matches the same wrapped
+ * layout as `geometry` (within half a line of trailing descent/padding), rejecting 1-line
+ * reflow mismatches across resizes, tail-slice shifts, and Dynamic Type changes.
+ */
+function resolveConsistentWindowHeight(
+  geometry: WindowGeometry,
+  contentHeight: number | null,
+): number {
+  const lineSpan = geometry.lastVisibleBottom - geometry.firstVisibleLineY;
+  const maxAllowedPadding = Math.min(REASONING_PREVIEW_LINE_HEIGHT, geometry.lastLineHeight) * 0.5;
+  const isConsistent =
+    contentHeight !== null &&
+    contentHeight >= geometry.lastVisibleBottom - REASONING_PREVIEW_OVERFLOW_EPSILON &&
+    contentHeight - geometry.lastVisibleBottom <= maxAllowedPadding;
+  const rawHeight = isConsistent ? contentHeight - geometry.firstVisibleLineY : lineSpan;
+  return Math.max(geometry.minWindowHeight, Math.ceil(rawHeight > 0 ? rawHeight : lineSpan));
+}
+
+function readClippedWindowGeometry(lines: readonly TextLayoutLine[]): WindowGeometry | null {
+  const firstVisible = lines[lines.length - REASONING_PREVIEW_LINES];
+  const lastVisible = lines[lines.length - 1];
+  if (
+    !firstVisible ||
+    !lastVisible ||
+    !Number.isFinite(firstVisible.y) ||
+    !Number.isFinite(lastVisible.y) ||
+    !Number.isFinite(lastVisible.height) ||
+    lastVisible.height <= 0
+  ) {
+    return null;
+  }
+  const lastVisibleBottom = lastVisible.y + lastVisible.height;
+  if (lastVisibleBottom <= firstVisible.y) {
+    return null;
+  }
+  return {
+    firstVisibleLineY: firstVisible.y,
+    lastVisibleBottom,
+    lastLineHeight: lastVisible.height,
+    minWindowHeight: 0,
+  };
+}
+
+function readUnclippedWindowGeometry(lines: readonly TextLayoutLine[]): WindowGeometry | null {
+  let maxLineHeight = 0;
+  for (const line of lines) {
+    if (Number.isFinite(line.height) && line.height > maxLineHeight) {
+      maxLineHeight = line.height;
+    }
+  }
+  const lastLine = lines[lines.length - 1];
+  if (
+    !lastLine ||
+    !Number.isFinite(lastLine.y) ||
+    !Number.isFinite(lastLine.height) ||
+    lastLine.height <= 0
+  ) {
+    return null;
+  }
+  const lastVisibleBottom = lastLine.y + lastLine.height;
+  const scaledThreeLines = Math.ceil(
+    Math.max(REASONING_PREVIEW_LINE_HEIGHT, maxLineHeight) * REASONING_PREVIEW_LINES,
+  );
+  return {
+    firstVisibleLineY: 0,
+    lastVisibleBottom,
+    lastLineHeight: lastLine.height,
+    minWindowHeight: scaledThreeLines,
+  };
+}
+
 function resolveTextLayoutWindow(
   lines: readonly TextLayoutLine[],
   contentHeight: number | null,
   fallbackWindowHeight: number,
-): { windowHeight: number; firstVisibleLineY: number | null } {
-  if (lines.length > REASONING_PREVIEW_LINES) {
-    const firstVisible = lines[lines.length - REASONING_PREVIEW_LINES];
-    const lastVisible = lines[lines.length - 1];
-    if (
-      firstVisible &&
-      lastVisible &&
-      Number.isFinite(firstVisible.y) &&
-      Number.isFinite(lastVisible.y) &&
-      Number.isFinite(lastVisible.height)
-    ) {
-      const firstVisibleLineY = firstVisible.y;
-      const lineSpan = lastVisible.y + lastVisible.height - firstVisibleLineY;
-      const bottomSpan = contentHeight !== null ? contentHeight - firstVisibleLineY : 0;
-      const rawHeight = bottomSpan > 0 ? bottomSpan : lineSpan;
-      if (rawHeight > 0) {
-        return { windowHeight: Math.ceil(rawHeight), firstVisibleLineY };
-      }
-    }
-    return { windowHeight: fallbackWindowHeight, firstVisibleLineY: null };
+): { windowHeight: number; windowGeometry: WindowGeometry | null } {
+  const windowGeometry =
+    lines.length > REASONING_PREVIEW_LINES
+      ? readClippedWindowGeometry(lines)
+      : readUnclippedWindowGeometry(lines);
+  if (windowGeometry === null) {
+    return { windowHeight: fallbackWindowHeight, windowGeometry: null };
   }
-
-  const sampleLine = lines[0];
-  if (sampleLine && Number.isFinite(sampleLine.height) && sampleLine.height > 0) {
-    return {
-      windowHeight: Math.ceil(
-        Math.max(REASONING_PREVIEW_LINE_HEIGHT, sampleLine.height) * REASONING_PREVIEW_LINES,
-      ),
-      firstVisibleLineY: null,
-    };
-  }
-  return { windowHeight: fallbackWindowHeight, firstVisibleLineY: null };
+  return {
+    windowHeight: resolveConsistentWindowHeight(windowGeometry, contentHeight),
+    windowGeometry,
+  };
 }
 
 function ReasoningCardHeader({
@@ -171,6 +231,21 @@ function ReasoningPreviewViewport({
   styles: ReturnType<typeof createStyles>;
   children: ReactNode;
 }) {
+  const maskElement = useMemo(
+    () => (
+      <View style={styles.reasoningPreviewMask}>
+        <LinearGradient
+          colors={MASK_COLORS}
+          start={VERTICAL_START}
+          end={VERTICAL_END}
+          style={styles.reasoningPreviewMaskTop}
+          testID="reasoning-preview-fade-top"
+        />
+        <View style={styles.reasoningPreviewMaskBody} />
+      </View>
+    ),
+    [styles],
+  );
   if (!clipped) {
     return (
       <View
@@ -195,18 +270,7 @@ function ReasoningPreviewViewport({
     <MaskedView
       testID="reasoning-preview-viewport"
       style={[styles.reasoningPreviewViewport, { height: windowHeight }]}
-      maskElement={
-        <View style={styles.reasoningPreviewMask}>
-          <LinearGradient
-            colors={[MASK_HIDDEN, MASK_VISIBLE]}
-            start={VERTICAL_START}
-            end={VERTICAL_END}
-            style={styles.reasoningPreviewMaskTop}
-            testID="reasoning-preview-fade-top"
-          />
-          <View style={styles.reasoningPreviewMaskBody} />
-        </View>
-      }
+      maskElement={maskElement}
     >
       <View style={styles.reasoningPreviewClip}>{children}</View>
     </MaskedView>
@@ -247,6 +311,7 @@ function ReasoningCardPreview({
       </ReasoningPreviewViewport>
       <Text
         {...decorativeAccessibilityProps}
+        aria-hidden
         style={[styles.reasoningPreview, styles.reasoningPreviewMeasure]}
         onLayout={onPreviewMeasureLayout}
         onTextLayout={onPreviewTextLayout}
@@ -287,9 +352,24 @@ function ReasoningCardDetails({
   );
 }
 
+function isSameWindowGeometry(a: WindowGeometry | null, b: WindowGeometry | null): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return (
+    a.firstVisibleLineY === b.firstVisibleLineY &&
+    a.lastVisibleBottom === b.lastVisibleBottom &&
+    a.lastLineHeight === b.lastLineHeight &&
+    a.minWindowHeight === b.minWindowHeight
+  );
+}
+
 function useReasoningPreviewMeasurement(previewWindow: PreviewWindow | null) {
   const [measurement, setMeasurement] = useState<PreviewMeasurement | null>(null);
-  const latestContentHeightRef = useRef<{ text: string; height: number } | null>(null);
+  const latestContentHeightRef = useRef<number | null>(null);
 
   const onPreviewTextLayout = (event: TextLayoutEvent) => {
     if (previewWindow === null) {
@@ -298,8 +378,7 @@ function useReasoningPreviewMeasurement(previewWindow: PreviewWindow | null) {
     const text = previewWindow.text;
     const lines = event.nativeEvent.lines;
     const clippedNow = previewWindow.truncatedHead || lines.length > REASONING_PREVIEW_LINES;
-    const contentHeight =
-      latestContentHeightRef.current?.text === text ? latestContentHeightRef.current.height : null;
+    const contentHeight = latestContentHeightRef.current;
     setMeasurement((previous) => {
       const resolved = resolveTextLayoutWindow(
         lines,
@@ -311,7 +390,7 @@ function useReasoningPreviewMeasurement(previewWindow: PreviewWindow | null) {
         previous.text === text &&
         previous.clipped === clippedNow &&
         previous.windowHeight === resolved.windowHeight &&
-        previous.firstVisibleLineY === resolved.firstVisibleLineY
+        isSameWindowGeometry(previous.windowGeometry, resolved.windowGeometry)
       ) {
         return previous;
       }
@@ -319,7 +398,7 @@ function useReasoningPreviewMeasurement(previewWindow: PreviewWindow | null) {
         text,
         clipped: clippedNow,
         windowHeight: resolved.windowHeight,
-        firstVisibleLineY: resolved.firstVisibleLineY,
+        windowGeometry: resolved.windowGeometry,
       };
     });
   };
@@ -333,7 +412,7 @@ function useReasoningPreviewMeasurement(previewWindow: PreviewWindow | null) {
       return;
     }
     const text = previewWindow.text;
-    latestContentHeightRef.current = { text, height: contentHeight };
+    latestContentHeightRef.current = contentHeight;
     if (Platform.OS === 'web') {
       const clippedNow =
         previewWindow.truncatedHead ||
@@ -348,22 +427,20 @@ function useReasoningPreviewMeasurement(previewWindow: PreviewWindow | null) {
               text,
               clipped: clippedNow,
               windowHeight: REASONING_PREVIEW_MAX_HEIGHT,
-              firstVisibleLineY: null,
+              windowGeometry: null,
             },
       );
       return;
     }
     setMeasurement((previous) => {
-      if (
-        previous === null ||
-        previous.text !== text ||
-        !previous.clipped ||
-        previous.firstVisibleLineY === null
-      ) {
+      if (previous === null || previous.text !== text || previous.windowGeometry === null) {
         return previous;
       }
-      const nextWindowHeight = Math.ceil(contentHeight - previous.firstVisibleLineY);
-      if (nextWindowHeight <= 0 || nextWindowHeight === previous.windowHeight) {
+      const nextWindowHeight = resolveConsistentWindowHeight(
+        previous.windowGeometry,
+        contentHeight,
+      );
+      if (nextWindowHeight === previous.windowHeight) {
         return previous;
       }
       return { ...previous, windowHeight: nextWindowHeight };

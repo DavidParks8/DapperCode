@@ -259,4 +259,184 @@ describe('ReasoningEntryCard sticky-end sliding window', () => {
       'First paragraph\nSecond paragraph',
     );
   });
+
+  it('activates sticky-end clipping immediately for >2000 character traces before layout fires', () => {
+    const longTrace = `${'earlier reasoning step '.repeat(140)}FINAL-TRAILING-STEP`;
+    const tree = renderCard({ title: 'Reasoning', details: [longTrace] }, true);
+    const root = tree.root;
+
+    const previewText = root.findAllByProps({ testID: 'reasoning-preview-text' })[0];
+    expect(flattenText(previewText as Queryable).endsWith('FINAL-TRAILING-STEP')).toBe(true);
+    expect(StyleSheet.flatten(previewText?.props['style'])).toMatchObject({
+      position: 'absolute',
+      bottom: 0,
+    });
+    expect(hasText(root, 'Tap to show thinking')).toBe(true);
+
+    act(() => tree.unmount());
+  });
+
+  it('handles Fabric onTextLayout -> onLayout ordering, mid-line streaming, resize, and Dynamic Type changes without stale height jumps', () => {
+    const entry: TimelineEntry = {
+      title: 'Reasoning',
+      details: ['Streaming reasoning content across multiple lines.'],
+    };
+    const tree = renderCard(entry, true);
+    const root = tree.root;
+
+    // Fabric order: onTextLayout fires first (8 lines @ 17px = 136px), then onLayout reports 138px
+    // (2px CoreText trailing descent). Window height refines from 51 -> 53 cleanly.
+    emitTextLayout(root, makeLines(8, 17));
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ height: 51 });
+    emitMeasureLayout(root, 138);
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ height: 53 });
+
+    // Mid-line streaming token: text grows without wrapping, so onLayout does not re-fire.
+    // Window height must stay 53 instead of oscillating back to 51, and maskElement stays memoized.
+    const maskBefore = root.findAllByType(MaskedView)[0]?.props['maskElement'];
+    updateCard(
+      tree,
+      { title: 'Reasoning', details: ['Streaming reasoning content across multiple lines..'] },
+      true,
+    );
+    emitTextLayout(root, makeLines(8, 17));
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ height: 53 });
+    expect(root.findAllByType(MaskedView)[0]?.props['maskElement']).toBe(maskBefore);
+
+    // Orientation / split-view widen with unchanged text: 8 lines -> 4 lines (onTextLayout arrives
+    // while stale contentHeight is still 138). Must stay at 51 instead of jumping to 138 - 17 = 121.
+    emitTextLayout(root, makeLines(4, 17));
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ height: 51 });
+
+    // Orientation narrow with unchanged text: onLayout (136) arrives before onTextLayout (8 lines)
+    // while tailGeometry is still from 4 lines (lastVisibleBottom = 68). Must ignore stale pairing.
+    emitMeasureLayout(root, 136);
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ height: 51 });
+
+    // Dynamic Type increase with unchanged text: 6 lines @ 17px (102) -> 6 lines @ 24px (144).
+    // Stale contentHeight 102 must NOT clip windowHeight to 102 - 72 = 30.
+    emitTextLayout(root, makeLines(6, 17));
+    emitMeasureLayout(root, 102);
+    emitTextLayout(root, makeLines(6, 24));
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ height: 72 });
+
+    // 1-line widen (9 -> 8 lines @ 17px, stale contentHeight = 153): must stay 51, not 68.
+    emitTextLayout(root, makeLines(9, 17));
+    emitMeasureLayout(root, 153);
+    emitTextLayout(root, makeLines(8, 17));
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ height: 51 });
+
+    // 1-line narrow (8 -> 9 lines @ 17px, onLayout = 153 arrives before onTextLayout): must stay 51.
+    emitMeasureLayout(root, 136);
+    emitMeasureLayout(root, 153);
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ height: 51 });
+
+    // Small Dynamic Type decrease (4 lines @ 21px = 84 -> 4 lines @ 17px = 68): must be 51, not 67.
+    emitTextLayout(root, makeLines(4, 21));
+    emitMeasureLayout(root, 84);
+    emitTextLayout(root, makeLines(4, 17));
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ height: 51 });
+
+    act(() => tree.unmount());
+  });
+
+  it('preserves full natural height and CoreText trailing descent for unclipped 1-3 line previews and marks measurer aria-hidden', () => {
+    const tree = renderCard(
+      { title: 'Reasoning', details: ['Line one\nLine two\nLine three 🚀'] },
+      true,
+    );
+    const root = tree.root;
+
+    const measurer = findMeasurer(root);
+    expect(measurer.props['aria-hidden']).toBe(true);
+
+    // 3 standard 17px lines with +2px CoreText trailing descent (contentHeight = 53):
+    // maxHeight must expand to 53 so descenders on line 3 are never clipped.
+    emitTextLayout(root, makeLines(3, 17));
+    emitMeasureLayout(root, 53);
+    expect(
+      StyleSheet.flatten(
+        root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0]?.props['style'],
+      ),
+    ).toMatchObject({ maxHeight: 53 });
+    expect(hasText(root, 'Tap to show thinking')).toBe(false);
+
+    // Taller emoji line on row 3 still reserves enough height without clipping.
+    emitTextLayout(root, [
+      { text: 'Line one', x: 0, y: 0, width: 200, height: 17 },
+      { text: 'Line two', x: 0, y: 17, width: 200, height: 17 },
+      { text: 'Line three 🚀', x: 0, y: 34, width: 200, height: 24 },
+    ]);
+
+    const viewport = root.findAllByProps({ testID: 'reasoning-preview-viewport' })[0];
+    const style = StyleSheet.flatten(viewport?.props['style']) as { maxHeight?: number };
+    expect(style.maxHeight).toBeGreaterThanOrEqual(58);
+    expect(hasText(root, 'Tap to show thinking')).toBe(false);
+
+    act(() => tree.unmount());
+  });
+
+  it('unclips on web when a viewport resize brings content height back within three lines', () => {
+    const originalOs = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const tree = renderCard(
+        { title: 'Reasoning', details: ['Responsive reasoning trace on web.'] },
+        true,
+      );
+      const root = tree.root;
+
+      emitMeasureLayout(root, REASONING_PREVIEW_MAX_HEIGHT + 34);
+      expect(hasText(root, 'Tap to show thinking')).toBe(true);
+
+      // Widening the viewport reduces wrapped height to 2 lines -> unclips and disables toggle.
+      emitMeasureLayout(root, 34);
+      expect(hasText(root, 'Tap to show thinking')).toBe(false);
+      expect(
+        StyleSheet.flatten(
+          root.findAllByProps({ testID: 'reasoning-preview-text' })[0]?.props['style'],
+        ),
+      ).not.toMatchObject({ position: 'absolute', bottom: 0 });
+
+      act(() => tree.unmount());
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+    }
+  });
 });
