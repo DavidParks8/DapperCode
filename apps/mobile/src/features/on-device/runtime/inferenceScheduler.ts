@@ -9,12 +9,13 @@ export class LocalInferenceScheduler {
 
   generate(
     signal: AbortSignal,
+    shouldAbort: () => boolean,
     ...args: Parameters<LocalModelSession['generate']>
   ): ReturnType<LocalModelSession['generate']> {
     const work = this.tail
       .catch(() => undefined)
       .then(() => {
-        if (signal.aborted) {
+        if (signal.aborted || shouldAbort()) {
           throw new LocalModelInterrupted();
         }
         return this.model.generate(...args);

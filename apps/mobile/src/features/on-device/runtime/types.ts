@@ -169,6 +169,8 @@ export interface LocalAgentRun {
   turnId: string;
   submissionId: string | null;
   started: boolean;
+  generating: boolean;
+  activeTools: number;
   stopped: boolean;
   /** Why the run was stopped when it was not the user's choice; shown with the interruption. */
   stopReason?: string;

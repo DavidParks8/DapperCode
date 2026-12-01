@@ -725,6 +725,624 @@ describe('LocalBridgeServer', () => {
     expect(port.calls).toContain(`send:${threadId}:Next turn follow-up`);
   });
 
+  it('halts auto-dispatch after a pre-start load failure instead of retrying in a loop', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server);
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-1',
+      content: 'First',
+    });
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-2',
+      content: 'Queued second',
+      turnStart: {},
+    });
+
+    port.sendError = new Error('Not enough memory');
+    port.settle(threadId, 'complete');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const sendsAfterFailure = port.calls.filter((call) => call.includes('Queued second')).length;
+    expect(sendsAfterFailure).toBe(1);
+
+    // Subsequent model/runtime emissions must not trigger an infinite auto-dispatch loop.
+    port.setModel({ phase: 'error', error: 'Not enough memory' });
+    port.setModel({ phase: 'empty', error: null });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(port.calls.filter((call) => call.includes('Queued second'))).toHaveLength(1);
+    await expect(server.request('bridge/thread/queue/read', { threadId })).resolves.toMatchObject({
+      items: [expect.objectContaining({ content: 'Queued second' })],
+      lastError: expect.objectContaining({ message: 'Not enough memory', operation: 'send' }),
+    });
+  });
+
+  it('requeues all trailing pending steers in FIFO order when a run settles before delivery', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server);
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-1',
+      content: 'First',
+    });
+    const q1 = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-2',
+      content: 'Steer A',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+    const q2 = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-3',
+      content: 'Steer B',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+
+    port.holdSteer = true;
+    await server.request('bridge/thread/queue/steer', { threadId, itemId: q1.queue.items[0]!.id });
+    await server.request('bridge/thread/queue/steer', { threadId, itemId: q2.queue.items[1]!.id });
+
+    // Run stops before either steer lands; both must return to items in order without staying stuck.
+    port.settle(threadId, 'interrupted', 'Stopped.');
+    port.finishSteer(false);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await expect(server.request('bridge/thread/queue/read', { threadId })).resolves.toMatchObject({
+      pendingSteers: [],
+      pendingSteerCount: 0,
+      steeringInFlight: false,
+      items: [
+        expect.objectContaining({ content: 'Steer A' }),
+        expect.objectContaining({ content: 'Steer B' }),
+      ],
+    });
+  });
+
+  it('dispatches a message steered during stopping once the runtime reaches idle', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server);
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-1',
+      content: 'First',
+    });
+    const queued = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-2',
+      content: 'Run right after stop',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+
+    port.runValue = { ...port.runValue, phase: 'stopping' };
+    port.emit();
+
+    await server.request('bridge/thread/queue/steer', {
+      threadId,
+      itemId: queued.queue.items[0]!.id,
+    });
+    port.settle(threadId, 'interrupted', 'Stopped.');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(port.calls).toContain(`send:${threadId}:Run right after stop`);
+  });
+
+  it('does not broadcast stale queue updates when a thread is deleted mid-steer', async () => {
+    const { server, port, notifications } = setup();
+    const threadId = await createChat(server);
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-1',
+      content: 'First',
+    });
+    const queued = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-2',
+      content: 'Steer before delete',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+
+    port.holdSteer = true;
+    await server.request('bridge/thread/queue/steer', {
+      threadId,
+      itemId: queued.queue.items[0]!.id,
+    });
+    notifications.length = 0;
+
+    await server.request('thread/delete', { threadId });
+    port.finishSteer(false);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(notifications.some((entry) => entry.method === 'bridge/thread/queue/updated')).toBe(
+      false,
+    );
+  });
+
+  it('keeps a tool-waiting steer cancellable with truthful steeringInFlight and deduplicates in-flight sends', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server);
+    port.holdModelLoad = true;
+    const first = server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-dedup',
+      content: 'Initial prompt',
+      turnStart: {},
+    });
+    const retry = server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-dedup',
+      content: 'Initial prompt',
+      turnStart: {},
+    });
+    await tick();
+    port.finishModelLoad();
+    const [firstResult, retryResult] = (await Promise.all([first, retry])) as [
+      { disposition: string; turnId: string },
+      { disposition: string; turnId: string },
+    ];
+    expect(retryResult).toEqual(firstResult);
+    await expect(server.request('bridge/thread/queue/read', { threadId })).resolves.toMatchObject({
+      items: [],
+      pendingSteers: [],
+    });
+
+    // While a tool is running, steering waits with waitingForToolCalls: true and steeringInFlight: false.
+    port.startTool(threadId, 'assistant-1', 'call-1', 'read_file', '{"path":"README.md"}');
+    const queued = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-tool-steer',
+      content: 'Cancel me during tool',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+    const itemId = queued.queue.items[0]!.id;
+
+    await server.request('bridge/thread/queue/steer', { threadId, itemId });
+    await Promise.resolve();
+    await expect(server.request('bridge/thread/queue/read', { threadId })).resolves.toMatchObject({
+      waitingForToolCalls: true,
+      steeringInFlight: false,
+      pendingSteerCount: 1,
+    });
+    // Cancelling while waiting for the tool succeeds cleanly.
+    await expect(
+      server.request('bridge/thread/queue/cancel', { threadId, itemId }),
+    ).resolves.toMatchObject({
+      ok: true,
+      queue: expect.objectContaining({ items: [], pendingSteers: [], waitingForToolCalls: false }),
+    });
+  });
+
+  it('reconciles pendingSteers back to items if an in-flight pre-start send fails', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server);
+    let rejectSettings: ((error: Error) => void) | null = null;
+    port.updateThread = jest.fn(
+      () =>
+        new Promise((_, reject) => {
+          rejectSettings = reject;
+        }),
+    ) as unknown as typeof port.updateThread;
+    // Choose a different available model so applyTurnSettings awaits updateThread.
+    port.models = [...port.models, localModelDefinition('qwen3-4b-q4-k-m')];
+
+    const first = server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-settings-fail',
+      content: 'First',
+      turnStart: { model: 'qwen3-4b-q4-k-m' },
+    });
+    const queued = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-queued-during-dispatch',
+      content: 'Second',
+      turnStart: {},
+    })) as { disposition: string; queue: { items: { id: string }[] } };
+    expect(queued.disposition).toBe('queued');
+    await server.request('bridge/thread/queue/steer', {
+      threadId,
+      itemId: queued.queue.items[0]!.id,
+    });
+
+    rejectSettings!(new Error('Model switch busy'));
+    await expect(first).rejects.toThrow('Model switch busy');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // The steer must be returned to items (not stranded in pendingSteers and not auto-dispatched
+    // out of order after First failed), and steering it afterwards starts cleanly.
+    expect(port.calls).not.toContain(`send:${threadId}:Second`);
+    const afterFailure = (await server.request('bridge/thread/queue/read', { threadId })) as {
+      pendingSteers: unknown[];
+      pendingSteerCount: number;
+      items: { id: string; content: string }[];
+    };
+    expect(afterFailure).toMatchObject({
+      pendingSteers: [],
+      pendingSteerCount: 0,
+      items: [expect.objectContaining({ content: 'Second' })],
+    });
+    await server.request('bridge/thread/queue/steer', {
+      threadId,
+      itemId: afterFailure.items[0]!.id,
+    });
+    await tick();
+    expect(port.calls).toContain(`send:${threadId}:Second`);
+  });
+
+  it('emits interrupted status when stopping a pre-start model load on a previously completed chat', async () => {
+    const { server, port, notifications } = setup();
+    const threadId = await createChat(server);
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-1',
+      content: 'Done first',
+    });
+    port.settle(threadId, 'complete');
+
+    port.holdModelLoad = true;
+    const second = server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-2',
+      content: 'Abandon load',
+      turnStart: {},
+    });
+    await tick();
+    notifications.length = 0;
+
+    await server.request('turn/interrupt', { threadId });
+    await expect(second).rejects.toMatchObject({ data: { error: 'on_device_interrupted' } });
+    expect(notifications).toContainEqual({
+      method: 'thread/status/changed',
+      params: { threadId, status: { type: 'interrupted' } },
+    });
+  });
+
+  it('does not auto-dispatch queued items after stopping a pre-start load and rejects cross-thread dispatch races', async () => {
+    const { server, port } = setup();
+    const threadA = await createChat(server, 'create-a');
+    const threadB = await createChat(server, 'create-b');
+
+    // Stopping a pre-start model load must keep subsequent queued messages parked, not auto-dispatched.
+    port.holdModelLoad = true;
+    const first = server.request('bridge/thread/queue/send', {
+      threadId: threadA,
+      submissionId: 'submit-prestart-1',
+      content: 'Load me first',
+      turnStart: {},
+    });
+    await tick();
+    await server.request('bridge/thread/queue/send', {
+      threadId: threadA,
+      submissionId: 'submit-prestart-2',
+      content: 'Queued behind load',
+      turnStart: {},
+    });
+    await server.request('turn/interrupt', { threadId: threadA });
+    await expect(first).rejects.toMatchObject({ data: { error: 'on_device_interrupted' } });
+    // Follow-up coalesced model notifications (stopping -> empty) must NOT wake auto-dispatch.
+    port.setModel({ phase: 'stopping', progress: 0 });
+    port.setModel({ phase: 'empty', progress: 0 });
+    await tick();
+    expect(port.calls.filter((call) => call.includes('Queued behind load'))).toHaveLength(0);
+    await expect(
+      server.request('bridge/thread/queue/read', { threadId: threadA }),
+    ).resolves.toMatchObject({
+      items: [expect.objectContaining({ content: 'Queued behind load' })],
+    });
+
+    // While threadA is awaiting applyTurnSettings, threadB must receive on_device_busy.
+    port.holdModelLoad = false;
+    port.models = [...port.models, localModelDefinition('qwen3-4b-q4-k-m')];
+    let resolveSettings: (() => void) | null = null;
+    const realUpdate = port.updateThread;
+    port.updateThread = jest.fn(async (id, patch) => {
+      await new Promise<void>((resolve) => {
+        resolveSettings = resolve;
+      });
+      return realUpdate(id, patch);
+    }) as typeof port.updateThread;
+
+    const dispatchA = server.request('bridge/thread/queue/send', {
+      threadId: threadA,
+      submissionId: 'submit-race-a',
+      content: 'Clear',
+      turnStart: { model: 'qwen3-4b-q4-k-m' },
+    });
+    // Cancel the parked item so threadA dispatches immediately with applyTurnSettings pending.
+    await dispatchA;
+    // Start a clean immediate dispatch on threadB while threadA is idle.
+    const pendingB = server.request('bridge/thread/queue/send', {
+      threadId: threadB,
+      submissionId: 'submit-race-b',
+      content: 'Start B',
+      turnStart: { model: 'qwen3-4b-q4-k-m' },
+    });
+    const busyA = await rpcError(
+      server.request('bridge/thread/queue/send', {
+        threadId: threadA,
+        submissionId: 'submit-race-a2',
+        content: 'Blocked while B dispatches',
+        turnStart: {},
+      }),
+    );
+    expect(busyA.data).toMatchObject({ error: 'on_device_busy', threadId: threadB });
+    resolveSettings!();
+    await pendingB;
+  });
+
+  it('returns post-transition queue snapshots from steer/commitEdit and preserves pendingSteers during pre-run model updates', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server, 'create-fresh-queue');
+    port.models = [...port.models, localModelDefinition('qwen3-4b-q4-k-m')];
+
+    // Steer while updateThread (applyTurnSettings) fires a runtime notification with run.phase === 'idle'.
+    let finishUpdate: (() => void) | null = null;
+    const realUpdate = port.updateThread;
+    port.updateThread = jest.fn(async (id, patch) => {
+      const updated = await realUpdate(id, patch);
+      await new Promise<void>((resolve) => {
+        finishUpdate = resolve;
+      });
+      return updated;
+    }) as typeof port.updateThread;
+
+    const first = server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-upd-1',
+      content: 'First with model switch',
+      turnStart: { model: 'qwen3-4b-q4-k-m' },
+    });
+    const second = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-upd-2',
+      content: 'Steer during updateThread',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+
+    const steered = (await server.request('bridge/thread/queue/steer', {
+      threadId,
+      itemId: second.queue.items[0]!.id,
+    })) as { queue: { pendingSteers: { content: string }[]; items: unknown[] } };
+    expect(steered.queue.pendingSteers).toEqual([
+      expect.objectContaining({ content: 'Steer during updateThread' }),
+    ]);
+
+    // Unrelated runtime notification while still dispatching must NOT roll back pendingSteers.
+    port.setModel({ phase: 'loading', progress: 5 });
+    await expect(server.request('bridge/thread/queue/read', { threadId })).resolves.toMatchObject({
+      pendingSteerCount: 1,
+      items: [],
+    });
+
+    port.holdSteer = true;
+    finishUpdate!();
+    const firstResult = (await first) as {
+      queue: { steeringInFlight: boolean; pendingSteerCount: number };
+    };
+    expect(firstResult.queue).toMatchObject({ steeringInFlight: true, pendingSteerCount: 1 });
+    port.finishSteer(true);
+    await tick();
+
+    // Queue a third message, start editing it, settle the turn, then commitEdit: the RPC response
+    // must already show items: [] (not the stale pre-dispatch item).
+    const third = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-upd-3',
+      content: 'Edit then auto-dispatch',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+    const thirdId = third.queue.items[0]!.id;
+    await server.request('bridge/thread/queue/edit/start', { threadId, itemId: thirdId });
+    port.settle(threadId, 'complete');
+
+    port.updateThread = realUpdate;
+    const committed = (await server.request('bridge/thread/queue/edit/commit', {
+      threadId,
+      itemId: thirdId,
+      content: 'Edited and dispatched',
+    })) as { ok: boolean; queue: { items: unknown[]; editingItemId: string | null } };
+    expect(committed.ok).toBe(true);
+    expect(committed.queue.items).toEqual([]);
+    expect(committed.queue.editingItemId).toBeNull();
+  });
+
+  it('reconciles trailing pendingSteers when a run settles while an earlier steer resolves true', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server, 'create-settle-true');
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-base',
+      content: 'Base turn',
+    });
+    const q1 = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-s1',
+      content: 'Steer one',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+    const q2 = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-s2',
+      content: 'Steer two',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+
+    // Simulate steer 1 resolving true on the same boundary the run settles to interrupted/idle.
+    let resolveSteerOne: ((delivered: boolean) => void) | null = null;
+    port.steer = jest.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSteerOne = resolve;
+        }),
+    );
+    await server.request('bridge/thread/queue/steer', { threadId, itemId: q1.queue.items[0]!.id });
+    await server.request('bridge/thread/queue/steer', { threadId, itemId: q2.queue.items[1]!.id });
+
+    port.settle(threadId, 'interrupted', 'Stopped.');
+    resolveSteerOne!(true);
+    await tick();
+
+    await expect(server.request('bridge/thread/queue/read', { threadId })).resolves.toMatchObject({
+      pendingSteers: [],
+      pendingSteerCount: 0,
+      steeringInFlight: false,
+      items: [expect.objectContaining({ content: 'Steer two' })],
+    });
+  });
+
+  it('keeps an explicitly forced steer at the front even when an earlier unsettled steer returns on idle', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server, 'create-forced-front');
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-base-f',
+      content: 'Base',
+    });
+    const q1 = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-f1',
+      content: 'Unsettled steer',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+    const q2 = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-f2',
+      content: 'Forced next',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+
+    port.holdSteer = true;
+    await server.request('bridge/thread/queue/steer', { threadId, itemId: q1.queue.items[0]!.id });
+    port.runValue = { ...port.runValue, phase: 'stopping' };
+    port.emit();
+    await server.request('bridge/thread/queue/steer', { threadId, itemId: q2.queue.items[1]!.id });
+
+    port.settle(threadId, 'interrupted', 'Stopped.');
+    port.finishSteer(false);
+    await tick();
+    await tick();
+
+    expect(port.calls).toContain(`send:${threadId}:Forced next`);
+    await expect(server.request('bridge/thread/queue/read', { threadId })).resolves.toMatchObject({
+      pendingSteers: [],
+      items: [expect.objectContaining({ content: 'Unsettled steer' })],
+    });
+  });
+
+  it('holds RUN_FINISHED during persisting until queue reconciliation runs and resumes auto-dispatch after retry', async () => {
+    const { server, port, events } = setup();
+    const threadId = await createChat(server, 'create-persisting-order');
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-p1',
+      content: 'Turn 1',
+    });
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-p2',
+      content: 'Turn 2 queued',
+      turnStart: {},
+    });
+
+    // Simulate slow save: status becomes complete while run.phase is still 'persisting'.
+    port.runValue = { ...port.runValue, phase: 'persisting' };
+    port.put({ ...port.thread(threadId)!, status: 'complete', activeTurnId: null });
+    expect(events().some((event) => event.type === EventType.RUN_FINISHED)).toBe(false);
+
+    // Once persistence ends and run becomes idle, queue reconciles BEFORE RUN_FINISHED is emitted.
+    let queueAtFinish: unknown = null;
+    const stopWatch = server.onNotification((notification) => {
+      if (
+        notification.method === 'bridge/agui.event' &&
+        (notification.params['event'] as { type?: string } | undefined)?.type ===
+          EventType.RUN_FINISHED
+      ) {
+        queueAtFinish = server.request('bridge/thread/queue/read', { threadId });
+      }
+    });
+    port.runValue = { phase: 'idle', threadId: null, turnId: null, toolName: null, approval: null };
+    port.emit();
+    stopWatch();
+    expect(events().some((event) => event.type === EventType.RUN_FINISHED)).toBe(true);
+    await expect(queueAtFinish).resolves.toMatchObject({ items: [] });
+
+    // Pause auto-dispatch via a stopped pre-start load, then verify bridge/turn/retry resumes it.
+    await tick();
+    port.settle(threadId, 'interrupted', 'Stopped.');
+    port.holdModelLoad = true;
+    const aborted = server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-p3',
+      content: 'Aborted load',
+      turnStart: {},
+    });
+    await tick();
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-p4',
+      content: 'Parked until retry finishes',
+      turnStart: {},
+    });
+    await server.request('turn/interrupt', { threadId });
+    await expect(aborted).rejects.toMatchObject({ data: { error: 'on_device_interrupted' } });
+
+    port.holdModelLoad = false;
+    await server.request(LOCAL_TURN_RETRY_METHOD, { threadId });
+    port.settle(threadId, 'complete');
+    await tick();
+    await tick();
+    expect(port.calls).toContain(`send:${threadId}:Parked until retry finishes`);
+  });
+
+  it('pauses queued auto-dispatch without redundant status when turn/interrupt lands during persisting', async () => {
+    const { server, port, notifications, events } = setup();
+    const threadId = await createChat(server, 'create-interrupt-persisting');
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-ip1',
+      content: 'Turn 1',
+    });
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-ip2',
+      content: 'Should stay parked after stop',
+      turnStart: {},
+    });
+
+    port.runValue = { ...port.runValue, phase: 'persisting' };
+    port.put({ ...port.thread(threadId)!, status: 'complete', activeTurnId: null });
+    port.stop = jest.fn(async () => {
+      port.runValue = {
+        phase: 'idle',
+        threadId: null,
+        turnId: null,
+        toolName: null,
+        approval: null,
+      };
+      port.emit();
+    });
+    notifications.length = 0;
+
+    await server.request('turn/interrupt', { threadId });
+    await tick();
+
+    expect(events().some((event) => event.type === EventType.RUN_FINISHED)).toBe(true);
+    expect(notifications.some((entry) => entry.method === 'thread/status/changed')).toBe(false);
+    expect(
+      port.calls.filter((call) => call.includes('Should stay parked after stop')),
+    ).toHaveLength(0);
+    await expect(server.request('bridge/thread/queue/read', { threadId })).resolves.toMatchObject({
+      items: [expect.objectContaining({ content: 'Should stay parked after stop' })],
+    });
+  });
+
   it('reports a failed run after acceptance as RUN_ERROR without failing the send', async () => {
     const { server, port, events } = setup();
     const threadId = await createChat(server);

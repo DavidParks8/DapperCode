@@ -8056,6 +8056,73 @@ function MainRouteShell() {
       harness.unmount();
     });
 
+    it('settles Stopping turn when thread/status/changed reports idle (abandoned load or already stopped)', async () => {
+      const api = createApi();
+      requireTestValue(api['interruptLatestTurn'], 'interrupt latest').mockResolvedValue(
+        'turn-idle',
+      );
+      requireTestValue(api['getChatSummary'], 'summary read').mockResolvedValue({
+        ...baseChat,
+        status: 'idle',
+      });
+      const running = { ...baseChat, status: 'running' as const, activeTurnId: 'turn-idle' };
+      const harness = await renderMain({ api, chat: running });
+      const root = harness.tree.root as Queryable;
+      const chatInput = root.findAll((node) => typeof node.props['onStop'] === 'function')[0];
+      if (!chatInput) {
+        throw new Error('Running ChatInput not rendered');
+      }
+      await act(async () => {
+        (chatInput.props['onStop'] as () => void)();
+        await Promise.resolve();
+      });
+      expect(harness.store.get(stoppingTurnAtom)).toBe(true);
+
+      await harness.emit(runtimeEvent('thread/status/changed', { status: { type: 'idle' } }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(harness.store.get(stoppingTurnAtom)).toBe(false);
+      expect(harness.store.get(activeTurnIdAtom)).toBeNull();
+      expect(harness.store.get(activityAtom)).toMatchObject({ tone: 'idle', title: 'Ready' });
+      harness.unmount();
+    });
+
+    it('does not self-interrupt the next turn after an on_device_interrupted send failure', async () => {
+      const api = createApi();
+      const interruptedError = Object.assign(
+        new Error('The turn was interrupted before the model finished loading.'),
+        { data: { error: 'on_device_interrupted' } },
+      );
+      requireTestValue(api['sendOrQueueChatMessage'], 'send or queue').mockRejectedValueOnce(
+        interruptedError,
+      );
+      const harness = await renderMain({ api, chat: baseChat });
+      const root = harness.tree.root as Queryable;
+      const composer = input(root);
+      act(() => (composer.props['onChangeText'] as (value: string) => void)('Interrupted load'));
+      await press(root, 'Send message');
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Next turn starts (e.g., via Retry or Steer); it must NOT immediately call interruptTurn.
+      await harness.emit({
+        method: 'bridge/agui.event',
+        params: {
+          threadId: baseChat.id,
+          runId: 'run-next',
+          sourceTurnId: 'turn-next',
+          event: { type: 'RUN_STARTED', threadId: baseChat.id, runId: 'run-next' },
+        },
+      });
+      expect(api['interruptTurn']).not.toHaveBeenCalled();
+      expect(api['interruptLatestTurn']).not.toHaveBeenCalled();
+      harness.unmount();
+    });
+
     it.each([
       { disposition: 'sent', failure: null, expected: 'Stopping turn' },
       { disposition: 'queued', failure: null, expected: 'Queued response' },

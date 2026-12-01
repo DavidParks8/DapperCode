@@ -1,5 +1,30 @@
+diff --git a/cpp/jsi/JSICompletion.h b/cpp/jsi/JSICompletion.h
+index 635965abe25c74bff097bd2e93a6a34ee8f86fd4..7d7a135e518c5870f2e21ced2497081e1aa5472a 100644
+--- a/cpp/jsi/JSICompletion.h
++++ b/cpp/jsi/JSICompletion.h
+@@ -149,8 +149,10 @@ namespace rnllama_jsi {
+             {"chat_format", c.current_chat_format},
+         });
+ 
++        const bool interrupted = __atomic_load_n(&c.is_interrupted, __ATOMIC_ACQUIRE);
++
+         // Parse final chat output if available
+-        if (!c.is_interrupted) {
++        if (!interrupted) {
+             try {
+                 addChatOutputFields(res, c.parseChatOutput(false));
+             } catch (...) {
+@@ -165,7 +167,7 @@ namespace rnllama_jsi {
+         res["draft_tokens_accepted"] = c.num_draft_tokens_accepted;
+         res["truncated"] = c.truncated;
+         res["context_full"] = c.context_full;
+-        res["interrupted"] = c.is_interrupted;
++        res["interrupted"] = interrupted;
+         res["stopped_eos"] = c.stopped_eos;
+         res["stopped_word"] = c.stopped_word;
+         res["stopped_limit"] = c.stopped_limit;
 diff --git a/cpp/jsi/RNLlamaJSI.cpp b/cpp/jsi/RNLlamaJSI.cpp
-index 4699569ed018d8439551b33dd3686f9145c405ab..60f2b50cf90ca68644f2b988cef78c107c7b3c4b 100644
+index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f7b0c9d0d 100644
 --- a/cpp/jsi/RNLlamaJSI.cpp
 +++ b/cpp/jsi/RNLlamaJSI.cpp
 @@ -181,6 +181,17 @@ namespace rnllama_jsi {
@@ -251,6 +276,39 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..60f2b50cf90ca68644f2b988cef78c10
                  return jsi::Value::undefined();
              }
          );
+@@ -1797,9 +1979,7 @@ namespace rnllama_jsi {
+                      long ctxPtr = g_llamaContexts.get(contextId);
+                      if (ctxPtr) {
+                          auto ctx = reinterpret_cast<rnllama::llama_rn_context*>(ctxPtr);
+-                         if (ctx->completion) {
+-                             ctx->completion->is_interrupted = true;
+-                         }
++                         requestCompletionInterrupt(ctx->completion);
+                          if (ctx->slot_manager) {
+                              ctx->slot_manager->stop_processing_loop();
+                          }
+@@ -1842,9 +2022,7 @@ namespace rnllama_jsi {
+                              continue;
+                          }
+                          auto ctx = reinterpret_cast<rnllama::llama_rn_context*>(ctxPtr);
+-                         if (ctx->completion) {
+-                             ctx->completion->is_interrupted = true;
+-                         }
++                         requestCompletionInterrupt(ctx->completion);
+                          if (ctx->slot_manager) {
+                              ctx->slot_manager->stop_processing_loop();
+                          }
+@@ -2365,9 +2543,7 @@ namespace rnllama_jsi {
+                 continue;
+             }
+             auto ctx = reinterpret_cast<rnllama::llama_rn_context*>(ctxPtr);
+-            if (ctx->completion) {
+-                ctx->completion->is_interrupted = true;
+-            }
++            requestCompletionInterrupt(ctx->completion);
+             if (ctx->slot_manager) {
+                 ctx->slot_manager->stop_processing_loop();
+             }
 diff --git a/lib/commonjs/index.js b/lib/commonjs/index.js
 index d5f93b61454062ce81a56c6fef82db4b5d0b9861..87730535fffc9ae38b25bacddd41b85e5de51bb0 100644
 --- a/lib/commonjs/index.js

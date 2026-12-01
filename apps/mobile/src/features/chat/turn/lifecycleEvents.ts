@@ -424,6 +424,13 @@ function resetSettledExternalThreadState(
 }
 
 function buildSettledExternalThreadActivity(statusHint: string | null, summary: ThreadSummary) {
+  if (statusHint === 'interrupted' || statusHint === 'aborted') {
+    return {
+      tone: 'complete',
+      title: 'Turn stopped',
+    } as const;
+  }
+
   if (statusHint && EXTERNAL_COMPLETE_STATUS_HINTS.has(statusHint)) {
     return {
       tone: 'complete',
@@ -487,8 +494,12 @@ function readNotificationThreadId(
   );
 }
 
+const EXTERNAL_SETTLED_STATUS_HINTS = new Set(['idle', 'interrupted', 'aborted', 'notloaded']);
+
 function isExternalTerminalStatusHint(statusHint: string): boolean {
   return (
-    EXTERNAL_ERROR_STATUS_HINTS.has(statusHint) || EXTERNAL_COMPLETE_STATUS_HINTS.has(statusHint)
+    EXTERNAL_ERROR_STATUS_HINTS.has(statusHint) ||
+    EXTERNAL_COMPLETE_STATUS_HINTS.has(statusHint) ||
+    EXTERNAL_SETTLED_STATUS_HINTS.has(statusHint)
   );
 }

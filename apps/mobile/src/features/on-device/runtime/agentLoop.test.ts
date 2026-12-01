@@ -1130,6 +1130,262 @@ describe('metadata-driven tool approval', () => {
     await expect(steerPromise).resolves.toBe(false);
     expect(settled.messages.some((m) => m.content === 'Steer text')).toBe(false);
   });
+
+  test('back-to-back steers delivered during drain do not leave a stale steerInterrupt', async () => {
+    const h = await harness();
+    const firstGen = deferred<LocalModelReply>();
+    const firstStarted = deferred<void>();
+    h.model.generate
+      .mockImplementationOnce((_messages, _tools, _update, options) => {
+        options?.onStart?.();
+        firstStarted.resolve();
+        return firstGen.promise;
+      })
+      .mockImplementationOnce((messages) => {
+        const users = messages.filter((m) => m.role === 'user').map((m) => m.content);
+        expect(users).toEqual(['First request', 'Steer 1', 'Steer 2']);
+        return Promise.resolve(response('Handled both steers.'));
+      });
+    h.model.stop.mockImplementationOnce(async () => {
+      firstGen.reject(new LocalModelInterrupted());
+    });
+
+    const running = h.loop.send(h.thread.id, 'First request', 'turn-b2b');
+    await firstStarted.promise;
+
+    const firstSteer = h.loop.steer(h.thread.id, 'Steer 1', 'steer-b2b-1');
+    // Immediately enqueue a second steer on the microtask after steer 1 resolves (mirrors
+    // LocalThreadQueue.drainSteers waking up while phase is still 'generating').
+    const secondSteer = firstSteer.then(() => h.loop.steer(h.thread.id, 'Steer 2', 'steer-b2b-2'));
+    await expect(firstSteer).resolves.toBe(true);
+    await expect(secondSteer).resolves.toBe(true);
+
+    const settled = await running;
+    expect(settled.status).toBe('complete');
+    expect(settled.messages.at(-1)?.content).toBe('Handled both steers.');
+  });
+
+  test('reloads the model on the next round if steering interrupted relocation and left the session empty', async () => {
+    const h = await harness();
+    const firstGen = deferred<LocalModelReply>();
+    const firstStarted = deferred<void>();
+    let loaded = true;
+    h.model.snapshot.mockImplementation(
+      () =>
+        ({
+          phase: loaded ? 'ready' : 'empty',
+          modelId: loaded ? h.thread.modelId : null,
+          progress: loaded ? 100 : 0,
+          promptProgress: null,
+          error: null,
+          contextTokens: loaded ? 8192 : null,
+        }) as never,
+    );
+    h.model.load.mockImplementation(async () => {
+      loaded = true;
+    });
+    h.model.generate
+      .mockImplementationOnce((_messages, _tools, _update, options) => {
+        options?.onStart?.();
+        firstStarted.resolve();
+        return firstGen.promise;
+      })
+      .mockImplementationOnce(() => {
+        expect(loaded).toBe(true);
+        return Promise.resolve(response('Reloaded and answered steer.'));
+      });
+    h.model.stop.mockImplementationOnce(async () => {
+      loaded = false;
+      firstGen.reject(new LocalModelInterrupted());
+    });
+
+    const running = h.loop.send(h.thread.id, 'Start before relocate', 'turn-relocate');
+    await firstStarted.promise;
+    await expect(
+      h.loop.steer(h.thread.id, 'Steer during relocate', 'steer-relocate'),
+    ).resolves.toBe(true);
+
+    const settled = await running;
+    expect(settled.status).toBe('complete');
+    expect(h.model.load).toHaveBeenCalledWith(h.thread.modelId);
+    expect(settled.messages.at(-1)?.content).toBe('Reloaded and answered steer.');
+  });
+
+  test('declining tool approval transitions phase out of approval so a queued steer skips remaining tools', async () => {
+    const h = await harness();
+    h.model.generate
+      .mockResolvedValueOnce(response('', ['write_file', 'delete_path']))
+      .mockResolvedValueOnce(response('Followed steer after decline.'));
+    const phases: LocalRunSnapshot['phase'][] = [];
+    const seenApproval = deferred<string>();
+    const loop = new LocalAgentLoop(
+      h.threads,
+      h.model,
+      FILE_TOOL_DEFINITIONS.map((tool) => tool.definition),
+      h.execute,
+      (snapshot) => {
+        phases.push(snapshot.phase);
+        if (snapshot.phase === 'approval' && snapshot.approval) {
+          seenApproval.resolve(snapshot.approval.callId);
+        }
+      },
+      () => ({ kind: 'edit', summary: 'Permission-sensitive operation' }),
+    );
+    const running = loop.send(h.thread.id, 'Write then delete', 'turn-decline-steer');
+    const callId = await seenApproval.promise;
+
+    let steerDelivered: Promise<boolean> | null = null;
+    // Mirror LocalThreadQueue waiting until phase leaves 'approval' before delivering a steer.
+    const onApprovalResolved = () => {
+      if (loop.snapshot().phase !== 'approval' && !steerDelivered) {
+        steerDelivered = loop.steer(h.thread.id, 'Skip deleting', 'steer-after-decline');
+      }
+    };
+    loop.resolveApproval(callId, false);
+    onApprovalResolved();
+
+    expect(loop.snapshot().phase).toBe('preparing');
+    expect(steerDelivered).not.toBeNull();
+    await expect(steerDelivered).resolves.toBe(true);
+
+    const settled = await running;
+    expect(settled.status).toBe('complete');
+    expect(h.execute).not.toHaveBeenCalled();
+    const tools = settled.messages.filter((m) => m.role === 'tool');
+    expect(tools).toHaveLength(2);
+    expect(tools[0]?.tool?.status).toBe('failed');
+    expect(tools[1]?.tool?.status).toBe('interrupted');
+    expect(tools[1]?.content).toContain('steered');
+    expect(phases).toContain('approval');
+  });
+
+  test('settles steer promise instead of hanging when saving a steered user message fails', async () => {
+    const h = await harness();
+    const firstGen = deferred<LocalModelReply>();
+    const firstStarted = deferred<void>();
+    h.model.generate.mockImplementationOnce((_messages, _tools, _update, options) => {
+      options?.onStart?.();
+      firstStarted.resolve();
+      return firstGen.promise;
+    });
+    h.model.stop.mockImplementationOnce(async () => {
+      firstGen.reject(new LocalModelInterrupted());
+    });
+
+    const running = h.loop.send(h.thread.id, 'Initial prompt', 'turn-save-fail');
+    await firstStarted.promise;
+
+    h.storage.writeRuntimeDocument.mockRejectedValue(new Error('Disk full'));
+    const steerPromise = h.loop.steer(h.thread.id, 'Steer that fails save', 'steer-save-fail');
+    await expect(running).rejects.toThrow('Disk full');
+    await expect(steerPromise).resolves.toBe(false);
+  });
+
+  test('steer arriving during scheduler handoff aborts before model.generate runs the stale round', async () => {
+    const h = await harness();
+    const firstRound = deferred<LocalModelReply>();
+    const firstStarted = deferred<void>();
+    const steerCalls: Promise<boolean>[] = [];
+    h.model.generate
+      .mockImplementationOnce((_messages, _tools, _update, options) => {
+        options?.onStart?.();
+        firstStarted.resolve();
+        return firstRound.promise;
+      })
+      .mockImplementationOnce((_messages, _tools, _update, options) => {
+        // Trigger steer synchronously during onStart: must throw LocalModelInterrupted and skip
+        // running the stale round.
+        steerCalls.push(h.loop.steer(h.thread.id, 'Steer during handoff', 'steer-handoff'));
+        options?.onStart?.();
+        return Promise.resolve(response('Stale reply that should never be used'));
+      })
+      .mockImplementationOnce((messages) => {
+        expect(messages.some((m) => m.content.includes('Steer during handoff'))).toBe(true);
+        return Promise.resolve(response('Answered handoff steer.'));
+      });
+
+    h.loop.setApprovalPolicy('never');
+    const run = h.loop.send(h.thread.id, 'Start', 'turn-handoff');
+    await firstStarted.promise;
+    firstRound.resolve(response('', ['read_file']));
+
+    const settled = await run;
+    await expect(steerCalls[0]).resolves.toBe(true);
+    expect(settled.status).toBe('complete');
+    expect(settled.messages.at(-1)?.content).toBe('Answered handoff steer.');
+  });
+
+  test('stop during persisting keeps phase persisting instead of downgrading to stopping', async () => {
+    const h = await harness();
+    const saveGate = deferred<void>();
+    const persistEntered = deferred<void>();
+    const phases: LocalRunSnapshot['phase'][] = [];
+    const loop = new LocalAgentLoop(
+      h.threads,
+      h.model,
+      FILE_TOOL_DEFINITIONS.map((tool) => tool.definition),
+      h.execute,
+      (snapshot) => phases.push(snapshot.phase),
+      () => null,
+    );
+    const realSave = h.threads.save.bind(h.threads);
+    jest.spyOn(h.threads, 'save').mockImplementation(async (id) => {
+      if (loop.snapshot().phase === 'persisting') {
+        persistEntered.resolve();
+        await saveGate.promise;
+      }
+      return realSave(id);
+    });
+    h.model.generate.mockResolvedValueOnce(response('Done.'));
+
+    const running = loop.send(h.thread.id, 'Quick answer', 'turn-persist-stop');
+    await persistEntered.promise;
+    expect(loop.snapshot().phase).toBe('persisting');
+
+    const stopping = loop.stop();
+    expect(loop.snapshot().phase).toBe('persisting');
+    expect(phases).not.toContain('stopping');
+
+    saveGate.resolve();
+    await stopping;
+    const settled = await running;
+    expect(settled.status).toBe('complete');
+    expect(loop.snapshot().phase).toBe('idle');
+  });
+
+  test('stop resolves cleanly when invoked while a failing turn is persisting', async () => {
+    const h = await harness();
+    const saveGate = deferred<void>();
+    const persistEntered = deferred<void>();
+    const loop = new LocalAgentLoop(
+      h.threads,
+      h.model,
+      FILE_TOOL_DEFINITIONS.map((tool) => tool.definition),
+      h.execute,
+      () => undefined,
+      () => null,
+    );
+    const realSave = h.threads.save.bind(h.threads);
+    jest.spyOn(h.threads, 'save').mockImplementation(async (id) => {
+      if (loop.snapshot().phase === 'persisting') {
+        persistEntered.resolve();
+        await saveGate.promise;
+      }
+      return realSave(id);
+    });
+    h.model.generate.mockRejectedValueOnce(new Error('Decode failed'));
+
+    const running = loop.send(h.thread.id, 'Trigger failure', 'turn-persist-fail-stop');
+    await persistEntered.promise;
+    expect(loop.snapshot().phase).toBe('persisting');
+
+    const stopping = loop.stop();
+    saveGate.resolve();
+    await expect(stopping).resolves.toBeUndefined();
+    await expect(running).rejects.toThrow('Decode failed');
+    expect(h.threads.get(h.thread.id).status).toBe('failed');
+    expect(loop.snapshot().phase).toBe('idle');
+  });
 });
 
 async function waitFor(condition: () => boolean): Promise<void> {

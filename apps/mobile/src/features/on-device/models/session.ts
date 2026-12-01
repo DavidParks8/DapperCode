@@ -485,7 +485,7 @@ export class LocalModelSession {
     generation: Generation,
     params: CompletionParams,
     callback?: (value: TokenData) => void,
-    onPromptProgress?: (percent: number) => void,
+    onPromptProgress: (percent: number) => void = () => undefined,
     onStart?: () => void,
   ): Promise<LocalModelReply> {
     for (let recoveries = 0; ; recoveries += 1) {

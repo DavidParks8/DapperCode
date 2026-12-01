@@ -115,9 +115,17 @@ export class LocalEventProjector {
     this.diffCwds(threads, notifications);
     this.diffCommands(threads, notifications);
     this.diffLoadingActivity(threads, notifications);
+    const live = this.run();
     for (const thread of threads) {
       const run = this.runs.get(thread.id);
-      if (run) {
+      if (!run) {
+        continue;
+      }
+      const persisting = live.threadId === thread.id && live.phase === 'persisting';
+      if (thread.status !== 'running' && !persisting) {
+        this.finish(thread, run, notifications);
+        this.runs.delete(thread.id);
+      } else {
         this.diffActivity(thread, run, notifications);
       }
     }
@@ -246,10 +254,6 @@ export class LocalEventProjector {
       } else if (message.role === 'tool') {
         this.diffTool(thread, prior, message, run, out, toolCalls);
       }
-    }
-    if (thread.status !== 'running') {
-      this.finish(thread, run, out);
-      this.runs.delete(thread.id);
     }
   }
 

@@ -7,7 +7,8 @@ import { LocalApprovalRelay } from './approvals';
 import { LocalUserInputRelay } from './userInput';
 import { createLocalGitHandlers } from './gitHandlers';
 import { localModelListEntries } from './modelOptions';
-import { createLocalQueueHandlers, LOCAL_QUEUE_METHODS, LocalThreadQueue } from './queue';
+import { LocalThreadQueue } from './queue';
+import { createLocalQueueHandlers, LOCAL_QUEUE_METHODS } from './queueHandlers';
 import { LOCAL_TURN_RETRY_METHOD, startLocalRetry } from './retry';
 import { startLocalTurn } from './turnStart';
 import { createLocalWorkspaceHandlers, LOCAL_WORKSPACE_METHODS } from './workspaceHandlers';
@@ -531,18 +532,27 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
       },
       'turn/interrupt': async (params) => {
         const thread = this.requireThread(params);
-        const activeHere = port.run().threadId === thread.id;
+        const currentRun = port.run();
+        const activeHere = currentRun.threadId === thread.id;
         const wasRunning = thread.status === 'running';
+        const wasPersisting = activeHere && currentRun.phase === 'persisting';
+        const preStartLoad = activeHere && !wasRunning && !wasPersisting;
+        this.queue.pauseAutoDispatch(thread.id);
         if (activeHere) {
           await port.stop();
         }
         const latest = port.thread(thread.id);
         // When no run was active (or a pre-start model load was abandoned without RUN_ERROR),
-        // announce the thread's settled status so the chat shell never stays stuck stopping.
-        if (latest && latest.status !== 'running' && (!activeHere || !wasRunning)) {
+        // announce the settled status so the chat shell never stays stuck stopping.
+        if (
+          latest &&
+          latest.status !== 'running' &&
+          (!activeHere || (!wasRunning && !wasPersisting))
+        ) {
+          const statusType = preStartLoad ? 'interrupted' : settledThreadStatusType(latest);
           this.publish({
             method: 'thread/status/changed',
-            params: { threadId: latest.id, status: { type: settledThreadStatusType(latest) } },
+            params: { threadId: latest.id, status: { type: statusType } },
           });
         }
         return { ok: true };

@@ -1,7 +1,7 @@
 import type { LocalModelReply } from '../models/engine';
 import { LocalModelInterrupted } from '../models/session';
 import { randomUUID } from 'expo-crypto';
-import type { LocalAgentRun, LocalRunSnapshot, LocalThread, LocalToolCall } from './types';
+import type { LocalAgentRun, LocalThread, LocalToolCall } from './types';
 import type { LocalMessage, LocalToolApprovalPolicy } from './types';
 import type { LocalSkillRun } from './skillTool';
 import { emptyLocalAnswer } from './modelHistory';
@@ -9,12 +9,6 @@ import { parallelLocalReads, LOCAL_FANOUT, type LocalThreadPort } from './delega
 
 const STEERED_SKIPPED_TOOL =
   'Skipped because the user steered the conversation. Follow the newer user instruction.';
-
-const INTERRUPTIBLE_STEER_PHASES = new Set<LocalRunSnapshot['phase']>([
-  'preparing',
-  'generating',
-  'compacting',
-]);
 
 export interface LocalSteerBindings {
   pending(): boolean;
@@ -54,6 +48,8 @@ export function createLocalAgentRun(
     turnId: randomUUID(),
     submissionId,
     started: false,
+    generating: false,
+    activeTools: 0,
     stopped: false,
     steerInterrupt: false,
     pendingSteers: [],
@@ -67,6 +63,23 @@ export function createLocalAgentRun(
     input: null,
     skills: skills ?? { preApproved: new Set(), userSkills: new Set() },
   };
+}
+
+export async function ensureLocalRunModelReady(
+  model: {
+    snapshot(): { modelId: string | null; phase: string };
+    load(id: string): Promise<void>;
+  },
+  run: LocalAgentRun,
+  isChild: boolean,
+): Promise<void> {
+  const current = model.snapshot();
+  if (isChild && current.modelId !== run.modelId) {
+    throw new Error('The resident model changed; child work cannot switch models.');
+  }
+  if (!isChild && (current.modelId !== run.modelId || current.phase !== 'ready')) {
+    await interruptLocalRun(run, model.load(run.modelId));
+  }
 }
 
 export async function settleLocalRunError(
@@ -116,7 +129,6 @@ export function localSteerBindings(
 export function enqueueLocalSteer(
   threads: LocalThreadPort,
   run: LocalAgentRun | null,
-  phase: LocalRunSnapshot['phase'],
   isChild: boolean,
   stopModel: () => Promise<void>,
   id: string,
@@ -135,7 +147,7 @@ export function enqueueLocalSteer(
   }
   return new Promise<boolean>((resolve) => {
     run.pendingSteers.push({ text: input, submissionId, resolve });
-    if (run.started && !isChild && INTERRUPTIBLE_STEER_PHASES.has(phase)) {
+    if (run.started && !isChild && run.generating) {
       run.steerInterrupt = true;
       void stopModel().catch(() => undefined);
     }
@@ -152,7 +164,7 @@ export async function drainLocalSteers(
   let drained = false;
   while (run.pendingSteers.length > 0) {
     checkStopped();
-    const steer = run.pendingSteers.shift();
+    const steer = run.pendingSteers[0];
     if (!steer) {
       break;
     }
@@ -173,10 +185,12 @@ export async function drainLocalSteers(
       }));
       await threads.save(run.threadId);
     }
+    run.pendingSteers.shift();
     steer.resolve(true);
     drained = true;
     await onInjected?.(steer.text);
   }
+  run.steerInterrupt = false;
   return drained;
 }
 

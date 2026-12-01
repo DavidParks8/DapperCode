@@ -145,9 +145,13 @@ export function useMainScreenReasoningAndInterrupt(
     (error: unknown) => {
       const message = (error as Error).message ?? String(error);
       const normalizedMessage = message.toLowerCase();
+      const errorData = (error as { data?: Record<string, unknown> } | null)?.data;
+      const onDeviceInterrupted = errorData?.['error'] === 'on_device_interrupted';
       const interruptedByUser =
-        stopRequestedRef.current &&
-        (normalizedMessage.includes('turn aborted') || normalizedMessage.includes('interrupted'));
+        onDeviceInterrupted ||
+        (stopRequestedRef.current &&
+          (normalizedMessage.includes('turn aborted') ||
+            normalizedMessage.includes('interrupted')));
 
       if (interruptedByUser) {
         setError(null);
@@ -167,7 +171,7 @@ export function useMainScreenReasoningAndInterrupt(
 
       setActiveTurnId(null);
       setStoppingTurn(false);
-      stopRequestedRef.current = interruptedByUser;
+      stopRequestedRef.current = interruptedByUser && !onDeviceInterrupted;
       clearRunWatchdog();
     },
     [
