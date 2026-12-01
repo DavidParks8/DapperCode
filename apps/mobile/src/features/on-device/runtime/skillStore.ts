@@ -1,5 +1,6 @@
 import { isRecord } from '@shared/records';
 import { isOnDeviceNativeError } from '../native/services.errors';
+import { isBuiltinSkill } from './builtinSkills';
 import {
   message,
   parseSkillDefinition,
@@ -53,8 +54,9 @@ export interface LocalSkillCatalogDownload {
 
 export const PERSONAL_SKILL_LIMIT = 64;
 export const PERSONAL_SKILL_FILES = 128;
-const DOCUMENT_BYTES = 8 * 1024 * 1024;
-const PERSONAL_PREFIX = 'skill-';
+export const PERSONAL_SKILL_DOCUMENT_BYTES = 8 * 1024 * 1024;
+export const PERSONAL_PREFIX = 'skill-';
+const DOCUMENT_BYTES = PERSONAL_SKILL_DOCUMENT_BYTES;
 const CATALOG_PREFIX = 'skillcat-';
 const CATALOG_SKILLS = 64;
 const CATALOG_FILES = 64;
@@ -460,6 +462,11 @@ export async function importPersonalSkill(
   root: string,
 ): Promise<LocalSkillImport> {
   const name = root.split('/').at(-1) ?? '';
+  if (isBuiltinSkill(name)) {
+    throw new Error(
+      `"${name.trim().toLowerCase()}" is a built-in skill and cannot be overwritten.`,
+    );
+  }
   if (!validSkillName(name)) {
     throw new Error(
       'Personal skill folders must be 1-64 lowercase letters/digits with single hyphens.',

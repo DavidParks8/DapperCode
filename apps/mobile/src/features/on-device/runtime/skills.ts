@@ -1,4 +1,5 @@
 import type { LocalPreferences, LocalPreferencesStore } from './preferences';
+import { builtinCatalog, builtinSkillFiles, isBuiltinSkill } from './builtinSkills';
 import {
   mergeCatalogs,
   message,
@@ -25,6 +26,7 @@ import {
 } from './skillCatalog';
 import {
   catalogUrl,
+  emptySkillConfig,
   loadSkillConfig,
   SKILL_RULE_LIMIT,
   skillPermission,
@@ -35,6 +37,12 @@ import {
   type LocalSkillRule,
   type LocalSkillSourcedRule,
 } from './skillConfig';
+import {
+  deletePersonalSkill,
+  savePersonalSkill,
+  type LocalPersonalSkillDelete,
+  type LocalPersonalSkillSave,
+} from './skillMutations';
 import {
   cachedCatalog,
   DEFAULT_SKILL_WEB,
@@ -51,6 +59,7 @@ import {
 import { LocalToolInputError } from './toolArguments';
 import { safeWorkspacePath } from './workspaceGuidance';
 
+export { BUILTIN_SKILLS, isBuiltinSkill, type BuiltinSkillDefinition } from './builtinSkills';
 export {
   PROJECT_SKILL_ROOTS,
   SKILL_PAGE_BYTES,
@@ -73,6 +82,7 @@ export type {
   LocalSkillRule,
   LocalSkillSourcedRule,
 } from './skillConfig';
+export type { LocalPersonalSkillDelete, LocalPersonalSkillSave } from './skillMutations';
 export type {
   LocalSkillCatalogDownload,
   LocalSkillCatalogDownloadResult,
@@ -89,23 +99,34 @@ interface ProjectSkills {
 
 const PERSONAL_CATALOG_LIMIT = 16;
 const EMPTY: PartialCatalog = { skills: [], diagnostics: [] };
+const NO_PROJECT: ProjectSkills = { config: emptySkillConfig(), roots: new Map() };
+
+function workspaceKey(workspace: string | null): string {
+  return workspace === null ? '::none::' : `ws:${workspace}`;
+}
 
 /**
- * The union of GitHub Copilot and OpenCode skills. Sources, highest precedence first: explicit
- * `opencode.json` sources (paths and cached HTTPS catalogs), `.opencode`, `.github`, `.agents`,
- * `.claude`, personal catalogs, then imported personal skills. Project scans and config are
- * cached per workspace by the native change token; stored skills are reloaded after each
- * import, removal, or download. User rules, catalogs, and the global switch live in preferences.
+ * The union of GitHub Copilot and OpenCode skills, plus immutable built-in skills shipped on
+ * device. Sources, highest precedence first: explicit `opencode.json` sources (paths and cached
+ * HTTPS catalogs), `.opencode`, `.github`, `.agents`, `.claude`, personal catalogs, personal
+ * skills, then built-in skills. Project scans and config are cached per workspace by the native
+ * change token; stored skills are reloaded after each save, import, removal, or download. Built-in
+ * and personal skills work even when no workspace exists (`workspace = null`). User rules,
+ * catalogs, and the global switch live in preferences.
  */
 export class LocalSkills {
   private readonly projects = new Map<string, { token: string; value: Promise<ProjectSkills> }>();
   private readonly latest = new Map<string, LocalSkillCatalog>();
-  private readonly commandLists = new Map<string, readonly LocalSkillCommand[]>();
-  private readonly refreshing = new Set<string>();
+  private readonly commandLists = new Map<
+    string,
+    { workspace: string | null; commands: readonly LocalSkillCommand[] }
+  >();
+  private readonly refreshing = new Map<string, { workspace: string | null; token: object }>();
   private readonly remote = new Map<string, Promise<RemoteCatalog>>();
   private readonly catalogErrors = new Map<string, string>();
   private personal: Promise<PartialCatalog> | null = null;
   private storeWrites: Promise<unknown> = Promise.resolve();
+  private storeGeneration = 0;
 
   constructor(
     private readonly native: LocalSkillPort,
@@ -178,18 +199,23 @@ export class LocalSkills {
     );
   }
 
-  /** The catalog last loaded for a workspace, for synchronous approval decisions. */
-  cached(workspace: string): LocalSkillCatalog | null {
-    return this.latest.get(workspace) ?? null;
+  /** The catalog last loaded for a workspace (or without one), for synchronous approval decisions. */
+  cached(workspace: string | null): LocalSkillCatalog | null {
+    return this.latest.get(workspaceKey(workspace)) ?? null;
   }
 
-  async catalog(workspace: string): Promise<LocalSkillCatalog> {
-    const project = await this.project(workspace);
+  async catalog(workspace: string | null): Promise<LocalSkillCatalog> {
+    const generation = this.storeGeneration;
+    const project = workspace === null ? NO_PROJECT : await this.project(workspace);
     this.personal ??= personalCatalog(this.native);
     const seen = new Set<string>();
     const sources = [
-      ...[...project.config.sources].reverse(),
-      ...PROJECT_SKILL_ROOTS.map((root) => ({ kind: 'path' as const, root })),
+      ...(workspace === null
+        ? []
+        : [
+            ...[...project.config.sources].reverse(),
+            ...PROJECT_SKILL_ROOTS.map((root) => ({ kind: 'path' as const, root })),
+          ]),
       ...[...(this.settings?.get().skillCatalogs ?? [])]
         .reverse()
         .map((url) => ({ kind: 'personal' as const, url })),
@@ -205,7 +231,8 @@ export class LocalSkills {
       ),
       this.personal,
     ]);
-    const merged = mergeCatalogs(parts);
+    // Built-in skill IDs are reserved so neither workspace files nor catalogs can hijack them.
+    const merged = mergeCatalogs([builtinCatalog(), ...parts]);
     const problems = project.config.problems.map((problem) => ({
       source: 'project' as const,
       ...problem,
@@ -216,13 +243,15 @@ export class LocalSkills {
       diagnostics: [...problems, ...merged.diagnostics],
       config: project.config,
     };
-    this.latest.set(workspace, catalog);
-    this.publishCommands(workspace, catalog);
+    if (generation === this.storeGeneration) {
+      this.latest.set(workspaceKey(workspace), catalog);
+      this.publishCommands(workspace, catalog);
+    }
     return catalog;
   }
 
   /** Every skill for Settings with its effective permission, plus diagnostics. */
-  async list(workspace: string): Promise<LocalSkillListing> {
+  async list(workspace: string | null): Promise<LocalSkillListing> {
     const catalog = await this.catalog(workspace);
     return {
       skills: catalog.skills.map((skill) => {
@@ -244,13 +273,19 @@ export class LocalSkills {
    * projection is synchronous, so this refreshes in the background and the `skills` slice
    * announces a changed list.
    */
-  commands(workspace: string, refresh = false): readonly LocalSkillCommand[] {
-    const cached = this.commandLists.get(workspace);
-    if (refresh || (!cached && !this.refreshing.has(workspace))) {
-      this.refreshing.add(workspace);
+  commands(workspace: string | null, refresh = false): readonly LocalSkillCommand[] {
+    const key = workspaceKey(workspace);
+    const cached = this.commandLists.get(key)?.commands;
+    if (refresh || (!cached && !this.refreshing.has(key))) {
+      const token = {};
+      this.refreshing.set(key, { workspace, token });
       void this.catalog(workspace)
         .catch(() => undefined)
-        .finally(() => this.refreshing.delete(workspace));
+        .finally(() => {
+          if (this.refreshing.get(key)?.token === token) {
+            this.refreshing.delete(key);
+          }
+        });
     }
     return cached ?? NO_COMMANDS;
   }
@@ -278,6 +313,27 @@ export class LocalSkills {
     return this.saveSettings({ ...patch, disabledSkills: [...disabled].sort() });
   }
 
+  /** Creates or updates a personal skill (SKILL.md or bundled file) without needing a workspace. */
+  savePersonal(
+    name: string,
+    content: string,
+    resource = 'SKILL.md',
+    beforeWrite?: () => Promise<void> | void,
+  ): Promise<LocalPersonalSkillSave> {
+    return this.storeChange(() =>
+      savePersonalSkill(this.native, name, content, resource, beforeWrite),
+    );
+  }
+
+  /** Deletes a personal skill (or one bundled file); rejects built-in and missing skills. */
+  deletePersonal(
+    name: string,
+    resource?: string,
+    beforeWrite?: () => Promise<void> | void,
+  ): Promise<LocalPersonalSkillDelete> {
+    return this.storeChange(() => deletePersonalSkill(this.native, name, resource, beforeWrite));
+  }
+
   /** Copies SKILL.md and bundled UTF-8 files from a workspace skill directory; replaces by ID. */
   importPersonal(workspace: string, directory: string): Promise<LocalSkillImport> {
     return this.storeChange(() =>
@@ -290,7 +346,11 @@ export class LocalSkills {
       if (!validSkillName(name)) {
         throw new Error('Choose a personal skill to remove.');
       }
-      await this.native.removeRuntimeDocument(personalDocument(name));
+      const document = personalDocument(name);
+      if (isBuiltinSkill(name) && (await this.native.readRuntimeDocument(document)) === null) {
+        throw new Error(`"${name}" is a built-in skill and cannot be removed.`);
+      }
+      await this.native.removeRuntimeDocument(document);
     });
   }
 
@@ -377,13 +437,23 @@ export class LocalSkills {
 
   /** One UTF-8 page of SKILL.md or a bundled file; `nextOffset` is opaque, pass it back as is. */
   async read(
-    workspace: string,
+    workspace: string | null,
     skill: LocalSkill,
     resource: string,
     offset: number,
   ): Promise<LocalSkillPage> {
     const path = safeWorkspacePath(resource);
+    if (skill.sourceKind === 'builtin') {
+      const files = builtinSkillFiles(skill.name);
+      if (!files || !Object.hasOwn(files, path)) {
+        throw new LocalToolInputError(`${path} is not a file in this skill.`);
+      }
+      return textPage(files[path] ?? '', offset);
+    }
     if (skill.sourceKind === 'project-root' || skill.sourceKind === 'config-path') {
+      if (workspace === null) {
+        throw new LocalToolInputError(`${path}: project skills require a workspace.`);
+      }
       if (skill.layout === 'flat' && path !== 'SKILL.md') {
         throw new LocalToolInputError(`${path}: a flat skill file has no bundled files.`);
       }
@@ -409,9 +479,19 @@ export class LocalSkills {
 
   /** Bundled file paths relative to the skill directory (SKILL.md excluded). */
   async files(
-    workspace: string,
+    workspace: string | null,
     skill: LocalSkill,
   ): Promise<{ files: string[]; filesTruncated: boolean; skippedFiles: LocalSkippedSkillFile[] }> {
+    if (skill.sourceKind === 'builtin') {
+      const files = Object.keys(builtinSkillFiles(skill.name) ?? {}).filter(
+        (path) => path !== 'SKILL.md',
+      );
+      return {
+        files: files.slice(0, SKILL_FILE_LIST_LIMIT),
+        filesTruncated: files.length > SKILL_FILE_LIST_LIMIT,
+        skippedFiles: [],
+      };
+    }
     if (skill.sourceKind === 'personal' || skill.sourceKind === 'catalog') {
       const stored = await storedSkill(this.native, skill);
       const files = Object.keys(stored.files).filter((path) => path !== 'SKILL.md');
@@ -421,7 +501,7 @@ export class LocalSkills {
         skippedFiles: stored.skipped.slice(0, SKILL_FILE_LIST_LIMIT),
       };
     }
-    if (skill.layout === 'flat') {
+    if (skill.layout === 'flat' || workspace === null) {
       return { files: [], filesTruncated: false, skippedFiles: [] };
     }
     const walk = await walkBundle(this.native, workspace, skill.location, SKILL_FILE_LIST_LIMIT);
@@ -488,15 +568,27 @@ export class LocalSkills {
     return value;
   }
 
+  private refreshTrackedCommands(): void {
+    const targets = new Map<string, string | null>();
+    for (const [key, entry] of this.commandLists) {
+      targets.set(key, entry.workspace);
+    }
+    for (const [key, entry] of this.refreshing) {
+      targets.set(key, entry.workspace);
+    }
+    for (const workspace of targets.values()) {
+      this.commands(workspace, true);
+    }
+  }
+
   /** Serializes stored-skill changes, then reloads stored skills and announces new commands. */
   private storeChange<T>(work: () => Promise<T>): Promise<T> {
     const result = this.storeWrites.then(work).finally(() => {
+      this.storeGeneration += 1;
       this.personal = null;
       this.remote.clear();
       this.changed();
-      for (const workspace of this.commandLists.keys()) {
-        this.commands(workspace, true);
-      }
+      this.refreshTrackedCommands();
     });
     this.storeWrites = result.catch(() => undefined);
     return result;
@@ -506,21 +598,31 @@ export class LocalSkills {
     if (!this.settings) {
       throw new Error('Skill settings are unavailable.');
     }
+    const catalogsChanged = patch.skillCatalogs !== undefined;
+    if (catalogsChanged) {
+      this.storeGeneration += 1;
+    }
     this.settings.update(patch);
     this.changed();
-    for (const [workspace, catalog] of this.latest) {
-      this.publishCommands(workspace, catalog);
+    if (catalogsChanged) {
+      this.refreshTrackedCommands();
+    } else {
+      for (const [key, catalog] of this.latest) {
+        const workspace = key === '::none::' ? null : key.slice('ws:'.length);
+        this.publishCommands(workspace, catalog);
+      }
     }
     await this.settings.save();
   }
 
-  private publishCommands(workspace: string, catalog: LocalSkillCatalog): void {
+  private publishCommands(workspace: string | null, catalog: LocalSkillCatalog): void {
+    const key = workspaceKey(workspace);
     const next = catalog.skills
       .filter((skill) => validSkillName(skill.name) && this.userInvocable(catalog, skill))
       .map(skillCommand);
-    const previous = this.commandLists.get(workspace);
+    const previous = this.commandLists.get(key)?.commands;
     if (!previous || JSON.stringify(previous) !== JSON.stringify(next)) {
-      this.commandLists.set(workspace, next);
+      this.commandLists.set(key, { workspace, commands: next });
       this.changed();
     }
   }

@@ -64,6 +64,9 @@ export function createFakeSetupRuntime(initial: FakeSetupRuntimeState) {
     },
     workspaces: () => state.workspaces,
     issues: () => NO_ISSUES,
+    skills: {
+      list: () => Promise.resolve({ skills: [], diagnostics: [] }),
+    },
     models: {
       snapshot: () => EMPTY_MODEL_SESSION,
       resident: () => null,
