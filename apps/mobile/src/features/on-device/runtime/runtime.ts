@@ -523,6 +523,7 @@ export class OnDeviceRuntime {
   background(): Promise<void> {
     this.backgrounded = true;
     this.models.setPlacement('background');
+    this.authentication.pauseSignIn();
     if (this.runActivity.held()) {
       return this.flush();
     }
@@ -549,6 +550,7 @@ export class OnDeviceRuntime {
     if (this.disposal || this.backgrounded) {
       return;
     }
+    this.authentication.resumeSignIn();
     this.resumeLifecycleDownload();
     await this.residency.warm();
   }

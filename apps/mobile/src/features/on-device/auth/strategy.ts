@@ -26,6 +26,8 @@ export interface GitProviderAuthStrategy {
   readonly providerId: string;
   signIn(presentCode: (code: GitDeviceAuthorization) => Promise<void>): Promise<GitAccount>;
   cancelSignIn(): void;
+  pauseSignIn?(): void;
+  resumeSignIn?(): void;
   resolveCredential(account: GitAccount, remoteUrl: string): string;
   signOut(account: GitAccount): Promise<void>;
 }
@@ -41,6 +43,7 @@ export class GitAuthenticationError extends Error {
       | 'invalid_response'
       | 'http'
       | 'timeout'
+      | 'network'
       | 'missing_scope'
       | 'invalid_remote',
     message: string,
