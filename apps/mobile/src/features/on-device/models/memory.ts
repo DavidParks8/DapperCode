@@ -1,6 +1,11 @@
 import type { DeviceMemory, LocalModelDefinition } from './types';
 
 export const MODEL_MEMORY_RESERVE_BYTES = 384 * 1024 * 1024;
+/**
+ * Additional Metal + CPU compute-graph memory llama.cpp's `sched_reserve` allocates per context
+ * token above the base 4K window at `n_ubatch = 256` (~2,560 B/tok Metal + 512 B/tok CPU).
+ */
+export const COMPUTE_BYTES_PER_CONTEXT_TOKEN = 3072;
 
 export interface ModelMemoryAdmission {
   status: 'ready' | 'unsupported' | 'memory_pressure' | 'unavailable';
@@ -26,8 +31,14 @@ export function modelMemoryBytes(
 }
 
 function residentBytes(model: LocalModelDefinition, contextTokens: number): number {
+  const extraComputeBytes =
+    Math.max(0, contextTokens - model.contextTokens) * COMPUTE_BYTES_PER_CONTEXT_TOKEN;
   return (
-    model.bytes + model.kvBytesPerToken * contextTokens + model.workingBytes + model.stateCacheBytes
+    model.bytes +
+    model.kvBytesPerToken * contextTokens +
+    model.workingBytes +
+    extraComputeBytes +
+    model.stateCacheBytes
   );
 }
 

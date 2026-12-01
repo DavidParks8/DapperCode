@@ -51,6 +51,9 @@ export interface OnDeviceRuntimeOptions {
 
 type SuspensionMode = 'background' | 'memory' | 'dispose';
 
+export const LOCAL_MEMORY_WARNING_LOAD_MESSAGE =
+  'iOS reported low memory while loading this model. Close other apps or choose a smaller model.';
+
 export class OnDeviceRuntime {
   readonly threads: LocalThreadRepository;
   readonly models: LocalModelSession;
@@ -607,7 +610,11 @@ export class OnDeviceRuntime {
     if (mode !== 'memory') {
       this.native.cancelGitTransfer();
     }
-    const stopping = await Promise.allSettled([this.loop.stop()]);
+    const stopReason =
+      mode === 'memory' && this.loop.snapshot().phase === 'preparing'
+        ? LOCAL_MEMORY_WARNING_LOAD_MESSAGE
+        : undefined;
+    const stopping = await Promise.allSettled([this.loop.stop(stopReason)]);
     const workspace =
       mode !== 'memory' && this.workspaceOperation
         ? await Promise.allSettled([this.workspaceOperation])

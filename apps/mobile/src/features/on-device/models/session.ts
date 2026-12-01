@@ -24,6 +24,7 @@ import {
   completionParams,
   decodeFailed,
   EMPTY_MODEL_SESSION as EMPTY,
+  loadContextWithFallback,
   LocalModelInterrupted,
   normalizePromptProgress,
   readyModelSession,
@@ -287,17 +288,14 @@ export class LocalModelSession {
       const memory = this.native.getMemoryInfo();
       requireModelMemory(model, memory);
       this.simulator = memory.isSimulator;
-      const contextTokens = modelContextTokens(model, memory);
       const backend = this.backend();
-      const context = await this.loadContext(
+      const { context, contextTokens } = await loadContextWithFallback(
+        this.loadContext,
         model,
         file,
-        { contextTokens, memory, backend },
-        (progress) => {
-          if (!this.cancelled(epoch)) {
-            this.publish({ progress });
-          }
-        },
+        { contextTokens: modelContextTokens(model, memory), memory, backend },
+        () => this.checkLoad(epoch),
+        (progress) => !this.cancelled(epoch) && this.publish({ progress }),
       );
       loaded = { definition: model, file, context, contextTokens, backend, failed: false };
       this.current = loaded;

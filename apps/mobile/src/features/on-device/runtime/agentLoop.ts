@@ -33,6 +33,8 @@ import {
 } from './delegation';
 import { IDLE_LOCAL_RUN as IDLE } from './types';
 import {
+  abandonLocalRun,
+  awaitStoppedRun,
   localConversationTitle,
   LocalStepLimit,
   interruptLocalRun,
@@ -238,9 +240,7 @@ export class LocalAgentLoop {
       await this.model.stop();
     }
     await Promise.allSettled(children);
-    if (run.promise) {
-      await run.promise;
-    }
+    await awaitStoppedRun(run.promise, reason);
   }
 
   private createRun(thread: LocalThread, submissionId: string | null, skills?: LocalSkillRun): Run {
@@ -289,7 +289,7 @@ export class LocalAgentLoop {
       return await this.settle(run, 'complete', null);
     } catch (error) {
       if (!started) {
-        return this.abandon(run, error);
+        return abandonLocalRun(this.threads, run, error);
       }
       if (run.stopped || error instanceof LocalModelInterrupted) {
         return this.settle(
@@ -311,16 +311,6 @@ export class LocalAgentLoop {
         this.changed(this.value);
       }
     }
-  }
-
-  /** A turn that never started leaves history untouched so the unsent draft can be resent. */
-  private abandon(run: Run, error: unknown): LocalThread {
-    if (run.stopped || error instanceof LocalModelInterrupted) {
-      return this.threads.get(run.threadId);
-    }
-    const detail = error instanceof Error ? error.message : 'The local model could not start.';
-    this.threads.change(run.threadId, (thread) => ({ ...thread, lastError: detail }));
-    throw error;
   }
 
   private async rounds(run: Run): Promise<void> {
