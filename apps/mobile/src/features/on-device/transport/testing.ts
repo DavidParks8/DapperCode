@@ -2,7 +2,11 @@
 import type { LocalModelDefinition } from '../models/types';
 import type { ApprovalPolicy } from '@bridge/types/types';
 import { localModelDefinition } from '../models/catalog';
-import { localConversationTitle, type LocalRunSnapshot } from '../runtime/agentLoop';
+import {
+  LOCAL_STOPPED_BY_USER_MESSAGE,
+  localConversationTitle,
+  type LocalRunSnapshot,
+} from '../runtime/agentLoop';
 import { IDLE_LOCAL_RUN as IDLE, type LocalMessage, type LocalThread } from '../runtime/types';
 import { OnDeviceNativeError } from '../native/services.errors';
 import type { LocalWorkspace, LocalWorkspaceSize } from '../workspaces/types';
@@ -381,7 +385,7 @@ export class FakeAgentPort implements LocalAgentPort {
       });
       return;
     }
-    this.settle(threadId, 'interrupted', 'Stopped. Completed edits are preserved.');
+    this.settle(threadId, 'interrupted', LOCAL_STOPPED_BY_USER_MESSAGE);
   };
 
   modelSession = () => this.modelValue;

@@ -440,6 +440,44 @@ describe('LocalBridgeServer', () => {
     expect(nothing.code).toBe(-32602);
   });
 
+  it('preserves involuntary interruption reasons in thread/read while keeping manual stops idle', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server, 'create-loop');
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-loop',
+      content: 'Search the web',
+      turnStart: {},
+    });
+    const repeatReason =
+      'The local model kept repeating the same web_search call. Review the conversation, then continue or rephrase the request.';
+    port.settle(threadId, 'interrupted', repeatReason);
+
+    const involuntary = (await server.request('thread/read', { threadId, includeTurns: true })) as {
+      thread: unknown;
+    };
+    const involuntaryChat = mapChat(toRawThread(involuntary.thread));
+    expect(involuntaryChat.status).toBe('error');
+    expect(involuntaryChat.lastError).toBe(repeatReason);
+
+    // Manual user stop keeps the chat idle with no error/retry banner.
+    const manualId = await createChat(server, 'create-stop');
+    await server.request('bridge/thread/queue/send', {
+      threadId: manualId,
+      submissionId: 'submit-stop',
+      content: 'Long task',
+      turnStart: {},
+    });
+    await server.request('turn/interrupt', { threadId: manualId });
+    const manual = (await server.request('thread/read', {
+      threadId: manualId,
+      includeTurns: true,
+    })) as { thread: unknown };
+    const manualChat = mapChat(toRawThread(manual.thread));
+    expect(manualChat.status).toBe('idle');
+    expect(manualChat.lastError).toBeUndefined();
+  });
+
   it.each([
     ['git_push', {}, { kind: 'other', title: 'Git push', activity: 'Pushing' }],
     [

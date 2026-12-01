@@ -16,6 +16,8 @@ import type {
 export const STOPPED_BEFORE_APPROVAL =
   'Stopped before the user approved this request. It did not run. Do not retry it unless the user asks.';
 
+export const STOPPED_BEFORE_EXECUTION = 'Stopped before this tool call ran. It did not run.';
+
 export function updateLocalToolStatus(
   threads: LocalThreadPort,
   threadId: string,
@@ -64,6 +66,24 @@ function resultJson(result: unknown, limit: number | undefined): string {
     : content;
 }
 
+async function settleUnstartedInterruption(
+  threads: LocalThreadPort,
+  threadId: string,
+  messageId: string,
+): Promise<void> {
+  const current = threads.get(threadId).messages.find((entry) => entry.id === messageId);
+  if (current?.tool?.status === 'pending') {
+    updateLocalToolStatus(
+      threads,
+      threadId,
+      messageId,
+      'interrupted',
+      JSON.stringify({ error: STOPPED_BEFORE_EXECUTION }),
+    );
+    await threads.save(threadId);
+  }
+}
+
 /** Shared tool lifecycle for the parent and children; intent is durable before dispatch. */
 export async function performLocalTool(
   threads: LocalThreadPort,
@@ -98,19 +118,20 @@ export async function performLocalTool(
     ],
   }));
   await threads.save(run.threadId);
-  bindings.check();
-  if (repeated) {
-    updateLocalToolStatus(
-      threads,
-      run.threadId,
-      id,
-      'failed',
-      JSON.stringify({ error: repeatedToolCallError(call.function.name) }),
-    );
-    await threads.save(run.threadId);
-    return;
-  }
+  let dispatched = false;
   try {
+    bindings.check();
+    if (repeated) {
+      updateLocalToolStatus(
+        threads,
+        run.threadId,
+        id,
+        'failed',
+        JSON.stringify({ error: repeatedToolCallError(call.function.name) }),
+      );
+      await threads.save(run.threadId);
+      return;
+    }
     const args = argumentsOf(call);
     bindings.validate(call.function.name);
     const permission = bindings.permission(call.function.name, args);
@@ -133,6 +154,7 @@ export async function performLocalTool(
     }
     bindings.check();
     bindings.started();
+    dispatched = true;
     updateLocalToolStatus(threads, run.threadId, id, 'running');
     const result = await bindings.execute(call.function.name, args, id);
     updateLocalToolStatus(
@@ -150,6 +172,9 @@ export async function performLocalTool(
       throw error;
     }
     if (error instanceof LocalModelInterrupted) {
+      if (!dispatched) {
+        await settleUnstartedInterruption(threads, run.threadId, id);
+      }
       throw error;
     }
     const detail = error instanceof Error ? error.message : 'The local tool failed.';

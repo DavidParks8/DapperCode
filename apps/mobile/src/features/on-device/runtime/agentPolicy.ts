@@ -1,9 +1,10 @@
 import type { LocalModelReply } from '../models/engine';
 import { randomUUID } from 'expo-crypto';
 import type { LocalAgentRun, LocalToolCall } from './types';
-import type { LocalMessage, LocalToolApprovalPolicy } from './types';
+import type { LocalMessage, LocalThread, LocalToolApprovalPolicy } from './types';
 import { emptyLocalAnswer } from './modelHistory';
 import { parallelLocalReads, LOCAL_FANOUT, type LocalThreadPort } from './delegation';
+import { recoverLocalThread } from './threadCodec';
 
 export async function runLocalRounds(
   threads: LocalThreadPort,
@@ -132,6 +133,37 @@ export function requireLocalAnswer(reply: LocalModelReply): void {
   if (!reply.content?.trim()) {
     throw new Error('The model returned neither an answer nor a tool call.');
   }
+}
+
+export const LOCAL_STOPPED_BY_USER_MESSAGE = 'Stopped. Completed edits are preserved.';
+
+export function isInvoluntaryLocalInterruption(
+  thread: Pick<LocalThread, 'status' | 'lastError'>,
+): boolean {
+  return (
+    thread.status === 'interrupted' &&
+    Boolean(thread.lastError) &&
+    thread.lastError !== LOCAL_STOPPED_BY_USER_MESSAGE
+  );
+}
+
+export function settledLocalThread(
+  thread: LocalThread,
+  status: LocalThread['status'],
+  error: string | null,
+  unadmittedError: string | undefined,
+  now: string,
+): LocalThread {
+  return {
+    ...recoverLocalThread(thread, {
+      ...(unadmittedError ? { unadmittedError } : {}),
+      settledAt: now,
+    }),
+    status,
+    activeTurnId: null,
+    lastError: error,
+    updatedAt: now,
+  };
 }
 
 /** The third identical consecutive call is not run; a further repeat ends the turn. */

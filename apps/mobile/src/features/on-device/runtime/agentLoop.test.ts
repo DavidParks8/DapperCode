@@ -17,7 +17,12 @@ import {
 import { LocalThreadRepository, type LocalDocumentPort } from './threads';
 import { LOCAL_RESEARCH_GUIDANCE, localAgentSystemPrompt } from './systemPrompt';
 import { storedLocalThread } from './testing';
-import { threadDocument } from './threadCodec';
+import {
+  LOCAL_INTERRUPTED_DETAIL,
+  LOCAL_UNADMITTED_INTERRUPTED_DETAIL,
+  threadDocument,
+} from './threadCodec';
+import { STOPPED_BEFORE_EXECUTION } from './toolRunner';
 import { utf8Bytes } from './threadJournal';
 
 jest.mock('expo-crypto', () => ({ randomUUID: jest.fn() }));
@@ -388,12 +393,15 @@ test('recovery never replays pending edits and supplies results for unadmitted t
   const recovered = restored.get(h.thread.id);
   expect(recovered.status).toBe('interrupted');
   expect(recovered.activeTurnId).toBeNull();
-  expect(recovered.messages.filter((message) => message.role === 'tool')).toHaveLength(2);
-  expect(
-    recovered.messages
-      .filter((message) => message.tool)
-      .every((message) => message.tool?.status === 'interrupted'),
-  ).toBe(true);
+  const recoveredTools = recovered.messages.filter((message) => message.role === 'tool');
+  expect(recoveredTools).toHaveLength(2);
+  expect(recoveredTools.every((message) => message.tool?.status === 'interrupted')).toBe(true);
+  // The admitted pending edit keeps the cautious workspace warning; the unadmitted sibling never ran.
+  expect(JSON.parse(recoveredTools[0]!.content)).toEqual({ error: LOCAL_INTERRUPTED_DETAIL });
+  expect(JSON.parse(recoveredTools[1]!.content)).toEqual({
+    error: LOCAL_UNADMITTED_INTERRUPTED_DETAIL,
+  });
+  expect(recoveredTools[1]?.tool?.completedAt).toBe(recoveredTools[1]?.tool?.startedAt);
   expect(h.execute).toHaveBeenCalledTimes(1);
   const stopping = h.loop.stop();
   pending.resolve({ result: 'settled after test snapshot' });
@@ -506,7 +514,12 @@ test('tool budgets settle visibly and give every unexecuted call an interrupted 
   expect(settled.lastError).toContain('tool limit');
   const results = settled.messages.filter((message) => message.role === 'tool');
   expect(results).toHaveLength(33);
-  expect(results.filter((message) => message.tool?.status === 'interrupted')).toHaveLength(1);
+  const unexecuted = results.filter((message) => message.tool?.status === 'interrupted');
+  expect(unexecuted).toHaveLength(1);
+  expect(JSON.parse(unexecuted[0]!.content)).toEqual({
+    error: `Not run: ${settled.lastError!}`,
+  });
+  expect(unexecuted[0]?.tool?.completedAt).toBe(unexecuted[0]?.tool?.startedAt);
   expect(new Set(results.map((message) => message.tool?.callId)).size).toBe(33);
 });
 
@@ -557,11 +570,18 @@ test('a model that keeps repeating one tool call stops visibly instead of spendi
   expect(settled.lastError).toBe(
     'The local model kept repeating the same search_files call. Review the conversation, then continue or rephrase the request.',
   );
-  expect(
-    settled.messages
-      .filter((message) => message.role === 'tool')
-      .map((message) => message.tool?.status),
-  ).toEqual(['completed', 'completed', 'failed', 'interrupted']);
+  const toolMessages = settled.messages.filter((message) => message.role === 'tool');
+  expect(toolMessages.map((message) => message.tool?.status)).toEqual([
+    'completed',
+    'completed',
+    'failed',
+    'interrupted',
+  ]);
+  // The fourth call never ran; it must record the repeat limit, not the crash-recovery edit warning.
+  expect(JSON.parse(toolMessages[3]!.content)).toEqual({
+    error: `Not run: ${settled.lastError!}`,
+  });
+  expect(toolMessages[3]?.tool?.completedAt).toBe(toolMessages[3]?.tool?.startedAt);
   expect(h.loop.snapshot()).toMatchObject({ phase: 'idle', threadId: null, approval: null });
   const reopened = new LocalThreadRepository(h.storage, jest.fn());
   await reopened.initialize();
@@ -979,6 +999,33 @@ describe('metadata-driven tool approval', () => {
       expect(h.threads.get(h.thread.id).status).toBe('complete');
     },
   );
+
+  test('stop while persisting tool intent marks the unstarted tool as stopped before execution', async () => {
+    const h = await harness();
+    h.model.generate.mockResolvedValueOnce(call('write_file', { path: 'a.txt', content: 'next' }));
+    const savingPending = deferred<void>();
+    const releaseSave = deferred<void>();
+    const write = h.storage.writeRuntimeDocument.getMockImplementation()!;
+    h.storage.writeRuntimeDocument.mockImplementation(async (name, value) => {
+      await write(name, value);
+      if (value.includes('"status":"pending"')) {
+        savingPending.resolve();
+        await releaseSave.promise;
+      }
+    });
+    const running = h.loop.send(h.thread.id, 'Write a.txt', 'stop-before-dispatch');
+    await savingPending.promise;
+    const stopping = h.loop.stop();
+    releaseSave.resolve();
+    await stopping;
+    const settled = await running;
+    expect(h.execute).not.toHaveBeenCalled();
+    expect(settled.status).toBe('interrupted');
+    const tool = settled.messages.find((message) => message.role === 'tool');
+    expect(tool?.tool?.status).toBe('interrupted');
+    expect(JSON.parse(tool!.content)).toEqual({ error: STOPPED_BEFORE_EXECUTION });
+    expect(tool?.tool?.completedAt).toBeDefined();
+  });
 
   test('stop while awaiting approval interrupts without pushing', async () => {
     const h = await harness(new Map(), localToolApproval);

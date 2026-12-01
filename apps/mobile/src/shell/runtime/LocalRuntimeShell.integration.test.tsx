@@ -2150,6 +2150,59 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
     act(() => tree.unmount());
   });
 
+  it('records the repeat-limit reason on the fourth identical tool call and keeps the stop notice visible after reload', async () => {
+    const { tree, root, runtime, store } = await renderShell();
+    store.set(showToolCallsAtom, true);
+    const repeatCall = { name: 'search_files', arguments: { query: 'missingSymbol' } };
+    mockLlama.reply(
+      { toolCalls: [repeatCall] },
+      { toolCalls: [repeatCall] },
+      { toolCalls: [repeatCall] },
+      {
+        content: 'I apologize for the repeated search attempts. Let me try a different approach.',
+        toolCalls: [repeatCall],
+      },
+      { content: 'Recovered after retry.' },
+    );
+
+    await submit(root, 'Find missingSymbol in the project.');
+
+    const thread = runtime.threads.list()[0]!;
+    const expectedReason =
+      'The local model kept repeating the same search_files call. Review the conversation, then continue or rephrase the request.';
+    expect(thread).toMatchObject({ status: 'interrupted', lastError: expectedReason });
+
+    const tools = thread.messages.filter((entry) => entry.tool);
+    expect(tools.map((entry) => entry.tool?.status)).toEqual([
+      'completed',
+      'completed',
+      'failed',
+      'interrupted',
+    ]);
+    const stoppedTool = tools[3]!;
+    expect(JSON.parse(stoppedTool.content)).toEqual({ error: `Not run: ${expectedReason}` });
+    expect(stoppedTool.content).not.toContain('This local run was interrupted');
+    expect(stoppedTool.tool?.completedAt).toBe(stoppedTool.tool?.startedAt);
+
+    // After RUN_ERROR + loadChat, the stop reason stays visible in the composer alert with Retry.
+    const alert = root.findAll((node) => node.props['testID'] === 'composer-turn-failure')[0];
+    expect(alert).toBeDefined();
+    expect(hasText(alert!, expectedReason)).toBe(true);
+    expect(labeled(root, 'Retry turn')).toBeDefined();
+    expectSettledControls(root);
+
+    // Retrying continues cleanly without replaying earlier tools and clears the stop notice.
+    await press(root, 'Retry turn');
+    expect(runtime.threads.get(thread.id)).toMatchObject({ status: 'complete', lastError: null });
+    expect(root.findAll((node) => node.props['testID'] === 'composer-turn-failure')).toHaveLength(
+      0,
+    );
+    expect(labeled(root, 'Retry turn')).toBeUndefined();
+    expect(transcript(root)).toContain('Recovered after retry.');
+    expectSettledControls(root);
+    act(() => tree.unmount());
+  });
+
   it.each([
     {
       outcome: 'a completed child',

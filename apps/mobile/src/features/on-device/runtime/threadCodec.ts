@@ -290,7 +290,27 @@ export function parseLocalThread(raw: string, expectedId: string): LocalThread {
   return parseLocalThreadBase(raw, expectedId).thread;
 }
 
-export function recoverLocalThread(thread: LocalThread): LocalThread {
+export const LOCAL_INTERRUPTED_DETAIL =
+  'This local run was interrupted. A pending edit or Git operation may already have happened; inspect the workspace before retrying.';
+
+export const LOCAL_UNADMITTED_INTERRUPTED_DETAIL =
+  'Not run: this local run was interrupted before this tool call started.';
+
+export interface RecoverLocalThreadOptions {
+  /**
+   * Error recorded on unadmitted tool calls (calls with no persisted tool invocation yet). Unlike
+   * pending/running calls that may already have touched the workspace before a crash, unadmitted
+   * calls never started.
+   */
+  unadmittedError?: string;
+  /** Timestamp for recovered/settled tool entries (defaults to `thread.updatedAt`). */
+  settledAt?: string;
+}
+
+export function recoverLocalThread(
+  thread: LocalThread,
+  options?: RecoverLocalThreadOptions,
+): LocalThread {
   const recoveringChildren = thread.messages.some((entry) =>
     entry.children?.some((child) => child.status === 'running'),
   );
@@ -303,11 +323,14 @@ export function recoverLocalThread(thread: LocalThread): LocalThread {
           : {
               ...entry,
               children: entry.children.map((child) => {
-                const recovered = recoverLocalThread({
-                  ...thread,
-                  ...child,
-                  activeTurnId: child.status === 'running' ? child.id : null,
-                });
+                const recovered = recoverLocalThread(
+                  {
+                    ...thread,
+                    ...child,
+                    activeTurnId: child.status === 'running' ? child.id : null,
+                  },
+                  options,
+                );
                 return {
                   ...child,
                   status: recovered.status,
@@ -322,8 +345,8 @@ export function recoverLocalThread(thread: LocalThread): LocalThread {
   if (thread.status !== 'running' && thread.activeTurnId === null) {
     return thread;
   }
-  const detail =
-    'This local run was interrupted. A pending edit or Git operation may already have happened; inspect the workspace before retrying.';
+  const timestamp = options?.settledAt ?? thread.updatedAt;
+  const unadmittedDetail = options?.unadmittedError ?? LOCAL_UNADMITTED_INTERRUPTED_DETAIL;
   const results = new Set(
     thread.messages.flatMap((message) => (message.tool ? [message.tool.callId] : [])),
   );
@@ -333,13 +356,14 @@ export function recoverLocalThread(thread: LocalThread): LocalThread {
       .map((call) => ({
         id: `recovered-${call.id}`,
         role: 'tool',
-        createdAt: thread.updatedAt,
-        content: JSON.stringify({ error: detail }),
+        createdAt: timestamp,
+        content: JSON.stringify({ error: unadmittedDetail }),
         tool: {
           callId: call.id,
           name: call.function.name,
           status: 'interrupted',
-          startedAt: thread.updatedAt,
+          startedAt: timestamp,
+          completedAt: timestamp,
         },
       })),
   );
@@ -347,14 +371,18 @@ export function recoverLocalThread(thread: LocalThread): LocalThread {
     ...thread,
     status: 'interrupted',
     activeTurnId: null,
-    lastError: detail,
+    lastError: LOCAL_INTERRUPTED_DETAIL,
     messages: [
       ...thread.messages.map((message): LocalMessage =>
         message.tool && (message.tool.status === 'pending' || message.tool.status === 'running')
           ? {
               ...message,
-              content: JSON.stringify({ error: detail }),
-              tool: { ...message.tool, status: 'interrupted' },
+              content: JSON.stringify({ error: LOCAL_INTERRUPTED_DETAIL }),
+              tool: {
+                ...message.tool,
+                status: 'interrupted',
+                completedAt: message.tool.completedAt ?? timestamp,
+              },
             }
           : message,
       ),
