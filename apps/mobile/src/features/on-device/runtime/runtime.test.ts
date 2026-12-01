@@ -463,6 +463,101 @@ describe('public GitHub OAuth configuration', () => {
     await expect(h.runtime.signIn(jest.fn())).rejects.toThrow('not configured');
     expect(request).not.toHaveBeenCalled();
   });
+
+  test('backgrounding during GitHub sign-in pauses polling and returning completes sign-in after a fetch failure', async () => {
+    jest.useFakeTimers();
+    const device = {
+      device_code: 'runtime-device-code',
+      user_code: 'WDJB-MJHT',
+      verification_uri: 'https://github.com/login/device',
+      expires_in: 900,
+      interval: 5,
+    };
+    const token = { access_token: 'runtime-test-token', scope: 'repo', token_type: 'bearer' };
+    const identity = { id: 7, login: 'octocat' };
+    const pollStarted = deferred<void>();
+    let call = 0;
+    const request = jest.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      call += 1;
+      if (call === 1) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => device,
+        } as Response);
+      }
+      if (call === 2) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('fetch failed: The network connection was lost.')),
+            { once: true },
+          );
+          pollStarted.resolve();
+        });
+      }
+      if (call === 3) {
+        return Promise.reject(new Error('fetch failed: Software caused connection abort'));
+      }
+      if (call === 4) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => token,
+        } as Response);
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => identity,
+      } as Response);
+    });
+
+    const h = harness();
+    await h.runtime.initialize();
+    const present = jest.fn(async () => undefined);
+    const signIn = h.runtime.signIn(present);
+
+    try {
+      await jest.advanceTimersByTimeAsync(5000);
+      await pollStarted.promise;
+      expect(present).toHaveBeenCalledTimes(1);
+      expect(request).toHaveBeenCalledTimes(2);
+
+      // User switches to Safari to approve the code; backgrounding aborts the in-flight poll
+      // and keeps polling paused until foregrounding.
+      await h.runtime.background();
+      await jest.advanceTimersByTimeAsync(20_000);
+      expect(request).toHaveBeenCalledTimes(2);
+
+      // User returns after web login; even if the first post-resume fetch fails transiently,
+      // the retry succeeds and persists the signed-in account and default author.
+      await h.runtime.foreground();
+      await jest.advanceTimersByTimeAsync(1000);
+      await signIn;
+
+      expect(h.runtime.preferences().account).toEqual({
+        providerId: 'github',
+        host: 'github.com',
+        id: '7',
+        login: 'octocat',
+        credentialRef: 'opaque-ref',
+      });
+      expect(h.runtime.preferences().author).toEqual({
+        name: 'octocat',
+        email: '7+octocat@users.noreply.github.com',
+      });
+      expect(h.native.storeGitCredential).toHaveBeenCalledWith(
+        'github.com',
+        '7',
+        'octocat',
+        'runtime-test-token',
+      );
+    } finally {
+      await h.runtime.dispose();
+      jest.useRealTimers();
+    }
+  });
 });
 
 async function ready() {

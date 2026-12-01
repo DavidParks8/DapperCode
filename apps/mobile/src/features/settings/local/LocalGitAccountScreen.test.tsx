@@ -6,6 +6,8 @@ import { AccessibilityInfo, Alert, Linking } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { resetRouterMock } from '@shared/testing/expoRouterMock';
+import { GitHubAuthStrategy, type GitHubRequest } from '../../on-device/auth/github';
+import { authorizationClock, type AuthorizationClock } from '../../on-device/auth/polling';
 import { OnDeviceRuntimeScope } from '../../on-device/runtime/OnDeviceProvider';
 import { LocalGitAccountScreen } from './LocalGitAccountScreen';
 import { FakeSettingsRuntime } from './testing';
@@ -227,5 +229,118 @@ describe('Git & GitHub settings', () => {
     await fireEvent.changeText(screen.getByTestId('settings-local-author-name'), 'Mona');
     await act(() => runtime.setPreferences({ author: { name: 'other', email: 'o@example.com' } }));
     expect(screen.getByTestId('settings-local-author-name').props['value']).toBe('Mona');
+  });
+
+  it('keeps the waiting UI across an app switch and completes sign-in without a fetch failed error', async () => {
+    jest.useFakeTimers();
+    let now = 1000;
+    const clock: AuthorizationClock = {
+      now: () => now,
+      wait: (milliseconds, signal) =>
+        authorizationClock.wait(milliseconds, signal).then(() => {
+          now += milliseconds;
+        }),
+    };
+    let pollStartedResolve: (() => void) | undefined;
+    const pollStarted = new Promise<void>((resolve) => {
+      pollStartedResolve = resolve;
+    });
+    let call = 0;
+    const request = jest.fn<ReturnType<GitHubRequest>, Parameters<GitHubRequest>>((_url, init) => {
+      call += 1;
+      if (call === 1) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            device_code: 'ui-device-code',
+            user_code: 'WDJB-MJHT',
+            verification_uri: 'https://github.com/login/device',
+            expires_in: 900,
+            interval: 5,
+          }),
+        });
+      }
+      if (call === 2) {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('fetch failed: The network connection was lost.')),
+            { once: true },
+          );
+          pollStartedResolve?.();
+        });
+      }
+      if (call === 3) {
+        return Promise.reject(new Error('fetch failed: Software caused connection abort'));
+      }
+      if (call === 4) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: 'ui-test-token',
+            scope: 'repo',
+            token_type: 'bearer',
+          }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 42, login: 'octocat' }),
+      });
+    });
+
+    const strategy = new GitHubAuthStrategy({
+      clientId: 'public-client-id',
+      credentials: { store: async () => 'ref', remove: async () => undefined },
+      request,
+      clock,
+    });
+    const runtime = new FakeSettingsRuntime();
+    runtime.signIn.mockImplementation(async (present) => {
+      const account = await strategy.signIn(present);
+      runtime.setPreferences({ account });
+    });
+
+    try {
+      await render(wrap(runtime, createStore(), <LocalGitAccountScreen />));
+      await act(async () => {
+        await fireEvent.press(screen.getByTestId('settings-local-github-sign-in'));
+      });
+      expect(screen.getByText('WDJB-MJHT')).toBeTruthy();
+      expect(screen.getByText('Waiting for you to approve on GitHub…')).toBeTruthy();
+
+      await fireEvent.press(screen.getByTestId('settings-local-github-open'));
+      expect(openURL).toHaveBeenCalledWith('https://github.com/login/device');
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(5000);
+        await pollStarted;
+        strategy.pauseSignIn();
+        now += 20_000;
+        await jest.advanceTimersByTimeAsync(20_000);
+      });
+
+      // Still waiting cleanly with no fetch failed error notice.
+      expect(screen.getByTestId('settings-local-github-code')).toBeTruthy();
+      expect(screen.getByTestId('settings-local-github-cancel')).toBeTruthy();
+      expect(screen.queryByText(/fetch failed/i)).toBeNull();
+      expect(request).toHaveBeenCalledTimes(2);
+
+      // Returning from Safari recovers from a transient fetch failure and completes sign-in.
+      await act(async () => {
+        strategy.resumeSignIn();
+        await jest.advanceTimersByTimeAsync(1000);
+      });
+
+      expect(screen.getByLabelText('Signed in as, octocat')).toBeTruthy();
+      expect(screen.getByTestId('settings-local-github-sign-out')).toBeTruthy();
+      expect(screen.queryByTestId('settings-local-github-code')).toBeNull();
+      expect(screen.queryByText(/fetch failed/i)).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
