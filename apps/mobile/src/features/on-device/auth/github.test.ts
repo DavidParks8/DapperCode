@@ -561,4 +561,81 @@ describe('backgrounding and transient fetch failures during device sign-in', () 
     await expect(pendingExpire).rejects.toMatchObject({ code: 'expired' });
     expect(expired.request).toHaveBeenCalledTimes(1);
   });
+
+  test('does not mask HTTP or invalid JSON errors as pause interruptions when backgrounded concurrently', async () => {
+    const httpError = harness([]);
+    let attempt = 0;
+    httpError.request.mockImplementation(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { ok: true, status: 200, json: async () => device };
+      }
+      httpError.strategy.pauseSignIn();
+      return { ok: false, status: 401, json: async () => ({}) };
+    });
+    await expect(httpError.strategy.signIn(httpError.present)).rejects.toMatchObject({
+      code: 'http',
+      message: 'GitHub request failed (HTTP 401).',
+    });
+    expect(httpError.request).toHaveBeenCalledTimes(2);
+
+    const badJson = harness([]);
+    let badAttempt = 0;
+    badJson.request.mockImplementation(async () => {
+      badAttempt += 1;
+      if (badAttempt === 1) {
+        return { ok: true, status: 200, json: async () => device };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => {
+          badJson.strategy.pauseSignIn();
+          throw new SyntaxError('invalid json');
+        },
+      };
+    });
+    await expect(badJson.strategy.signIn(badJson.present)).rejects.toMatchObject({
+      code: 'invalid_response',
+      message: 'GitHub did not return valid JSON.',
+    });
+    expect(badJson.request).toHaveBeenCalledTimes(2);
+  });
+
+  test('waits until resumed before writing the credential to Keychain if paused as /user completes', async () => {
+    const h = harness([]);
+    let userResponded!: () => void;
+    const userDone = new Promise<void>((resolve) => {
+      userResponded = resolve;
+    });
+    let attempt = 0;
+    h.request.mockImplementation(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { ok: true, status: 200, json: async () => device };
+      }
+      if (attempt === 2) {
+        return { ok: true, status: 200, json: async () => token };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => {
+          h.strategy.pauseSignIn();
+          userResponded();
+          return identity;
+        },
+      };
+    });
+
+    const signIn = h.strategy.signIn(h.present);
+    await userDone;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.store).not.toHaveBeenCalled();
+
+    h.strategy.resumeSignIn();
+    await expect(signIn).resolves.toEqual(account);
+    expect(h.store).toHaveBeenCalledTimes(1);
+  });
 });

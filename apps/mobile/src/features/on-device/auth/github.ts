@@ -110,6 +110,12 @@ function classifyRequestError(
   },
 ): Error {
   checkCancellation(state.signal);
+  if (error instanceof GitAuthenticationError && error.code !== 'timeout') {
+    return error;
+  }
+  if (error instanceof SyntaxError) {
+    return new GitAuthenticationError('invalid_response', 'GitHub did not return valid JSON.');
+  }
   if (state.pausable && (state.paused || (state.controllerAborted && !state.timedOut))) {
     return new PauseInterrupt();
   }
@@ -121,9 +127,6 @@ function classifyRequestError(
       'timeout',
       'GitHub did not respond. Check your connection and retry.',
     );
-  }
-  if (error instanceof SyntaxError) {
-    return new GitAuthenticationError('invalid_response', 'GitHub did not return valid JSON.');
   }
   return new GitAuthenticationError(
     'network',
@@ -290,7 +293,7 @@ export class GitHubAuthStrategy implements GitProviderAuthStrategy {
         );
       } catch (error) {
         checkCancellation(signal);
-        if (error instanceof PauseInterrupt || this.paused) {
+        if (error instanceof PauseInterrupt) {
           // Honor the server interval from when the interrupted request started; returning after
           // >= interval polls right away without violating GitHub's rate limit.
           nextPollAt = Math.max(nextPollAt, requestStartedAt + interval);
@@ -323,6 +326,8 @@ export class GitHubAuthStrategy implements GitProviderAuthStrategy {
     checkCancellation(signal);
     const id = String(positiveInteger(response['id']));
     const login = text(response['login']);
+    // Keychain items use WhenUnlockedThisDeviceOnly; wait for foreground before writing.
+    await this.waitUntilResumed(signal);
     const credentialRef = await this.options.credentials.store({
       host: 'github.com',
       accountId: id,
@@ -355,7 +360,7 @@ export class GitHubAuthStrategy implements GitProviderAuthStrategy {
         );
       } catch (error) {
         checkCancellation(signal);
-        if (error instanceof PauseInterrupt || this.paused) {
+        if (error instanceof PauseInterrupt) {
           continue;
         }
         if (isTransientAuthError(error) && transientFailures < MAX_USER_TRANSIENT_RETRIES) {
