@@ -276,6 +276,12 @@ export const selectors = {
   toolPatchName: (root: Page | Locator): Locator => root.getByTestId('tool-patch-name'),
   toolPatchPath: (root: Page | Locator): Locator => root.getByTestId('tool-patch-path'),
   toolPatchStats: (root: Page | Locator): Locator => root.getByTestId('tool-patch-stats'),
+  reasoningCard: (root: Page | Locator): Locator => root.getByTestId('reasoning-card'),
+  reasoningPreviewViewport: (root: Page | Locator): Locator =>
+    root.getByTestId('reasoning-preview-viewport'),
+  reasoningPreviewText: (root: Page | Locator): Locator =>
+    root.getByTestId('reasoning-preview-text'),
+  reasoningDetail: (root: Page | Locator): Locator => root.getByTestId('reasoning-detail'),
 
   composer: (page: Page): Locator => page.getByTestId('chat-composer'),
   phoneCallDock: (page: Page): Locator => page.getByTestId('phone-call-dock'),

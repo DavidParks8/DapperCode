@@ -1,6 +1,17 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useMemo, useState } from 'react';
-import { Pressable, Text, View, type TextLayoutEvent } from 'react-native';
+import MaskedView from '@react-native-masked-view/masked-view';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Platform,
+  Pressable,
+  Text,
+  View,
+  type LayoutChangeEvent,
+  type TextLayoutEvent,
+  type TextLayoutLine,
+  type ViewStyle,
+} from 'react-native';
 import Markdown from 'react-native-markdown-display';
 import Animated, { FadeIn, FadeOut, LinearTransition, ReduceMotion } from 'react-native-reanimated';
 
@@ -9,26 +20,110 @@ import { motion, useAppTheme } from '@shared/theme';
 import type { createMarkdownRules } from './markdownRules';
 import { createReasoningMarkdownStyles } from './markdownStyles';
 import { SelectableMessageText } from './Primitives';
-import { createStyles } from './styles';
+import {
+  createStyles,
+  REASONING_PREVIEW_FADE_HEIGHT,
+  REASONING_PREVIEW_LINE_HEIGHT,
+} from './styles';
 import { stripMarkdownInline } from '../helpers/timeline';
 import { summarizeReasoningPreview } from './timelineHelpers';
 import type { TimelineEntry } from './types';
 
 export const REASONING_PREVIEW_LINES = 3;
+export const REASONING_PREVIEW_MAX_HEIGHT = REASONING_PREVIEW_LINES * REASONING_PREVIEW_LINE_HEIGHT;
+
+const REASONING_PREVIEW_OVERFLOW_EPSILON = 1;
+const REASONING_PREVIEW_TAIL_CHAR_LIMIT = 2000;
+const MASK_VISIBLE = 'rgba(0, 0, 0, 1)';
+const MASK_HIDDEN = 'rgba(0, 0, 0, 0)';
+const VERTICAL_START = { x: 0.5, y: 0 };
+const VERTICAL_END = { x: 0.5, y: 1 };
+const WEB_TOP_FADE_STYLE = {
+  maskImage: `linear-gradient(to bottom, ${MASK_HIDDEN} 0px, ${MASK_VISIBLE} ${String(REASONING_PREVIEW_FADE_HEIGHT)}px, ${MASK_VISIBLE} 100%)`,
+  WebkitMaskImage: `linear-gradient(to bottom, ${MASK_HIDDEN} 0px, ${MASK_VISIBLE} ${String(REASONING_PREVIEW_FADE_HEIGHT)}px, ${MASK_VISIBLE} 100%)`,
+} as ViewStyle;
+
+interface PreviewWindow {
+  text: string;
+  truncatedHead: boolean;
+}
 
 interface PreviewMeasurement {
   text: string;
   clipped: boolean;
+  windowHeight: number;
+  firstVisibleLineY: number | null;
+}
+
+/**
+ * Caps very long reasoning traces to a bounded trailing suffix so per-token
+ * layout work stays constant while still filling the collapsed sliding window.
+ */
+export function sliceReasoningPreviewTail(preview: string): PreviewWindow {
+  if (preview.length <= REASONING_PREVIEW_TAIL_CHAR_LIMIT) {
+    return { text: preview, truncatedHead: false };
+  }
+  const rawTail = preview.slice(-REASONING_PREVIEW_TAIL_CHAR_LIMIT);
+  const firstWhitespace = rawTail.search(/\s/);
+  const text =
+    firstWhitespace > 0 && firstWhitespace < 80
+      ? rawTail.slice(firstWhitespace).trimStart()
+      : rawTail;
+  return { text: text || rawTail, truncatedHead: true };
 }
 
 function resolveReasoningClipped(
   measurement: PreviewMeasurement | null,
-  preview: string | null,
+  previewWindow: PreviewWindow | null,
 ): boolean {
-  if (measurement !== null && measurement.text === preview) {
+  if (previewWindow === null) {
+    return false;
+  }
+  if (previewWindow.truncatedHead) {
+    return true;
+  }
+  if (measurement !== null && measurement.text === previewWindow.text) {
     return measurement.clipped;
   }
   return measurement?.clipped ?? false;
+}
+
+function resolveTextLayoutWindow(
+  lines: readonly TextLayoutLine[],
+  contentHeight: number | null,
+  fallbackWindowHeight: number,
+): { windowHeight: number; firstVisibleLineY: number | null } {
+  if (lines.length > REASONING_PREVIEW_LINES) {
+    const firstVisible = lines[lines.length - REASONING_PREVIEW_LINES];
+    const lastVisible = lines[lines.length - 1];
+    if (
+      firstVisible &&
+      lastVisible &&
+      Number.isFinite(firstVisible.y) &&
+      Number.isFinite(lastVisible.y) &&
+      Number.isFinite(lastVisible.height)
+    ) {
+      const firstVisibleLineY = firstVisible.y;
+      const lineSpan = lastVisible.y + lastVisible.height - firstVisibleLineY;
+      const bottomSpan = contentHeight !== null ? contentHeight - firstVisibleLineY : 0;
+      const rawHeight = bottomSpan > 0 ? bottomSpan : lineSpan;
+      if (rawHeight > 0) {
+        return { windowHeight: Math.ceil(rawHeight), firstVisibleLineY };
+      }
+    }
+    return { windowHeight: fallbackWindowHeight, firstVisibleLineY: null };
+  }
+
+  const sampleLine = lines[0];
+  if (sampleLine && Number.isFinite(sampleLine.height) && sampleLine.height > 0) {
+    return {
+      windowHeight: Math.ceil(
+        Math.max(REASONING_PREVIEW_LINE_HEIGHT, sampleLine.height) * REASONING_PREVIEW_LINES,
+      ),
+      firstVisibleLineY: null,
+    };
+  }
+  return { windowHeight: fallbackWindowHeight, firstVisibleLineY: null };
 }
 
 function ReasoningCardHeader({
@@ -65,33 +160,95 @@ function ReasoningCardHeader({
   );
 }
 
+function ReasoningPreviewViewport({
+  clipped,
+  windowHeight,
+  styles,
+  children,
+}: {
+  clipped: boolean;
+  windowHeight: number;
+  styles: ReturnType<typeof createStyles>;
+  children: ReactNode;
+}) {
+  if (!clipped) {
+    return (
+      <View
+        testID="reasoning-preview-viewport"
+        style={[styles.reasoningPreviewViewport, { maxHeight: windowHeight }]}
+      >
+        {children}
+      </View>
+    );
+  }
+  if (Platform.OS === 'web') {
+    return (
+      <View
+        testID="reasoning-preview-viewport"
+        style={[styles.reasoningPreviewViewport, WEB_TOP_FADE_STYLE, { height: windowHeight }]}
+      >
+        {children}
+      </View>
+    );
+  }
+  return (
+    <MaskedView
+      testID="reasoning-preview-viewport"
+      style={[styles.reasoningPreviewViewport, { height: windowHeight }]}
+      maskElement={
+        <View style={styles.reasoningPreviewMask}>
+          <LinearGradient
+            colors={[MASK_HIDDEN, MASK_VISIBLE]}
+            start={VERTICAL_START}
+            end={VERTICAL_END}
+            style={styles.reasoningPreviewMaskTop}
+            testID="reasoning-preview-fade-top"
+          />
+          <View style={styles.reasoningPreviewMaskBody} />
+        </View>
+      }
+    >
+      <View style={styles.reasoningPreviewClip}>{children}</View>
+    </MaskedView>
+  );
+}
+
 function ReasoningCardPreview({
   preview,
   pending,
   showDetails,
+  clipped,
+  windowHeight,
   onPreviewTextLayout,
+  onPreviewMeasureLayout,
   styles,
 }: {
   preview: string | null;
   pending: boolean;
   showDetails: boolean;
+  clipped: boolean;
+  windowHeight: number;
   onPreviewTextLayout: (event: TextLayoutEvent) => void;
+  onPreviewMeasureLayout: (event: LayoutChangeEvent) => void;
   styles: ReturnType<typeof createStyles>;
 }) {
   if (!pending || showDetails || !preview) {
     return null;
   }
   return (
-    <View>
-      <SelectableMessageText
-        style={styles.reasoningPreview}
-        numberOfLines={REASONING_PREVIEW_LINES}
-      >
-        {preview}
-      </SelectableMessageText>
+    <View style={styles.reasoningPreviewContainer}>
+      <ReasoningPreviewViewport clipped={clipped} windowHeight={windowHeight} styles={styles}>
+        <SelectableMessageText
+          testID="reasoning-preview-text"
+          style={[styles.reasoningPreview, clipped && styles.reasoningPreviewStickyEnd]}
+        >
+          {preview}
+        </SelectableMessageText>
+      </ReasoningPreviewViewport>
       <Text
         {...decorativeAccessibilityProps}
         style={[styles.reasoningPreview, styles.reasoningPreviewMeasure]}
+        onLayout={onPreviewMeasureLayout}
         onTextLayout={onPreviewTextLayout}
       >
         {preview}
@@ -118,6 +275,7 @@ function ReasoningCardDetails({
   }
   return (
     <Animated.View
+      testID="reasoning-detail"
       entering={FadeIn.duration(motion.duration.routine).reduceMotion(ReduceMotion.System)}
       exiting={FadeOut.duration(motion.duration.routine).reduceMotion(ReduceMotion.System)}
       style={styles.reasoningDetailWrap}
@@ -127,6 +285,96 @@ function ReasoningCardDetails({
       </Markdown>
     </Animated.View>
   );
+}
+
+function useReasoningPreviewMeasurement(previewWindow: PreviewWindow | null) {
+  const [measurement, setMeasurement] = useState<PreviewMeasurement | null>(null);
+  const latestContentHeightRef = useRef<{ text: string; height: number } | null>(null);
+
+  const onPreviewTextLayout = (event: TextLayoutEvent) => {
+    if (previewWindow === null) {
+      return;
+    }
+    const text = previewWindow.text;
+    const lines = event.nativeEvent.lines;
+    const clippedNow = previewWindow.truncatedHead || lines.length > REASONING_PREVIEW_LINES;
+    const contentHeight =
+      latestContentHeightRef.current?.text === text ? latestContentHeightRef.current.height : null;
+    setMeasurement((previous) => {
+      const resolved = resolveTextLayoutWindow(
+        lines,
+        contentHeight,
+        previous?.windowHeight ?? REASONING_PREVIEW_MAX_HEIGHT,
+      );
+      if (
+        previous !== null &&
+        previous.text === text &&
+        previous.clipped === clippedNow &&
+        previous.windowHeight === resolved.windowHeight &&
+        previous.firstVisibleLineY === resolved.firstVisibleLineY
+      ) {
+        return previous;
+      }
+      return {
+        text,
+        clipped: clippedNow,
+        windowHeight: resolved.windowHeight,
+        firstVisibleLineY: resolved.firstVisibleLineY,
+      };
+    });
+  };
+
+  const onPreviewMeasureLayout = (event: LayoutChangeEvent) => {
+    if (previewWindow === null) {
+      return;
+    }
+    const contentHeight = event.nativeEvent.layout.height;
+    if (!Number.isFinite(contentHeight) || contentHeight <= 0) {
+      return;
+    }
+    const text = previewWindow.text;
+    latestContentHeightRef.current = { text, height: contentHeight };
+    if (Platform.OS === 'web') {
+      const clippedNow =
+        previewWindow.truncatedHead ||
+        contentHeight > REASONING_PREVIEW_MAX_HEIGHT + REASONING_PREVIEW_OVERFLOW_EPSILON;
+      setMeasurement((previous) =>
+        previous !== null &&
+        previous.text === text &&
+        previous.clipped === clippedNow &&
+        previous.windowHeight === REASONING_PREVIEW_MAX_HEIGHT
+          ? previous
+          : {
+              text,
+              clipped: clippedNow,
+              windowHeight: REASONING_PREVIEW_MAX_HEIGHT,
+              firstVisibleLineY: null,
+            },
+      );
+      return;
+    }
+    setMeasurement((previous) => {
+      if (
+        previous === null ||
+        previous.text !== text ||
+        !previous.clipped ||
+        previous.firstVisibleLineY === null
+      ) {
+        return previous;
+      }
+      const nextWindowHeight = Math.ceil(contentHeight - previous.firstVisibleLineY);
+      if (nextWindowHeight <= 0 || nextWindowHeight === previous.windowHeight) {
+        return previous;
+      }
+      return { ...previous, windowHeight: nextWindowHeight };
+    });
+  };
+
+  // While a changed preview is re-measured, keep the previous result so the
+  // toggle affordance and sliding window do not flicker mid-stream.
+  const clipped = resolveReasoningClipped(measurement, previewWindow);
+  const windowHeight = measurement?.windowHeight ?? REASONING_PREVIEW_MAX_HEIGHT;
+  return { clipped, windowHeight, onPreviewTextLayout, onPreviewMeasureLayout };
 }
 
 export function ReasoningEntryCard({
@@ -141,34 +389,26 @@ export function ReasoningEntryCard({
   const theme = useAppTheme();
   const styles = useMemo(() => createStyles(theme), [theme]);
   const [expanded, setExpanded] = useState(false);
-  const [measurement, setMeasurement] = useState<PreviewMeasurement | null>(null);
 
   const rawPreview = entry.details.length > 0 ? summarizeReasoningPreview(entry.details) : null;
-  const preview = rawPreview ? stripMarkdownInline(rawPreview) : null;
+  const strippedPreview = rawPreview ? stripMarkdownInline(rawPreview).trim() : '';
+  const preview = strippedPreview || null;
+  const previewWindow = useMemo(
+    () => (preview ? sliceReasoningPreviewTail(preview) : null),
+    [preview],
+  );
   const markdownStyles = useMemo(() => createReasoningMarkdownStyles(theme), [theme]);
-  // While a changed preview is re-measured, keep the previous result so the
-  // toggle affordance does not flicker mid-stream.
-  const clipped = resolveReasoningClipped(measurement, preview);
-  const canToggle = preview !== null && (!pending || clipped);
+  const { clipped, windowHeight, onPreviewTextLayout, onPreviewMeasureLayout } =
+    useReasoningPreviewMeasurement(previewWindow);
+  const canToggle = previewWindow !== null && (!pending || clipped);
   const showDetails = expanded && canToggle;
-
-  const onPreviewTextLayout = (event: TextLayoutEvent) => {
-    if (preview === null) {
-      return;
-    }
-    const clippedNow = event.nativeEvent.lines.length > REASONING_PREVIEW_LINES;
-    setMeasurement((previous) =>
-      previous?.text === preview && previous.clipped === clippedNow
-        ? previous
-        : { text: preview, clipped: clippedNow },
-    );
-  };
 
   return (
     <Animated.View
       layout={LinearTransition.duration(motion.duration.layout).reduceMotion(ReduceMotion.System)}
     >
       <Pressable
+        testID="reasoning-card"
         disabled={!canToggle}
         onPress={() => setExpanded((previous) => !previous)}
         style={({ pressed }) => [
@@ -194,10 +434,13 @@ export function ReasoningEntryCard({
           styles={styles}
         />
         <ReasoningCardPreview
-          preview={preview}
+          preview={previewWindow?.text ?? null}
           pending={pending}
           showDetails={showDetails}
+          clipped={clipped}
+          windowHeight={windowHeight}
           onPreviewTextLayout={onPreviewTextLayout}
+          onPreviewMeasureLayout={onPreviewMeasureLayout}
           styles={styles}
         />
         <ReasoningCardDetails

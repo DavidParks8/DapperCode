@@ -8,6 +8,9 @@ const SUBAGENT_CARD_FOOTER_HEIGHT = 18;
 const SUBAGENT_CARD_DETAIL_ROW_GAP = 2;
 const SUBAGENT_CARD_DETAIL_ROWS = 2;
 
+export const REASONING_PREVIEW_LINE_HEIGHT = 17;
+export const REASONING_PREVIEW_FADE_HEIGHT = 14;
+
 /**
  * A sub-agent card is the same height whatever the sub-agent is doing.
  *
@@ -130,11 +133,36 @@ export const createStyles = (theme: AppTheme) =>
       textTransform: 'none',
       flex: 1,
     },
+    reasoningPreviewContainer: {
+      marginTop: theme.spacing.xs,
+    },
+    reasoningPreviewViewport: {
+      overflow: 'hidden',
+    },
+    reasoningPreviewClip: {
+      flex: 1,
+      overflow: 'hidden',
+    },
+    reasoningPreviewMask: {
+      flex: 1,
+    },
+    reasoningPreviewMaskTop: {
+      height: REASONING_PREVIEW_FADE_HEIGHT,
+    },
+    reasoningPreviewMaskBody: {
+      flex: 1,
+      backgroundColor: 'rgba(0, 0, 0, 1)',
+    },
     reasoningPreview: {
       ...theme.typography.caption,
       color: theme.colors.textMuted,
-      lineHeight: 17,
-      marginTop: theme.spacing.xs,
+      lineHeight: REASONING_PREVIEW_LINE_HEIGHT,
+    },
+    reasoningPreviewStickyEnd: {
+      position: 'absolute',
+      left: 0,
+      right: 0,
+      bottom: 0,
     },
     reasoningPreviewMeasure: {
       position: 'absolute',
