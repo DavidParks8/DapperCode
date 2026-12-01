@@ -1078,7 +1078,11 @@ completion, or steered mid-turn (`bridge/thread/queue/steer`).
 `bridge/turn/retry` (`transport/retry.ts`) continues a failed or interrupted turn in place through
 `runtime.retryTurn`, without resending the user message or replaying tools. It resolves with the new
 turn id once the run has started. A failed thread's snapshot lists its last turn as `failed` with
-the runtime's message, so a reopened chat shows the failure.
+the runtime's message, and a top-level interrupted thread with an explicit stop notice (doom-loop
+stop, tool/output limit, background-time expiry, or crash recovery) reports `failed` status in
+summaries and lists its last turn as `interrupted` with its message, so the stop reason stays
+visible after reload and on reopen with the Retry action available; read-only child threads and
+default stops stay idle.
 
 Local workspaces are presented as `/On this iPhone/<name>` paths (`transport/wire.ts`). The shell
 stores only these strings (the new-chat default, each chat's `cwd`, the Git screen), so a path

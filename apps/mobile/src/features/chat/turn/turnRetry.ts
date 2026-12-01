@@ -87,7 +87,7 @@ export function useFailedTurnRetry(params: {
       });
   }, [retryingThreadId, setActivity, setError, setSending, threadId, ws]);
 
-  const failed = selectedChat?.status === 'error';
+  const failed = selectedChat?.status === 'error' && !selectedChat.parentThreadId;
   if (!turnRetry || !threadId || !failed || (running && retryingThreadId === null)) {
     return null;
   }

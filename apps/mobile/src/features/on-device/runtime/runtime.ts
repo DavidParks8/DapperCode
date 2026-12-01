@@ -8,6 +8,7 @@ import { LocalModelSession } from '../models/session';
 import type { OnDeviceNativeServices } from '../native/services.types';
 import type { LocalWorkspace } from '../workspaces/types';
 import { LocalAgentLoop } from './agentLoop';
+import { clearLocalInterruptionNotice } from './agentPolicy';
 import { LegacyDraftReader, type LegacyDraftOutcome, type LocalDraftRestore } from './drafts';
 import { RuntimeSliceEmitter } from './emitter';
 import { LocalGitAccount } from './gitAccount';
@@ -233,8 +234,12 @@ export class OnDeviceRuntime {
   async dismissThreadError(threadId: string): Promise<void> {
     this.issueLog.dismissThread(threadId);
     const thread = this.threads.get(threadId);
-    if (thread.lastError && thread.status !== 'running') {
-      this.threads.change(threadId, (current) => ({ ...current, lastError: null }));
+    if ((thread.lastError || thread.interruptionNotice) && thread.status !== 'running') {
+      this.threads.change(threadId, (current) => ({
+        ...current,
+        lastError: null,
+        ...clearLocalInterruptionNotice(current),
+      }));
       await this.threads.save(threadId);
     }
   }
@@ -283,9 +288,8 @@ export class OnDeviceRuntime {
     );
   }
 
-  steerMessage(id: string, text: string, submissionId: string): Promise<boolean> {
-    return this.loop.steer(id, text, submissionId);
-  }
+  steerMessage = (id: string, text: string, submissionId: string): Promise<boolean> =>
+    this.loop.steer(id, text, submissionId);
 
   retryTurn(id: string): Promise<LocalThread> {
     return this.runActivity.run(

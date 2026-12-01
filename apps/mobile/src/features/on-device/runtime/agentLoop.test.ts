@@ -17,7 +17,13 @@ import {
 import { LocalThreadRepository, type LocalDocumentPort } from './threads';
 import { LOCAL_RESEARCH_GUIDANCE, localAgentSystemPrompt } from './systemPrompt';
 import { storedLocalThread } from './testing';
-import { threadDocument } from './threadCodec';
+import {
+  LOCAL_INTERRUPTED_DETAIL,
+  LOCAL_UNADMITTED_INTERRUPTED_DETAIL,
+  recoverLocalThread,
+  threadDocument,
+} from './threadCodec';
+import { STOPPED_BEFORE_APPROVAL, STOPPED_BEFORE_EXECUTION } from './toolRunner';
 import { utf8Bytes } from './threadJournal';
 
 jest.mock('expo-crypto', () => ({ randomUUID: jest.fn() }));
@@ -388,12 +394,15 @@ test('recovery never replays pending edits and supplies results for unadmitted t
   const recovered = restored.get(h.thread.id);
   expect(recovered.status).toBe('interrupted');
   expect(recovered.activeTurnId).toBeNull();
-  expect(recovered.messages.filter((message) => message.role === 'tool')).toHaveLength(2);
-  expect(
-    recovered.messages
-      .filter((message) => message.tool)
-      .every((message) => message.tool?.status === 'interrupted'),
-  ).toBe(true);
+  const recoveredTools = recovered.messages.filter((message) => message.role === 'tool');
+  expect(recoveredTools).toHaveLength(2);
+  expect(recoveredTools.every((message) => message.tool?.status === 'interrupted')).toBe(true);
+  // The admitted pending edit keeps the cautious workspace warning; the unadmitted sibling never ran.
+  expect(JSON.parse(recoveredTools[0]!.content)).toEqual({ error: LOCAL_INTERRUPTED_DETAIL });
+  expect(JSON.parse(recoveredTools[1]!.content)).toEqual({
+    error: LOCAL_UNADMITTED_INTERRUPTED_DETAIL,
+  });
+  expect(recoveredTools[1]?.tool?.completedAt).toBe(recoveredTools[1]?.tool?.startedAt);
   expect(h.execute).toHaveBeenCalledTimes(1);
   const stopping = h.loop.stop();
   pending.resolve({ result: 'settled after test snapshot' });
@@ -487,6 +496,9 @@ test('a tool cannot execute if its durable intent write fails', async () => {
   );
   expect(h.execute).not.toHaveBeenCalled();
   expect(h.threads.get(h.thread.id).status).toBe('failed');
+  const tool = h.threads.get(h.thread.id).messages.find((message) => message.role === 'tool');
+  expect(tool?.tool?.status).toBe('interrupted');
+  expect(JSON.parse(tool!.content)).toEqual({ error: 'Not run: Intent persistence failed.' });
   expect(h.loop.snapshot().phase).toBe('idle');
 });
 
@@ -506,7 +518,12 @@ test('tool budgets settle visibly and give every unexecuted call an interrupted 
   expect(settled.lastError).toContain('tool limit');
   const results = settled.messages.filter((message) => message.role === 'tool');
   expect(results).toHaveLength(33);
-  expect(results.filter((message) => message.tool?.status === 'interrupted')).toHaveLength(1);
+  const unexecuted = results.filter((message) => message.tool?.status === 'interrupted');
+  expect(unexecuted).toHaveLength(1);
+  expect(JSON.parse(unexecuted[0]!.content)).toEqual({
+    error: `Not run: ${settled.lastError!}`,
+  });
+  expect(unexecuted[0]?.tool?.completedAt).toBe(unexecuted[0]?.tool?.startedAt);
   expect(new Set(results.map((message) => message.tool?.callId)).size).toBe(33);
 });
 
@@ -557,11 +574,18 @@ test('a model that keeps repeating one tool call stops visibly instead of spendi
   expect(settled.lastError).toBe(
     'The local model kept repeating the same search_files call. Review the conversation, then continue or rephrase the request.',
   );
-  expect(
-    settled.messages
-      .filter((message) => message.role === 'tool')
-      .map((message) => message.tool?.status),
-  ).toEqual(['completed', 'completed', 'failed', 'interrupted']);
+  const toolMessages = settled.messages.filter((message) => message.role === 'tool');
+  expect(toolMessages.map((message) => message.tool?.status)).toEqual([
+    'completed',
+    'completed',
+    'failed',
+    'interrupted',
+  ]);
+  // The fourth call never ran; it must record the repeat limit, not the crash-recovery edit warning.
+  expect(JSON.parse(toolMessages[3]!.content)).toEqual({
+    error: `Not run: ${settled.lastError!}`,
+  });
+  expect(toolMessages[3]?.tool?.completedAt).toBe(toolMessages[3]?.tool?.startedAt);
   expect(h.loop.snapshot()).toMatchObject({ phase: 'idle', threadId: null, approval: null });
   const reopened = new LocalThreadRepository(h.storage, jest.fn());
   await reopened.initialize();
@@ -979,6 +1003,169 @@ describe('metadata-driven tool approval', () => {
       expect(h.threads.get(h.thread.id).status).toBe('complete');
     },
   );
+
+  test('stop while persisting tool intent marks the unstarted tool as stopped before execution', async () => {
+    const h = await harness();
+    h.model.generate.mockResolvedValueOnce(call('write_file', { path: 'a.txt', content: 'next' }));
+    const savingPending = deferred<void>();
+    const releaseSave = deferred<void>();
+    const write = h.storage.writeRuntimeDocument.getMockImplementation()!;
+    h.storage.writeRuntimeDocument.mockImplementation(async (name, value) => {
+      await write(name, value);
+      if (value.includes('"status":"pending"')) {
+        savingPending.resolve();
+        await releaseSave.promise;
+      }
+    });
+    const running = h.loop.send(h.thread.id, 'Write a.txt', 'stop-before-dispatch');
+    await savingPending.promise;
+    const stopping = h.loop.stop();
+    releaseSave.resolve();
+    await stopping;
+    const settled = await running;
+    expect(h.execute).not.toHaveBeenCalled();
+    expect(settled.status).toBe('interrupted');
+    const tool = settled.messages.find((message) => message.role === 'tool');
+    expect(tool?.tool?.status).toBe('interrupted');
+    expect(JSON.parse(tool!.content)).toEqual({ error: STOPPED_BEFORE_EXECUTION });
+    expect(tool?.tool?.completedAt).toBeDefined();
+  });
+
+  test('stop with an explicit reason before dispatch preserves that reason on the unstarted tool', async () => {
+    const h = await harness();
+    h.model.generate.mockResolvedValueOnce(call('write_file', { path: 'a.txt', content: 'next' }));
+    const savingPending = deferred<void>();
+    const releaseSave = deferred<void>();
+    const write = h.storage.writeRuntimeDocument.getMockImplementation()!;
+    h.storage.writeRuntimeDocument.mockImplementation(async (name, value) => {
+      await write(name, value);
+      if (value.includes('"status":"pending"')) {
+        savingPending.resolve();
+        await releaseSave.promise;
+      }
+    });
+    const reason = 'iOS ended background time for this turn.';
+    const running = h.loop.send(h.thread.id, 'Write a.txt', 'stop-reason-before-dispatch');
+    await savingPending.promise;
+    const stopping = h.loop.stop(reason);
+    releaseSave.resolve();
+    await stopping;
+    const settled = await running;
+    expect(h.execute).not.toHaveBeenCalled();
+    const tool = settled.messages.find((message) => message.role === 'tool');
+    expect(tool?.tool?.status).toBe('interrupted');
+    expect(JSON.parse(tool!.content)).toEqual({ error: `Not run: ${reason}` });
+  });
+
+  test('a persistence failure when saving a repeated tool call fails the turn without overwriting its error', async () => {
+    const h = await harness();
+    h.model.generate
+      .mockResolvedValueOnce(call('search_files', { query: 'handleSubmit' }))
+      .mockResolvedValueOnce(call('search_files', { query: 'handleSubmit' }))
+      .mockResolvedValueOnce(call('search_files', { query: 'handleSubmit' }));
+    const save = h.threads.save.bind(h.threads);
+    let failedOnce = false;
+    jest.spyOn(h.threads, 'save').mockImplementation(async (id) => {
+      const repeated = h.threads
+        .get(id)
+        .messages.find((message) => message.tool?.status === 'failed');
+      if (!failedOnce && repeated) {
+        failedOnce = true;
+        throw new Error('Disk full');
+      }
+      return save(id);
+    });
+    await expect(h.loop.send(h.thread.id, 'Search', 'repeat-save-fail')).rejects.toThrow(
+      'Disk full',
+    );
+    const thread = h.threads.get(h.thread.id);
+    expect(thread.status).toBe('failed');
+    const repeatedTool = thread.messages.filter((message) => message.role === 'tool')[2];
+    expect(JSON.parse(repeatedTool!.content)).toEqual({
+      error: repeatedToolCallError('search_files'),
+    });
+  });
+
+  test('recoverLocalThread clamps completedAt so a pending tool never ends before startedAt', async () => {
+    const h = await harness();
+    const base = h.threads.get(h.thread.id);
+    const recovered = recoverLocalThread({
+      ...base,
+      status: 'running',
+      activeTurnId: 'turn-1',
+      updatedAt: '2026-01-01T00:00:04.000Z',
+      messages: [
+        {
+          id: 'tool-1',
+          role: 'tool',
+          content: '',
+          createdAt: '2026-01-01T00:00:05.000Z',
+          tool: {
+            callId: 'call-1',
+            name: 'write_file',
+            status: 'pending',
+            startedAt: '2026-01-01T00:00:05.000Z',
+          },
+        },
+      ],
+    });
+    expect(recovered.messages[0]?.tool?.completedAt).toBe('2026-01-01T00:00:05.000Z');
+  });
+
+  test('a persistence failure after declining or stopping approval preserves the recorded reason', async () => {
+    const h = await harness(new Map(), localToolApproval);
+    h.model.generate.mockResolvedValueOnce(call('git_push', {}));
+    const save = h.threads.save.bind(h.threads);
+    let failDecline = true;
+    jest.spyOn(h.threads, 'save').mockImplementation(async (id) => {
+      const declined = h.threads
+        .get(id)
+        .messages.find(
+          (message) => message.tool?.status === 'failed' && message.content.includes('declined'),
+        );
+      if (failDecline && declined) {
+        failDecline = false;
+        throw new Error('Disk full');
+      }
+      return save(id);
+    });
+    const declinedRun = h.loop.send(h.thread.id, 'Push it', 'decline-save-fail');
+    await waitFor(() => h.loop.snapshot().phase === 'approval');
+    h.loop.resolveApproval(h.loop.snapshot().approval!.callId, false);
+    await expect(declinedRun).rejects.toThrow('Disk full');
+    const declinedTool = h.threads
+      .get(h.thread.id)
+      .messages.find((message) => message.role === 'tool');
+    expect(declinedTool?.tool?.status).toBe('failed');
+    expect(declinedTool?.content).toContain('declined');
+    expect(declinedTool?.content).toContain('Do not retry it unless the user asks.');
+
+    const h2 = await harness(new Map(), localToolApproval);
+    h2.model.generate.mockResolvedValueOnce(call('git_push', {}));
+    const save2 = h2.threads.save.bind(h2.threads);
+    let failStop = true;
+    jest.spyOn(h2.threads, 'save').mockImplementation(async (id) => {
+      const stopped = h2.threads
+        .get(id)
+        .messages.find(
+          (message) =>
+            message.tool?.status === 'interrupted' &&
+            message.content.includes(STOPPED_BEFORE_APPROVAL),
+        );
+      if (failStop && stopped) {
+        failStop = false;
+        throw new Error('Disk full');
+      }
+      return save2(id);
+    });
+    const stoppedRun = h2.loop.send(h2.thread.id, 'Push again', 'stop-approval-save-fail');
+    await waitFor(() => h2.loop.snapshot().phase === 'approval');
+    await h2.loop.stop();
+    const settled = await stoppedRun;
+    const stoppedTool = settled.messages.find((message) => message.role === 'tool');
+    expect(stoppedTool?.tool?.status).toBe('interrupted');
+    expect(JSON.parse(stoppedTool!.content)).toEqual({ error: STOPPED_BEFORE_APPROVAL });
+  });
 
   test('stop while awaiting approval interrupts without pushing', async () => {
     const h = await harness(new Map(), localToolApproval);

@@ -53,6 +53,8 @@ export interface LocalThread {
   activeTurnId: string | null;
   lastSubmissionId: string | null;
   lastError: string | null;
+  /** True when an interrupted turn carries a specific notice (limits, expiry, crash recovery). */
+  interruptionNotice?: boolean;
   messages: LocalMessage[];
   /** Only synthesized for child execution; never serialized as a conversation header. */
   parentThreadId?: string;

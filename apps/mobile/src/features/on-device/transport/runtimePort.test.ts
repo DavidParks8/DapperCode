@@ -424,6 +424,68 @@ describe('the local transport over the real on-device runtime', () => {
     expect(lifecycle(events())).toEqual([]);
   });
 
+  it('does not turn a manually stopped chat into a failed retryable turn after a later model-load failure', async () => {
+    const { runtime, server, createChat, send } = await setup();
+    const threadId = await createChat();
+    mockLlama.holdCompletions = true;
+    await send(threadId, 'First request', 'submit-stop');
+    await until(() => mockLlama.completionPending, 'generation start');
+    await server.request('turn/interrupt', { threadId });
+    await until(() => runtime.threads.get(threadId).status === 'interrupted', 'manual stop');
+    await runtime.unloadModel();
+
+    mockLlama.holdLoads = true;
+    const failedSend = send(threadId, 'Second request', 'submit-fail-load');
+    await until(() => mockLlama.loadPending, 'second model load');
+    mockLlama.failLoad('Not enough memory to load Qwen3 1.7B.');
+    await expect(failedSend).rejects.toThrow('Not enough memory to load Qwen3 1.7B.');
+    await runtime.threads.flush();
+
+    const { thread } = (await server.request('thread/read', { threadId, includeTurns: true })) as {
+      thread: { status: string; turns?: unknown[] };
+    };
+    expect(thread.status).toBe('idle');
+    expect(thread.turns).toBeUndefined();
+    const list = (await server.request('thread/list', { limit: 10 })) as {
+      data: { id: string; status: string }[];
+    };
+    expect(list.data.find((entry) => entry.id === threadId)?.status).toBe('idle');
+  });
+
+  it('keeps an involuntarily interrupted chat retryable if a retry model load fails before starting', async () => {
+    const { runtime, server, createChat, send } = await setup();
+    const threadId = await createChat();
+    const repeatCall = { name: 'read_file', arguments: { path: 'missing.txt' } };
+    mockLlama.reply(
+      { toolCalls: [repeatCall] },
+      { toolCalls: [repeatCall] },
+      { toolCalls: [repeatCall] },
+      { toolCalls: [repeatCall] },
+    );
+    await send(threadId, 'Inspect missing.txt', 'submit-loop');
+    await until(() => runtime.threads.get(threadId).status === 'interrupted', 'doom-loop stop');
+    await runtime.unloadModel();
+
+    mockLlama.holdLoads = true;
+    const failedRetry = server.request(LOCAL_TURN_RETRY_METHOD, { threadId });
+    await until(() => mockLlama.loadPending, 'retry model load');
+    mockLlama.failLoad('Not enough memory to load Qwen3 1.7B.');
+    await expect(failedRetry).rejects.toThrow('Not enough memory to load Qwen3 1.7B.');
+
+    const { thread } = (await server.request('thread/read', { threadId, includeTurns: true })) as {
+      thread: { status: string; turns?: { status: string; error?: { message: string } }[] };
+    };
+    expect(thread.status).toBe('failed');
+    expect(thread.turns?.at(-1)).toMatchObject({
+      status: 'interrupted',
+      error: { message: 'Not enough memory to load Qwen3 1.7B.' },
+    });
+    const list = (await server.request('thread/list', { limit: 10 })) as {
+      data: { id: string; status: string }[];
+    };
+    expect(list.data.find((entry) => entry.id === threadId)?.status).toBe('failed');
+  });
+
   it('retries a failed turn in place without reloading the model, resending, or replaying tools', async () => {
     const { fake, runtime, server, events, createChat, send } = await setup({
       files: { 'ws-one:README.md': '# Demo\n' },

@@ -1,11 +1,18 @@
 import type { LocalModelReply } from '../models/engine';
 import { LocalModelInterrupted } from '../models/session';
 import { randomUUID } from 'expo-crypto';
-import type { LocalAgentRun, LocalThread, LocalToolCall } from './types';
-import type { LocalMessage, LocalToolApprovalPolicy } from './types';
+import type {
+  LocalAgentRun,
+  LocalMessage,
+  LocalThread,
+  LocalToolApprovalPolicy,
+  LocalToolCall,
+} from './types';
 import type { LocalSkillRun } from './skillTool';
 import { emptyLocalAnswer } from './modelHistory';
 import { parallelLocalReads, LOCAL_FANOUT, type LocalThreadPort } from './delegation';
+import { recoverLocalThread } from './threadCodec';
+import { unstartedToolError } from './toolRunner';
 
 const STEERED_SKIPPED_TOOL =
   'Skipped because the user steered the conversation. Follow the newer user instruction.';
@@ -80,27 +87,6 @@ export async function ensureLocalRunModelReady(
   if (!isChild && (current.modelId !== run.modelId || current.phase !== 'ready')) {
     await interruptLocalRun(run, model.load(run.modelId));
   }
-}
-
-export async function settleLocalRunError(
-  threads: LocalThreadPort,
-  run: LocalAgentRun,
-  started: boolean,
-  error: unknown,
-  settle: (status: LocalThread['status'], message: string | null) => Promise<LocalThread>,
-): Promise<LocalThread> {
-  if (!started) {
-    return abandonLocalRun(threads, run, error);
-  }
-  if (run.stopped || error instanceof LocalModelInterrupted) {
-    return settle('interrupted', run.stopReason ?? 'Stopped. Completed edits are preserved.');
-  }
-  if (error instanceof LocalStepLimit) {
-    return settle('interrupted', error.message);
-  }
-  const detail = error instanceof Error ? error.message : 'The local agent failed.';
-  await settle('failed', detail);
-  throw error;
 }
 
 export function localSteerBindings(
@@ -457,6 +443,126 @@ export function requireLocalAnswer(reply: LocalModelReply): void {
   if (!reply.content?.trim()) {
     throw new Error('The model returned neither an answer nor a tool call.');
   }
+}
+
+/** Default message for a stop without a specific reason (manual stop or app/memory suspension). */
+export const LOCAL_STOPPED_DEFAULT_MESSAGE = 'Stopped. Completed edits are preserved.';
+
+/**
+ * True when a top-level interrupted thread carries an explicit stop notice (doom-loop stop,
+ * tool/output limit, background-time expiry, or crash recovery). Read-only child threads and
+ * pre-start load failures on manually stopped threads are excluded.
+ */
+export function hasLocalInterruptionNotice(
+  thread: Pick<LocalThread, 'status' | 'lastError' | 'parentThreadId' | 'interruptionNotice'>,
+): boolean {
+  return (
+    !thread.parentThreadId &&
+    thread.status === 'interrupted' &&
+    thread.interruptionNotice === true &&
+    Boolean(thread.lastError)
+  );
+}
+
+export function interruptionNoticeField(
+  thread: Pick<LocalThread, 'interruptionNotice' | 'parentThreadId'>,
+  active: boolean,
+): Pick<LocalThread, 'interruptionNotice'> {
+  if (active && !thread.parentThreadId) {
+    return { interruptionNotice: true };
+  }
+  return thread.interruptionNotice ? { interruptionNotice: false } : {};
+}
+
+export function clearLocalInterruptionNotice(
+  thread: Pick<LocalThread, 'interruptionNotice'>,
+): Pick<LocalThread, 'interruptionNotice'> {
+  return thread.interruptionNotice ? { interruptionNotice: false } : {};
+}
+
+export interface LocalRunFailureSettlement {
+  status: 'interrupted' | 'failed';
+  error: string;
+  unadmittedError: string;
+  interruptionNotice: boolean;
+  rethrow: boolean;
+}
+
+export async function settleLocalRunFailure(
+  threads: LocalThreadPort,
+  run: LocalAgentRun,
+  started: boolean,
+  error: unknown,
+  settle: (outcome: LocalThreadSettlement) => Promise<LocalThread>,
+): Promise<LocalThread> {
+  if (!started) {
+    return abandonLocalRun(threads, run, error);
+  }
+  const outcome = localRunFailureSettlement(run, error);
+  const settled = await settle(outcome);
+  if (outcome.rethrow) {
+    throw error;
+  }
+  return settled;
+}
+
+export function localRunFailureSettlement(
+  run: Pick<LocalAgentRun, 'stopped' | 'stopReason'>,
+  error: unknown,
+): LocalRunFailureSettlement {
+  if (run.stopped || error instanceof LocalModelInterrupted) {
+    return {
+      status: 'interrupted',
+      error: run.stopReason ?? LOCAL_STOPPED_DEFAULT_MESSAGE,
+      unadmittedError: unstartedToolError(run.stopReason),
+      interruptionNotice: Boolean(run.stopReason),
+      rethrow: false,
+    };
+  }
+  if (error instanceof LocalStepLimit) {
+    return {
+      status: 'interrupted',
+      error: error.message,
+      unadmittedError: `Not run: ${error.message}`,
+      interruptionNotice: true,
+      rethrow: false,
+    };
+  }
+  const detail = error instanceof Error ? error.message : 'The local agent failed.';
+  return {
+    status: 'failed',
+    error: detail,
+    unadmittedError: `Not run: ${detail}`,
+    interruptionNotice: false,
+    rethrow: true,
+  };
+}
+
+export interface LocalThreadSettlement {
+  status: LocalThread['status'];
+  error: string | null;
+  unadmittedError?: string;
+  interruptionNotice?: boolean;
+}
+
+export function settledLocalThread(
+  thread: LocalThread,
+  outcome: LocalThreadSettlement,
+  now: string,
+): LocalThread {
+  const notice = Boolean(outcome.interruptionNotice) && !thread.parentThreadId;
+  return {
+    ...recoverLocalThread(thread, {
+      ...(outcome.unadmittedError ? { unadmittedError: outcome.unadmittedError } : {}),
+      settledAt: now,
+      interruptionNotice: notice,
+    }),
+    status: outcome.status,
+    activeTurnId: null,
+    lastError: outcome.error,
+    updatedAt: now,
+    ...interruptionNoticeField(thread, notice),
+  };
 }
 
 /** The third identical consecutive call is not run; a further repeat ends the turn. */
