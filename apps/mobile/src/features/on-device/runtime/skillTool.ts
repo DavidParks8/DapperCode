@@ -3,6 +3,11 @@ import { isRecord } from '@shared/records';
 import { interruptLocalRun } from './agentPolicy';
 import type { LocalThreadPort } from './delegation';
 import { validSkillName } from './skillCatalog';
+import {
+  executeLocalSkillMutation,
+  parseSkillMutation,
+  skillMutationPermission,
+} from './skillMutations';
 import type {
   LocalSkill,
   LocalSkillAgent,
@@ -17,12 +22,14 @@ import type { LocalAgentRun, LocalThread, LocalToolApprovalPolicy, LocalToolCall
 export const SKILL_TOOL_DEFINITIONS = [
   toolDefinition(
     'skill',
-    'Load a listed Agent Skill by name and follow its instructions (nextOffset pages them). resource reads a bundled text file by skill-relative path; scripts cannot run. A fork skill runs as a child given prompt. Omit name to list skills.',
+    'List (omit name), load/read (name, resource, offset, prompt), or save/delete personal skills (action "save" with content, or "delete"; built-in skills are read-only).',
     {
       name: { type: 'string' },
       resource: { type: 'string' },
       offset: { type: 'integer' },
       prompt: { type: 'string' },
+      action: { type: 'string', enum: ['save', 'delete'] },
+      content: { type: 'string' },
     },
     [],
     { kind: 'read', approval: null },
@@ -33,12 +40,14 @@ export const SKILL_TOOL_DEFINITIONS = [
 export interface LocalSkillRun {
   /** Tools an activated skill's `allowed-tools` pre-approved for the rest of this run only. */
   preApproved: Set<string>;
-  /** Skills the user named (`/id`, `@id`) or approved this turn: loadable even when hidden. */
+  /** Skills the user named (`/id`, `@id`) or approved inline this turn: loadable even when hidden. */
   userSkills: Set<string>;
+  /** Skills consented to fork into a `general` child this turn (kept separate from inline reads). */
+  forkApproved?: Set<string>;
 }
 
 export interface LocalSkillToolContext {
-  workspace: string;
+  workspace: string | null;
   run: LocalSkillRun;
   /** OpenCode agent ID for per-agent rules: `build` (conversation), `general`, `explore`. */
   agent: LocalSkillAgent;
@@ -50,6 +59,10 @@ export interface LocalSkillToolContext {
   userInvoked: boolean;
   /** Runs a fresh general child; null inside children, where fork skills load inline. */
   fork: ((prompt: string, seed: LocalSkillRun) => Promise<{ children: object[] }>) | null;
+  /** Cancels queued personal-skill writes before they persist. */
+  signal?: AbortSignal;
+  /** Interrupts non-fork skill reads/mutations on Stop without abandoning a running fork child. */
+  interrupt?: <T>(work: Promise<T>) => Promise<T>;
 }
 
 const SLASH_CALL = 'slash-';
@@ -63,6 +76,7 @@ const LIST_PAGE = 32;
 const LIST_NAMES = new Set(['list', 'all', '*']);
 const LOADED_NOTE =
   'Follow these instructions for the current task. Read bundled files with skill name and resource only as needed; they are UTF-8 text and scripts cannot run on this device.';
+const BUILTIN_NOTE = `${LOADED_NOTE} This is a built-in skill and cannot be edited or deleted.`;
 const TOOL_ALIASES = new Map([
   ['fetch', 'web_fetch'],
   ['webfetch', 'web_fetch'],
@@ -76,7 +90,7 @@ const TOOL_ALIASES = new Map([
 
 /**
  * Maps `allowed-tools` to registered tools (exact names plus common aliases). Shell entries,
- * argument-scoped entries, and tools this agent lacks are reported, never granted.
+ * skill tools, argument-scoped entries, and tools this agent lacks are reported, never granted.
  */
 export function skillToolApprovals(entries: readonly string[], tools: readonly string[]) {
   const preApproved: string[] = [];
@@ -189,6 +203,10 @@ function needsApproval(
   );
 }
 
+function hasSkillConsent(run: LocalSkillRun, name: string, forking: boolean): boolean {
+  return forking ? Boolean(run.forkApproved?.has(name)) : run.userSkills.has(name);
+}
+
 /** One agent loop's skill wiring: tool visibility, `ask` approvals, activation, execution. */
 export class LocalSkillBinding {
   /** Model `skill` calls that asked for approval because the skill's permission is `ask`. */
@@ -200,7 +218,7 @@ export class LocalSkillBinding {
   ) {}
 
   /** Drops the skill tool when skills are off for this agent (global switch, `tools.skill`). */
-  tools(definitions: object[], workspace: string): object[] {
+  tools(definitions: object[], workspace: string | null): object[] {
     const catalog = this.skills?.cached(workspace);
     const skills = this.skills;
     const on =
@@ -216,12 +234,18 @@ export class LocalSkillBinding {
     const catalog = this.skills?.cached(run.workspaceId);
     const id = isRecord(input) ? input['name'] : undefined;
     const skill = catalog?.skills.find((entry) => entry.name === id);
-    return name === 'skill' &&
-      this.skills &&
-      catalog &&
-      skill &&
-      isRecord(input) &&
-      !run.skills.userSkills.has(skill.name) &&
+    if (
+      name !== 'skill' ||
+      !this.skills ||
+      !catalog ||
+      !skill ||
+      !isRecord(input) ||
+      input['action'] !== undefined
+    ) {
+      return null;
+    }
+    const forking = forksCall(skill, input, this.agent === 'build');
+    return !hasSkillConsent(run.skills, skill.name, forking) &&
       needsApproval(this.skills, catalog, this.agent, skill, input, this.agent === 'build')
       ? skill.name
       : null;
@@ -229,10 +253,23 @@ export class LocalSkillBinding {
 
   /**
    * The skill-aware policy without side effects. Parallel read batching uses it, so the calls
-   * it batches are exactly those that will not ask: `ask` loads run one at a time.
+   * it batches are exactly those that will not ask: `ask` loads and mutations run one at a time.
    */
   policy(policy: LocalToolApprovalPolicy, run: LocalAgentRun): LocalToolApprovalPolicy {
     return (name, input) => {
+      if (name === 'skill') {
+        const mutation = skillMutationPermission(input, this.agent);
+        if (mutation) {
+          const catalog = this.skills?.cached(run.workspaceId);
+          const on =
+            !this.skills ||
+            (catalog ? this.skills.toolEnabled(catalog, this.agent) : this.skills.skillsEnabled());
+          if (!on) {
+            throw new LocalToolInputError('Skills are turned off for this agent.');
+          }
+          return mutation;
+        }
+      }
       const skill = this.asks(run, name, input);
       return skill ? { kind: 'other', summary: `Load the ${skill} skill` } : policy(name, input);
     };
@@ -240,7 +277,8 @@ export class LocalSkillBinding {
 
   /**
    * Adds OpenCode `ask` approval to a model `skill` call (kind `other`, so `on-request` still
-   * asks) and remembers that it asked; the tool rechecks against a fresh catalog.
+   * asks) and remembers that it asked; the tool rechecks against a fresh catalog. Mutations
+   * (`action: "save" | "delete"`) always require edit/delete approval and reject built-in IDs.
    */
   approval(
     policy: LocalToolApprovalPolicy,
@@ -289,6 +327,8 @@ export class LocalSkillBinding {
       tools,
       userInvoked: isUserSkillCall(callId),
       fork,
+      signal: run.controller.signal,
+      interrupt: (work) => interruptLocalRun(run, work),
     });
   }
 }
@@ -305,13 +345,14 @@ function admitSkill(
   args: Record<string, unknown>,
   context: LocalSkillToolContext,
 ): LocalSkillToolContext['fork'] {
-  const fork = forksCall(skill, args, context.fork !== null) ? context.fork : null;
+  const forking = forksCall(skill, args, context.fork !== null);
+  const fork = forking ? context.fork : null;
   if (fork && forkRefused(skills, catalog, skill.name)) {
     throw new LocalToolInputError(
       'Not run: this context: fork skill runs in a general child, and the general agent may not use it (opencode.json denies it or turns its skills off).',
     );
   }
-  const named = context.userInvoked || context.run.userSkills.has(skill.name);
+  const named = context.userInvoked || hasSkillConsent(context.run, skill.name, forking);
   if (
     !named &&
     !context.approved &&
@@ -322,6 +363,10 @@ function admitSkill(
     );
   }
   context.run.userSkills.add(skill.name);
+  if (forking || context.userInvoked) {
+    context.run.forkApproved ??= new Set();
+    context.run.forkApproved.add(skill.name);
+  }
   return fork;
 }
 
@@ -343,9 +388,15 @@ export async function executeLocalSkill(
   input: unknown,
   context: LocalSkillToolContext,
 ): Promise<object> {
+  const wait = <T>(work: Promise<T>): Promise<T> =>
+    context.interrupt ? context.interrupt(work) : work;
+  const mutation = parseSkillMutation(input);
+  if (mutation) {
+    return wait(executeLocalSkillMutation(skills, mutation, context));
+  }
   const args = argumentsRecord(input, ['name', 'resource', 'offset', 'prompt']);
   const offset = integer(args, 'offset', 0, 0, 4 * 1024 * 1024);
-  const catalog = await skills.catalog(context.workspace);
+  const catalog = await wait(skills.catalog(context.workspace));
   if (!skills.toolEnabled(catalog, context.agent)) {
     throw new LocalToolInputError('Skills are turned off for this agent.');
   }
@@ -356,7 +407,7 @@ export async function executeLocalSkill(
   const fork = admitSkill(skills, catalog, skill, args, context);
   if (args['resource'] !== undefined) {
     const resource = text(args, 'resource', 1024);
-    const page = await skills.read(context.workspace, skill, resource, offset);
+    const page = await wait(skills.read(context.workspace, skill, resource, offset));
     return { name: skill.name, resource, ...page };
   }
   const tools = fork
@@ -364,27 +415,30 @@ export async function executeLocalSkill(
     : context.tools;
   const { preApproved, ignored } = skillToolApprovals(skill.allowedTools, tools);
   const audit = { preApprovedTools: preApproved, ignoredAllowedTools: ignored };
-  const page = await skills.read(context.workspace, skill, 'SKILL.md', offset);
+  const page = await wait(skills.read(context.workspace, skill, 'SKILL.md', offset));
   if (fork) {
     // Only a fork reads prompt; consent for the general child was settled above.
     const request = args['prompt'] === undefined ? '' : text(args, 'prompt', PROMPT_LIMIT);
     const { children } = await fork(forkPrompt(skill, page, request), {
       preApproved: new Set(preApproved),
       userSkills: new Set([skill.name]),
+      forkApproved: new Set([skill.name]),
     });
     return { name: skill.name, context: 'fork', ...audit, ...children[0] };
   }
   for (const tool of preApproved) {
     context.run.preApproved.add(tool);
   }
-  const files = offset === 0 ? await skills.files(context.workspace, skill) : {};
+  const files = offset === 0 ? await wait(skills.files(context.workspace, skill)) : {};
+  const editable = skill.sourceKind !== 'builtin';
   return {
     name: skill.name,
     ...(skill.displayName === skill.name ? {} : { displayName: skill.displayName }),
     source: skill.source,
     location: skill.location,
+    editable,
     ...page,
-    ...(offset === 0 ? { ...files, ...audit, note: LOADED_NOTE } : {}),
+    ...(offset === 0 ? { ...files, ...audit, note: editable ? LOADED_NOTE : BUILTIN_NOTE } : {}),
   };
 }
 
@@ -488,5 +542,5 @@ export function userActivatedSkills(thread: LocalThread): LocalSkillRun {
       }
     }
   }
-  return { preApproved: new Set(), userSkills };
+  return { preApproved: new Set(), userSkills, forkApproved: new Set(userSkills) };
 }

@@ -10,7 +10,7 @@ import { OnDeviceRuntime } from './runtime';
 import { createFakeOnDeviceNative, FakeLlama } from './testing';
 import { toolDefinition } from './toolDefinition';
 import { GUIDANCE_FILE_BYTES, LocalWorkspaceGuidance } from './workspaceGuidance';
-import { LocalSkills } from './skills';
+import { BUILTIN_SKILLS, LocalSkills } from './skills';
 
 jest.mock('expo-crypto', () => ({ randomUUID: jest.fn() }));
 jest.mock('../models/engine', () => ({ loadNativeModelContext: jest.fn() }));
@@ -509,7 +509,10 @@ test.each([
     expect(h.prompt(0)).not.toContain('- review:');
     expect(result.messages.find((entry) => entry.tool)?.content).toContain('LINT BODY');
     const listing = await h.runtime.skills.list('ws-one');
-    expect(listing.skills.map((entry) => entry.name)).toEqual(['lint']);
+    expect(listing.skills.map((entry) => entry.name)).toEqual([
+      ...BUILTIN_SKILLS.map((entry) => entry.name),
+      'lint',
+    ]);
     expect(listing.diagnostics).toEqual([
       {
         source: 'project',
@@ -540,7 +543,7 @@ test('large and many-skill roots stay deterministic and duplicates are shadowed 
     '"location":".agents/skills/review"',
   );
   const listing = await h.runtime.skills.list('ws-one');
-  expect(listing.skills).toHaveLength(41);
+  expect(listing.skills).toHaveLength(41 + BUILTIN_SKILLS.length);
   expect(listing.diagnostics).toEqual([
     {
       source: 'project',
@@ -651,7 +654,7 @@ test('the catalog advertises as many skills as fit the context, says how many we
     `${String(128 - advertised)} more skills omitted for context; call skill without a name to list them.`,
   );
   const listing = await h.runtime.skills.list('ws-one');
-  expect(listing.skills).toHaveLength(128);
+  expect(listing.skills).toHaveLength(128 + BUILTIN_SKILLS.length);
   expect(listing.diagnostics).toEqual([
     {
       source: 'project',
@@ -660,6 +663,16 @@ test('the catalog advertises as many skills as fit the context, says how many we
       severity: 'skipped',
     },
   ]);
+  // Rules that fit the 4K guidance budget alone still succeed by omitting the skills header.
+  h.files.set('ws-one:AGENTS.md', 'r'.repeat(650));
+  const nearBudget = await new LocalWorkspaceGuidance(h.native, h.runtime.skills).prompt(
+    'ws-one',
+    { directories: new Set(['']), rules: '' },
+    4096,
+  );
+  expect(nearBudget.content).toContain('r'.repeat(650));
+  expect(nearBudget.content).not.toContain('Skills (');
+
   h.files.set('ws-one:AGENTS.md', 'x'.repeat(GUIDANCE_FILE_BYTES + 1));
   await expect(h.runtime.loop.send(h.thread.id, 'Again', 'too-large')).rejects.toThrow(
     '8192 bytes',

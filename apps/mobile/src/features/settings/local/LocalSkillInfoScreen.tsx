@@ -19,6 +19,7 @@ import {
   LOCAL_SKILLS_TITLE,
   modelVisibility,
   permissionLine,
+  skillIcon,
   SkillsLoading,
   skillSourceLine,
   useSkillPermissionSheet,
@@ -53,7 +54,7 @@ export function LocalSkillInfoScreen() {
       {notice ? <SettingsNotice text={notice} /> : null}
       {error ? (
         <SettingsNotice text={error} action="Try again" onPress={reload} />
-      ) : workspaceId !== null && !listing ? (
+      ) : !listing ? (
         <SkillsLoading />
       ) : !skill ? (
         <SettingsGroup footer="It was removed or renamed. Go back to see the current skills.">
@@ -63,7 +64,7 @@ export function LocalSkillInfoScreen() {
         <>
           <SettingsGroup>
             <SettingsDetailRow
-              icon={skill.source === 'personal' ? 'person-outline' : 'folder-outline'}
+              icon={skillIcon(skill)}
               title={skill.displayName}
               subtitle={skill.description}
               status={skillSourceLine(skill)}
@@ -127,17 +128,23 @@ const UPDATE_HINT: Record<LocalSkill['sourceKind'], string> = {
   'project-root': 'Edit or delete this skill in the workspace to change it.',
   'config-path': 'Edit or delete this skill, or the opencode.json skills path, in the workspace.',
   catalog: 'Update the catalog in Settings › Skills › Catalogs to get a newer version.',
-  personal: 'Add the skill again from a workspace to update this copy.',
+  personal: 'Save or add the skill again under Add personal skill to update this copy.',
+  builtin:
+    'Shipped with DapperCode. Built-in skills cannot be edited or removed, but you can change their permission.',
 };
 
 const SOURCE_KIND: Record<LocalSkill['sourceKind'], string> = {
   'project-root': 'Project skills folder',
   'config-path': 'opencode.json skills path',
   catalog: 'Downloaded catalog',
-  personal: 'Imported personal skill',
+  personal: 'Personal skill',
+  builtin: 'Built-in skill',
 };
 
 function location(skill: LocalSkill): string {
+  if (skill.sourceKind === 'builtin') {
+    return 'Built into DapperCode';
+  }
   if (skill.sourceKind === 'personal') {
     return 'Stored on this iPhone';
   }
@@ -200,9 +207,6 @@ function SkillContents({ workspaceId, skill }: { workspaceId: string | null; ski
   );
   const [state, setState] = useState<SkillContentsState | null>(null);
   useEffect(() => {
-    if (!workspaceId) {
-      return;
-    }
     let current = true;
     void Promise.all([
       runtime.skills.read(workspaceId, skill, 'SKILL.md', 0),

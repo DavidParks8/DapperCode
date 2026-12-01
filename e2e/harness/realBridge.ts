@@ -54,11 +54,16 @@ interface ToolFields {
 }
 
 export interface ToolStep {
-  readonly update: ToolFields &
-    (
-      | { readonly sessionUpdate: 'tool_call'; readonly title: string }
-      | { readonly sessionUpdate: 'tool_call_update' }
-    );
+  readonly update:
+    | (ToolFields &
+        (
+          | { readonly sessionUpdate: 'tool_call'; readonly title: string }
+          | { readonly sessionUpdate: 'tool_call_update' }
+        ))
+    | {
+        readonly sessionUpdate: 'agent_thought_chunk';
+        readonly content: { readonly type: 'text'; readonly text: string };
+      };
   /** The typed ACP agent holds after this notification until the observation finishes (30s max). */
   readonly whilePaused?: () => Promise<void>;
 }

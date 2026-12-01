@@ -57,13 +57,7 @@ function LocalProfileRows() {
   );
   const [workspaceId] = useSkillWorkspace();
   const { listing } = useSkillListing(workspaceId);
-  const skills = !skillsOn
-    ? 'Off'
-    : workspaceId === null
-      ? 'None'
-      : listing
-        ? skillsSummary(listing)
-        : undefined;
+  const skills = !skillsOn ? 'Off' : listing ? skillsSummary(listing) : undefined;
   return (
     <>
       <LocalIssueNotices />

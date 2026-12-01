@@ -70,6 +70,8 @@ import { MainScreen } from '../../features/chat/screen/MainScreen';
 import { ActivityEvent } from '../../features/chat/transcript/ActivityEvent';
 import type { LocalContextLoader } from '../../features/on-device/models/engine';
 import { OnDeviceNativeError } from '../../features/on-device/native/services.errors';
+import { builtinCatalog } from '../../features/on-device/runtime/builtinSkills';
+import { skillCommand } from '../../features/on-device/runtime/skillCatalog';
 import {
   createFakeOnDeviceNative,
   FakeLlama,
@@ -79,6 +81,8 @@ import {
 import { LocalRuntimeHost } from './LocalRuntimeHost';
 
 const QWEN = 'qwen3-1.7b-q4-k-m';
+const BUILTIN_COMMANDS = builtinCatalog().skills.map(skillCommand);
+const BUILTIN_NAMES = BUILTIN_COMMANDS.map((command) => command.name);
 
 const skillFile = (name: string, fields = '', body = `${name.toUpperCase()} BODY`) =>
   `---\nname: ${name}\ndescription: ${name} description.\n${fields}---\n${body}\n`;
@@ -407,6 +411,7 @@ describe('On this iPhone Agent Skills through the real runtime, transport, and s
     await settle();
 
     const expectedCommands = [
+      ...BUILTIN_COMMANDS,
       { name: 'deploy', description: 'deploy description.', hint: '[env]' },
     ];
     expect(commandFeed.events.at(-1)).toEqual({
@@ -809,6 +814,7 @@ describe('On this iPhone Agent Skills through the real runtime, transport, and s
       listing = await runtime.skills.list('ws-one');
     });
     expect(listing.skills.filter((s) => s.enabled).map((s) => s.id)).toEqual([
+      ...BUILTIN_NAMES,
       'good',
       'restricted-fork',
     ]);
@@ -935,7 +941,11 @@ describe('On this iPhone Agent Skills through the real runtime, transport, and s
       await flush();
     });
     await settle();
-    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual(['deploy', 'lint']);
+    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual([
+      ...BUILTIN_NAMES,
+      'deploy',
+      'lint',
+    ]);
 
     // Rapid toggle bursts settle to the final preference state with no stale command left behind.
     await act(async () => {
@@ -947,7 +957,10 @@ describe('On this iPhone Agent Skills through the real runtime, transport, and s
       await Promise.all([p1, p2, p3, p4, p5]);
     });
     await settle();
-    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual(['lint']);
+    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual([
+      ...BUILTIN_NAMES,
+      'lint',
+    ]);
     await setComposerText(root, '/');
     expect(hasText(root, '/lint')).toBe(true);
     expect(hasText(root, '/deploy')).toBe(false);
@@ -957,7 +970,11 @@ describe('On this iPhone Agent Skills through the real runtime, transport, and s
       await runtime.skills.setEnabled('deploy', true);
     });
     await settle();
-    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual(['deploy', 'lint']);
+    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual([
+      ...BUILTIN_NAMES,
+      'deploy',
+      'lint',
+    ]);
 
     let releaseSlowScan!: () => void;
     let delayedOnce = false;
@@ -993,7 +1010,10 @@ describe('On this iPhone Agent Skills through the real runtime, transport, and s
       await runtime.skills.catalog('ws-one');
     });
     await settle();
-    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual(['lint']);
+    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual([
+      ...BUILTIN_NAMES,
+      'lint',
+    ]);
 
     // Now let stale refresh #1 finish: it must NOT overwrite the newer commands with stale deploy.
     await act(async () => {
@@ -1002,7 +1022,10 @@ describe('On this iPhone Agent Skills through the real runtime, transport, and s
     });
     await settle();
 
-    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual(['lint']);
+    expect(store.get(activeChatAtom)?.acpCommands?.map((c) => c.name)).toEqual([
+      ...BUILTIN_NAMES,
+      'lint',
+    ]);
     await setComposerText(root, '/');
     expect(hasText(root, '/lint')).toBe(true);
     expect(hasText(root, '/deploy')).toBe(false);

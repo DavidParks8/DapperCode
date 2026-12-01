@@ -84,6 +84,10 @@ export function nativeContextParams(
     n_gpu_layers: memory.isSimulator || backend === 'cpu' ? 0 : 99,
     // Naming only the CPU leaves llama.cpp no offload device, so no operation is sent to Metal.
     ...(backend === 'cpu' && !memory.isSimulator ? { devices: ['CPU'] } : {}),
+    // llama.rn's JSIParams defaults use_mmap to false because llama.cpp switched common_params to
+    // LLAMA_LOAD_MODE_AUTO. Passing true keeps weights (and tied embeddings on CPU + Metal)
+    // file-backed instead of copying them into dirty anonymous RAM and tripping iOS memory limits.
+    use_mmap: true,
     cache_type_k: 'f16',
     cache_type_v: 'f16',
     ctx_shift: false,

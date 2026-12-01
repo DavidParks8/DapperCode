@@ -173,7 +173,7 @@ export function catalogUrl(value: string): string {
   return url.href.endsWith('/') ? url.href : `${url.href}/`;
 }
 
-function emptyConfig(): LocalSkillConfig {
+export function emptySkillConfig(): LocalSkillConfig {
   const agent = () => ({ rules: [], toolDisabled: false });
   return {
     sources: [],
@@ -302,7 +302,7 @@ export async function loadSkillConfig(
   native: Pick<OnDeviceNativeServices, 'readWorkspaceFile'>,
   workspace: string,
 ): Promise<LocalSkillConfig> {
-  const config = emptyConfig();
+  const config = emptySkillConfig();
   const reads = await Promise.all(
     SKILL_CONFIG_FILES.map((file) =>
       native.readWorkspaceFile(workspace, file, 0, CONFIG_BYTES).then(

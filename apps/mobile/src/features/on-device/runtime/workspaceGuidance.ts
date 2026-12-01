@@ -121,12 +121,15 @@ export class LocalWorkspaceGuidance {
   ) {}
 
   async beforeTool(
-    workspace: string,
+    workspace: string | null,
     state: LocalGuidanceState,
     name: string,
     input: unknown,
     signal: AbortSignal,
   ): Promise<void> {
+    if (workspace === null) {
+      return;
+    }
     let directories = guidanceDirectories(state.directories, name, input);
     if (
       ['rename_path', 'delete_path'].includes(name) &&
@@ -217,13 +220,13 @@ export class LocalWorkspaceGuidance {
 
   /** Rules plus the ID/description catalog of the skills advertised to this agent that fit. */
   async prompt(
-    workspace: string,
+    workspace: string | null,
     state: LocalGuidanceState,
     contextTokens: number,
     signal?: AbortSignal,
     agent: LocalSkillAgent = 'build',
   ) {
-    const rules = await this.rules(workspace, state.directories, signal);
+    const rules = workspace === null ? '' : await this.rules(workspace, state.directories, signal);
     const catalog = await this.skills.catalog(workspace);
     checkCancelled(signal);
     state.rules = rules;
@@ -233,12 +236,20 @@ export class LocalWorkspaceGuidance {
     }
     // UTF-8 bytes conservatively bound content tokens; the session still checks the exact template.
     const budget = Math.min(8192, Math.floor(contextTokens / 4));
-    let content = `${PREAMBLE}${rules}${skills.length ? SKILLS_HEADER : ''}`;
-    const reserve = skills.length ? omittedSkills(skills.length) : '';
-    if (utf8Bytes(content + reserve) > budget) {
+    const base = `${PREAMBLE}${rules}`;
+    if (rules && utf8Bytes(base) > budget) {
       throw new LocalToolInputError(
         'Workspace rules exceed the local guidance context budget (one quarter of the model window, at most 8192 UTF-8 bytes). Shorten the rules or use a larger context.',
       );
+    }
+    if (!skills.length) {
+      return { content: base, rules };
+    }
+    const reserve = omittedSkills(skills.length);
+    let content = `${base}${SKILLS_HEADER}`;
+    if (utf8Bytes(content + reserve) > budget) {
+      // Never fail a valid rules-only prompt just because built-in or personal skills exist.
+      return { content: rules ? base : '', rules };
     }
     let advertised = 0;
     for (const skill of skills) {
