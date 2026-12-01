@@ -275,8 +275,8 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
           await find(s.skillsPage);
 
           for (const skillId of ['release-guide', 'gated-check', 'fork-audit']) {
-            await reveal(s.skillRow(skillId));
-            await find(s.skillRow(skillId), true);
+            await find(s.skillRow(skillId));
+            await reveal(s.skillDetails(skillId));
           }
           await e2e.check(
             'opencode.json permission.skill rule marks gated-check as Ask',
@@ -305,7 +305,7 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
             await tap(s.skillPermissionOption(choice));
             await e2e.waitFor(
               `release-guide permission updates to ${expectedLine}`,
-              async () => (await source()).includes(expectedLine),
+              async () => (await absent(s.sheetClose)) && (await source()).includes(expectedLine),
               { timeoutMs: 15_000 },
             );
           }
@@ -352,15 +352,14 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
           await tap(s.skillBrowseFolder('personal-note'));
           await reveal(s.skillBrowseAdd);
           await tap(s.skillBrowseAdd);
-          await find(s.skillAdded, true);
+          await find(s.skillAdded);
           await e2e.waitFor(
             'imported personal skill is stored as a native runtime document',
             async () => (await runtimeFiles('skill-')).includes('skill-personal-note.json'),
             { timeoutMs: 15_000 },
           );
           await back(s.skillAddPage);
-          await reveal(s.skillRow('personal-note'));
-          await find(s.skillRow('personal-note'), true);
+          await find(s.skillRow('personal-note'));
           await reveal(s.skillRemove('personal-note'));
           await tap(s.skillRemove('personal-note'));
           await find(s.removePersonalSkillDialog('personal-note'), true);
@@ -418,7 +417,7 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
             [],
           );
           await tap(s.skillCatalogDownload(brokenCatalogUrl));
-          await find(s.skillCatalogError, true);
+          await find(s.skillCatalogError);
           await e2e.check('HTTP 500 catalog download surfaces explicit error status', async () =>
             (await source()).includes('HTTP 500'),
           );
@@ -444,7 +443,7 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
           await reveal(s.skillCatalogDownload(redirectCatalogUrl));
           await find(s.skillCatalogDownload(redirectCatalogUrl), true);
           await tap(s.skillCatalogDownload(redirectCatalogUrl));
-          await find(s.skillCatalogError, true);
+          await find(s.skillCatalogError);
           await e2e.check(
             'catalog download refuses HTTP redirects without following them',
             async () =>
@@ -479,7 +478,7 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
             [],
           );
           await tap(s.skillCatalogDownload(unsafeCatalogUrl));
-          await find(s.skillCatalogResult, true);
+          await find(s.skillCatalogResult);
           await e2e.check(
             'unsafe catalog entry fails without downloading traversal file',
             async () => {
@@ -599,11 +598,6 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
         });
 
         await e2e.phase('capabilities-skills-chat', async () => {
-          // Verify slash command menu renders workspace skill suggestions before sending.
-          await type(s.message, '/release');
-          await find(s.slashSuggestion('release-guide'), true);
-          await clear(s.message);
-
           // Slash skill activation: `/release-guide check` activates without approval prompt.
           const slashTurn = await sendAndWait('/release-guide check');
           await e2e.check(
@@ -634,6 +628,12 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
                   entry.content.includes('RELEASE_GUIDE_ACTIVATED'),
               ),
           );
+
+          // Verify slash command menu renders workspace skill suggestions (with argument-hint)
+          // on an active chat whose transcript has no `/release-guide` bubble.
+          await type(s.message, '/release');
+          await find(s.slashSuggestion('release-guide', '[target]'), true);
+          await clear(s.message);
 
           // Unhappy path: `ask`-gated skill (`gated-check`) -> Deny on shared approval banner.
           await startNewChat();
@@ -758,12 +758,22 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
           await tap(s.send);
           let runningFork;
           await e2e.waitFor(
-            'forked skill turn enters running state with Stop visible',
+            'forked skill child enters running state with Stop visible',
             async () => {
               runningFork = (await loadThreads()).find(
                 (entry) => !knownBeforeForkStop.has(entry.id),
               );
-              return runningFork?.status === 'running' && (await query(s.stop, true)).length > 0;
+              const childRunning = runningFork?.messages.some(
+                (entry) =>
+                  entry.tool?.name === 'skill' &&
+                  Array.isArray(entry.children) &&
+                  entry.children.some((child) => child.status === 'running'),
+              );
+              return (
+                runningFork?.status === 'running' &&
+                Boolean(childRunning) &&
+                (await query(s.stop, true)).length > 0
+              );
             },
             { timeoutMs: 180_000, intervalMs: 500 },
           );
@@ -776,6 +786,15 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
               return stoppedFork?.status === 'interrupted' && stoppedFork.activeTurnId === null;
             },
             { timeoutMs: 90_000, intervalMs: 500 },
+          );
+          await e2e.check('stopped forked skill child settles as interrupted', () =>
+            stoppedFork.messages.some(
+              (entry) =>
+                entry.tool?.name === 'skill' &&
+                Array.isArray(entry.children) &&
+                entry.children.length > 0 &&
+                entry.children.every((child) => child.status === 'interrupted'),
+            ),
           );
           await settled();
           const postStopFollowUp = await sendAndWait(
@@ -1030,13 +1049,12 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
             statusBeforeTasks,
           );
           await find(s.executionCardHeader, true);
-          await tap(s.executionCardHeader);
+          if (!(await source()).includes('1/2 done')) {
+            await tap(s.executionCardHeader);
+          }
           await e2e.waitFor(
             'Execution card expands to show task progress',
-            async () => {
-              const xml = await source();
-              return xml.includes('1/2 done') || xml.includes('Verify release checklist');
-            },
+            async () => (await source()).includes('1/2 done'),
             { timeoutMs: 15_000 },
           );
           await capture('capabilities-execution-card');
@@ -1090,7 +1108,11 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
           await find(s.subAgentBack, true);
           await e2e.check('SubAgentDetailView renders child transcript as read-only', async () => {
             const xml = await source();
-            return xml.includes('Sub-agent') && (await absent(s.message)) && (await absent(s.send));
+            return (
+              xml.includes('Sub-agent') &&
+              (await query(s.message, true)).length === 0 &&
+              (await query(s.send, true)).length === 0
+            );
           });
           await capture('capabilities-subagent-detail');
           await tap(s.subAgentBack);
@@ -1107,12 +1129,22 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
           await tap(s.send);
           let runningTask;
           await e2e.waitFor(
-            'delegated task enters running state with Stop available',
+            'delegated child enters running state with Stop available',
             async () => {
               runningTask = (await loadThreads()).find(
                 (entry) => !knownBeforeTaskStop.has(entry.id),
               );
-              return runningTask?.status === 'running' && (await query(s.stop, true)).length > 0;
+              const childRunning = runningTask?.messages.some(
+                (entry) =>
+                  entry.tool?.name === 'task' &&
+                  Array.isArray(entry.children) &&
+                  entry.children.some((child) => child.status === 'running'),
+              );
+              return (
+                runningTask?.status === 'running' &&
+                Boolean(childRunning) &&
+                (await query(s.stop, true)).length > 0
+              );
             },
             { timeoutMs: 180_000, intervalMs: 500 },
           );
@@ -1125,6 +1157,15 @@ export default async function scenario(e2e, { singleModelFamily = false } = {}) 
               return stoppedTask?.status === 'interrupted' && stoppedTask.activeTurnId === null;
             },
             { timeoutMs: 90_000, intervalMs: 500 },
+          );
+          await e2e.check('stopped delegated child settles as interrupted', () =>
+            stoppedTask.messages.some(
+              (entry) =>
+                entry.tool?.name === 'task' &&
+                Array.isArray(entry.children) &&
+                entry.children.length > 0 &&
+                entry.children.every((child) => child.status === 'interrupted'),
+            ),
           );
           await settled();
           const recoveryTurn = await sendAndWait(

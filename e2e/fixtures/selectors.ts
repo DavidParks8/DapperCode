@@ -145,8 +145,8 @@ export const nativeOnDeviceSelectors = {
   subAgentBack: {
     predicate: 'type == "XCUIElementTypeButton" AND label == "Back from sub-agent transcript"',
   },
-  slashSuggestion: (name: string) => ({
-    predicate: `label BEGINSWITH ${JSON.stringify(`/${name}`)}`,
+  slashSuggestion: (name: string, hint?: string) => ({
+    predicate: `label BEGINSWITH ${JSON.stringify(hint ? `/${name} ${hint}` : `/${name}`)}`,
   }),
   gitPushFailed: {
     predicate: 'type == "XCUIElementTypeButton" AND label == "Failed Git push"',
