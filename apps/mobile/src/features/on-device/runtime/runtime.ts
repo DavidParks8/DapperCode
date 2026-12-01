@@ -610,10 +610,13 @@ export class OnDeviceRuntime {
     if (mode !== 'memory') {
       this.native.cancelGitTransfer();
     }
+    const activeRun = this.loop.snapshot();
+    const loadingBeforeStart =
+      activeRun.phase === 'preparing' &&
+      activeRun.threadId !== null &&
+      this.threads.find(activeRun.threadId)?.status !== 'running';
     const stopReason =
-      mode === 'memory' && this.loop.snapshot().phase === 'preparing'
-        ? LOCAL_MEMORY_WARNING_LOAD_MESSAGE
-        : undefined;
+      mode === 'memory' && loadingBeforeStart ? LOCAL_MEMORY_WARNING_LOAD_MESSAGE : undefined;
     const stopping = await Promise.allSettled([this.loop.stop(stopReason)]);
     const workspace =
       mode !== 'memory' && this.workspaceOperation

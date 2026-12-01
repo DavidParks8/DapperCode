@@ -624,6 +624,24 @@ describe('MainScreen on the local profile', () => {
       .findAllByType(TextInput)
       .find((node) => node.props['accessibilityLabel'] === 'Message');
     expect(composer?.props['value']).toBe('What tools are available to you?');
+
+    // Retrying the restored draft on that same idle chat must also revert running status on load failure.
+    await submit(root, 'What tools are available to you?');
+    await act(async () => {
+      port.failModelLoad('iOS reported low memory while loading this model.');
+      await flush();
+    });
+    await settle();
+
+    expect(hasText(root, 'iOS reported low memory while loading this model.')).toBe(true);
+    expect(transcript(root)).toEqual([]);
+    expect(store.get(activeChatAtom)?.status).toBe('idle');
+    expect(WORKING_PHRASES.some((phrase) => hasText(root, phrase))).toBe(false);
+    expect(labeled(root, 'Stop agent')).toBeUndefined();
+    const retriedComposer = root
+      .findAllByType(TextInput)
+      .find((node) => node.props['accessibilityLabel'] === 'Message');
+    expect(retriedComposer?.props['value']).toBe('What tools are available to you?');
     act(() => tree.unmount());
   });
 });

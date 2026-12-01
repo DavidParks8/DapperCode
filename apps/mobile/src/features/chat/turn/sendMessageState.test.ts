@@ -172,4 +172,61 @@ describe('accepted send state', () => {
     } as StartedTurnResultArgs;
     expect(resolveAcceptedTurnChat(staleHydratedArgs, targetChat)).toBe(targetChat);
   });
+
+  it('restores pre-send status and selectedChatRef when clearSentMessage reverts an unaccepted send', () => {
+    const targetChat = chat('target', 'idle');
+    const selectedChatRef = { current: targetChat };
+    const selectedChatIdRef = { current: targetChat.id as string | null };
+    let selectedChat: Chat | null = targetChat;
+    const state = createSentMessageState({
+      targetChatId: targetChat.id,
+      content: 'Retry prompt',
+      turnMentions: [],
+      turnLocalImages: [],
+      optimisticQueuedMessage: null,
+      queueOptimisticUserMessage: jest.fn(),
+      discardOptimisticUserMessage: jest.fn(),
+      setSelectedChat: (update) => {
+        selectedChat = typeof update === 'function' ? update(selectedChat) : update;
+      },
+      selectedChatIdRef,
+      selectedChatState: targetChat,
+      selectedChatRef,
+      scrollToBottomReliable: jest.fn(),
+    });
+
+    state.applySentMessage();
+    expect(selectedChat?.status).toBe('running');
+    expect(selectedChat?.messages).toHaveLength(2);
+    expect(selectedChatRef.current?.status).toBe('running');
+
+    state.clearSentMessage();
+    expect(selectedChat?.status).toBe('idle');
+    expect(selectedChat?.messages).toHaveLength(1);
+    expect(selectedChatRef.current).toBe(selectedChat);
+
+    // Never clobber a real active turn if one attached before cleanup.
+    const activeChat: Chat = { ...chat('active', 'running'), activeTurnId: 'turn-live' };
+    const activeRef = { current: activeChat };
+    let activeSelected: Chat | null = activeChat;
+    const activeState = createSentMessageState({
+      targetChatId: activeChat.id,
+      content: 'Follow-up',
+      turnMentions: [],
+      turnLocalImages: [],
+      optimisticQueuedMessage: null,
+      queueOptimisticUserMessage: jest.fn(),
+      discardOptimisticUserMessage: jest.fn(),
+      setSelectedChat: (update) => {
+        activeSelected = typeof update === 'function' ? update(activeSelected) : update;
+      },
+      selectedChatIdRef: { current: activeChat.id },
+      selectedChatState: activeChat,
+      selectedChatRef: activeRef,
+      scrollToBottomReliable: jest.fn(),
+    });
+    activeState.applySentMessage();
+    activeState.clearSentMessage();
+    expect(activeSelected?.status).toBe('running');
+  });
 });

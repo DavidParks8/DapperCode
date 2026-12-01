@@ -240,7 +240,7 @@ export class LocalAgentLoop {
       await this.model.stop();
     }
     await Promise.allSettled(children);
-    await awaitStoppedRun(run.promise, reason);
+    await awaitStoppedRun(run.promise, run.stopReason);
   }
 
   private createRun(thread: LocalThread, submissionId: string | null, skills?: LocalSkillRun): Run {
