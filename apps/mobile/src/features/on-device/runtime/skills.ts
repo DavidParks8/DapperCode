@@ -122,6 +122,7 @@ export class LocalSkills {
     { workspace: string | null; commands: readonly LocalSkillCommand[] }
   >();
   private readonly refreshing = new Map<string, { workspace: string | null; token: object }>();
+  private readonly generations = new Map<string, number>();
   private readonly remote = new Map<string, Promise<RemoteCatalog>>();
   private readonly catalogErrors = new Map<string, string>();
   private personal: Promise<PartialCatalog> | null = null;
@@ -205,7 +206,10 @@ export class LocalSkills {
   }
 
   async catalog(workspace: string | null): Promise<LocalSkillCatalog> {
-    const generation = this.storeGeneration;
+    const key = workspaceKey(workspace);
+    const generation = (this.generations.get(key) ?? 0) + 1;
+    this.generations.set(key, generation);
+    const storeGeneration = this.storeGeneration;
     const project = workspace === null ? NO_PROJECT : await this.project(workspace);
     this.personal ??= personalCatalog(this.native);
     const seen = new Set<string>();
@@ -243,8 +247,8 @@ export class LocalSkills {
       diagnostics: [...problems, ...merged.diagnostics],
       config: project.config,
     };
-    if (generation === this.storeGeneration) {
-      this.latest.set(workspaceKey(workspace), catalog);
+    if (this.generations.get(key) === generation && storeGeneration === this.storeGeneration) {
+      this.latest.set(key, catalog);
       this.publishCommands(workspace, catalog);
     }
     return catalog;
@@ -569,13 +573,9 @@ export class LocalSkills {
   }
 
   private refreshTrackedCommands(): void {
-    const targets = new Map<string, string | null>();
-    for (const [key, entry] of this.commandLists) {
-      targets.set(key, entry.workspace);
-    }
-    for (const [key, entry] of this.refreshing) {
-      targets.set(key, entry.workspace);
-    }
+    const targets = new Map(
+      [...this.commandLists, ...this.refreshing].map(([key, entry]) => [key, entry.workspace]),
+    );
     for (const workspace of targets.values()) {
       this.commands(workspace, true);
     }

@@ -862,6 +862,15 @@ export default async function scenario(
       await afterModelSheet({
         model,
         container,
+        simulator,
+        bundleId,
+        certificate,
+        privateKey,
+        runtimeRoot,
+        relaunch: async () => {
+          await api('/execute/sync', { script: 'mobile: terminateApp', args: [{ bundleId }] });
+          await api('/execute/sync', { script: 'mobile: activateApp', args: [{ bundleId }] });
+        },
         api,
         query,
         find,

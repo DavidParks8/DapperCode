@@ -61,6 +61,8 @@ export interface LocalSkillToolContext {
   fork: ((prompt: string, seed: LocalSkillRun) => Promise<{ children: object[] }>) | null;
   /** Cancels queued personal-skill writes before they persist. */
   signal?: AbortSignal;
+  /** Interrupts non-fork skill reads/mutations on Stop without abandoning a running fork child. */
+  interrupt?: <T>(work: Promise<T>) => Promise<T>;
 }
 
 const SLASH_CALL = 'slash-';
@@ -317,19 +319,17 @@ export class LocalSkillBinding {
     if (!this.skills) {
       return Promise.reject(new LocalToolInputError('Skills are unavailable.'));
     }
-    return interruptLocalRun(
-      run,
-      executeLocalSkill(this.skills, input, {
-        workspace: run.workspaceId,
-        run: run.skills,
-        agent: this.agent,
-        approved: this.asked.delete(callId),
-        tools,
-        userInvoked: isUserSkillCall(callId),
-        fork,
-        signal: run.controller.signal,
-      }),
-    );
+    return executeLocalSkill(this.skills, input, {
+      workspace: run.workspaceId,
+      run: run.skills,
+      agent: this.agent,
+      approved: this.asked.delete(callId),
+      tools,
+      userInvoked: isUserSkillCall(callId),
+      fork,
+      signal: run.controller.signal,
+      interrupt: (work) => interruptLocalRun(run, work),
+    });
   }
 }
 
@@ -388,13 +388,15 @@ export async function executeLocalSkill(
   input: unknown,
   context: LocalSkillToolContext,
 ): Promise<object> {
+  const wait = <T>(work: Promise<T>): Promise<T> =>
+    context.interrupt ? context.interrupt(work) : work;
   const mutation = parseSkillMutation(input);
   if (mutation) {
-    return executeLocalSkillMutation(skills, mutation, context);
+    return wait(executeLocalSkillMutation(skills, mutation, context));
   }
   const args = argumentsRecord(input, ['name', 'resource', 'offset', 'prompt']);
   const offset = integer(args, 'offset', 0, 0, 4 * 1024 * 1024);
-  const catalog = await skills.catalog(context.workspace);
+  const catalog = await wait(skills.catalog(context.workspace));
   if (!skills.toolEnabled(catalog, context.agent)) {
     throw new LocalToolInputError('Skills are turned off for this agent.');
   }
@@ -405,7 +407,7 @@ export async function executeLocalSkill(
   const fork = admitSkill(skills, catalog, skill, args, context);
   if (args['resource'] !== undefined) {
     const resource = text(args, 'resource', 1024);
-    const page = await skills.read(context.workspace, skill, resource, offset);
+    const page = await wait(skills.read(context.workspace, skill, resource, offset));
     return { name: skill.name, resource, ...page };
   }
   const tools = fork
@@ -413,7 +415,7 @@ export async function executeLocalSkill(
     : context.tools;
   const { preApproved, ignored } = skillToolApprovals(skill.allowedTools, tools);
   const audit = { preApprovedTools: preApproved, ignoredAllowedTools: ignored };
-  const page = await skills.read(context.workspace, skill, 'SKILL.md', offset);
+  const page = await wait(skills.read(context.workspace, skill, 'SKILL.md', offset));
   if (fork) {
     // Only a fork reads prompt; consent for the general child was settled above.
     const request = args['prompt'] === undefined ? '' : text(args, 'prompt', PROMPT_LIMIT);
@@ -427,7 +429,7 @@ export async function executeLocalSkill(
   for (const tool of preApproved) {
     context.run.preApproved.add(tool);
   }
-  const files = offset === 0 ? await skills.files(context.workspace, skill) : {};
+  const files = offset === 0 ? await wait(skills.files(context.workspace, skill)) : {};
   const editable = skill.sourceKind !== 'builtin';
   return {
     name: skill.name,

@@ -11,7 +11,34 @@ const TOOL_VERBS: Record<
   edit_file: { kind: 'edit', verb: 'Edit', activity: 'Editing', pathKey: 'path' },
   rename_path: { kind: 'move', verb: 'Rename', activity: 'Renaming', pathKey: 'path' },
   delete_path: { kind: 'delete', verb: 'Delete', activity: 'Deleting', pathKey: 'path' },
+  glob_files: { kind: 'search', verb: 'Find files', activity: 'Finding files', pathKey: 'pattern' },
   search_files: { kind: 'search', verb: 'Search', activity: 'Searching', pathKey: 'query' },
+  apply_patch: { kind: 'edit', verb: 'Apply patch', activity: 'Applying patch' },
+  format_file: { kind: 'edit', verb: 'Format', activity: 'Formatting', pathKey: 'path' },
+  code_diagnostics: {
+    kind: 'read',
+    verb: 'Check diagnostics',
+    activity: 'Checking diagnostics',
+    pathKey: 'path',
+  },
+  code_definitions: {
+    kind: 'read',
+    verb: 'Find definitions',
+    activity: 'Finding definitions',
+    pathKey: 'path',
+  },
+  code_references: {
+    kind: 'read',
+    verb: 'Find references',
+    activity: 'Finding references',
+    pathKey: 'path',
+  },
+  code_symbols: {
+    kind: 'read',
+    verb: 'List symbols',
+    activity: 'Listing symbols',
+    pathKey: 'path',
+  },
   read_tool_output: { kind: 'read', verb: 'Read saved output', activity: 'Reading saved output' },
   search_tool_output: {
     kind: 'search',
@@ -40,6 +67,7 @@ const TOOL_VERBS: Record<
   },
   // Not "task": the shared snapshot mapper would turn that title into an empty sub-agent card.
   task: { kind: 'other', verb: 'Run sub-agents', activity: 'Starting sub-agents' },
+  read_child: { kind: 'read', verb: 'Read sub-agent', activity: 'Reading sub-agent' },
 };
 
 function toolKey(name: string, argumentsJson: string | null): string {
