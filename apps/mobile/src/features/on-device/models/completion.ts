@@ -1,7 +1,14 @@
 import type { CompletionParams, FormattedChatResult, JinjaFormattedChatResult } from 'llama.rn';
-import type { LocalModelReply } from './engine';
+import type { LocalModelContext, LocalModelReply } from './engine';
 import type { LocalSummaryCheckpoint } from './summary';
 import type { LocalModelDefinition } from './types';
+
+/** Native llamaStopCompletion returns undefined instead of a Promise; normalize here. */
+export function requestNativeStop(
+  context: Pick<LocalModelContext, 'stopCompletion'>,
+): Promise<void> {
+  return Promise.resolve().then(() => context.stopCompletion());
+}
 
 export interface LocalModelSessionSnapshot {
   phase: 'empty' | 'loading' | 'ready' | 'running' | 'stopping' | 'error';

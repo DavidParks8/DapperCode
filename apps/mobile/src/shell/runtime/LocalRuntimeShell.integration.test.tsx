@@ -2588,6 +2588,75 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
     act(() => tree.unmount());
   });
 
+  it('settles the stop button and activity cleanly when stopping mid-inference without reverting to Stopping turn', async () => {
+    const { tree, root, runtime } = await renderShell();
+    mockLlama.holdCompletions = true;
+    await submit(root, 'Explain every file in detail');
+    await drive(() => mockLlama.stream('Starting explanation'));
+    expect(labeled(root, 'Stop agent')).toBeDefined();
+
+    await press(root, 'Stop agent');
+    // Late token arriving after stop must not crash or re-open the run.
+    await drive(() => mockLlama.tokenCallbacks.at(-1)?.('late token'));
+    expect(runtime.threads.list()[0]?.status).toBe('interrupted');
+    expect(labeled(root, 'Stop agent')).toBeUndefined();
+    expect(labeled(root, 'Stopping agent')).toBeUndefined();
+    expect(hasText(root, 'Stopping turn')).toBe(false);
+    expectSettledControls(root);
+    act(() => tree.unmount());
+  });
+
+  it('keeps the steer card visible mid-inference, steers the running turn, and auto-dispatches unsteered follow-ups', async () => {
+    const { tree, root, runtime } = await renderShell();
+    mockLlama.holdCompletions = true;
+    mockLlama.reply(
+      { content: 'Initial draft' },
+      { content: 'Here is the TypeScript version.' },
+      { content: 'Next turn answer.' },
+    );
+
+    await submit(root, 'Write a helper script');
+    await drive(() => mockLlama.stream('Drafting Python'));
+    expect(labeled(root, 'Stop agent')).toBeDefined();
+
+    // Sending mid-inference queues the message into the steer card instead of flashing an error.
+    await submit(root, 'Switch to TypeScript');
+    expect(hasText(root, 'Stop the active local conversation')).toBe(false);
+    expect(hasText(root, 'Switch to TypeScript')).toBe(true);
+    expect(labeled(root, 'Steer queued message')).toBeDefined();
+    expect(labeled(root, 'Steer queued message')?.props['disabled']).toBe(false);
+
+    // Steering interrupts the active generation, injects the user message, and continues in one turn.
+    await press(root, 'Steer queued message');
+    expect(labeled(root, 'Steer queued message')).toBeUndefined();
+    expect(mockLlama.stops).toBe(1);
+    expect(transcript(root)).toContain('Switch to TypeScript');
+
+    // Queue a second follow-up without steering, then finish the steered turn so it auto-dispatches.
+    await submit(root, 'And add unit tests');
+    expect(hasText(root, 'And add unit tests')).toBe(true);
+    expect(labeled(root, 'Steer queued message')).toBeDefined();
+
+    await drive(() => mockLlama.finishCompletion());
+    // Auto-dispatched turn is now running and waiting for completion.
+    expect(labeled(root, 'Steer queued message')).toBeUndefined();
+    await drive(() => mockLlama.finishCompletion());
+
+    expect(runtime.threads.list()[0]?.status).toBe('complete');
+    expect(transcript(root)).toEqual(
+      expect.arrayContaining([
+        'Write a helper script',
+        'Drafting Python',
+        'Switch to TypeScript',
+        'Here is the TypeScript version.',
+        'And add unit tests',
+        'Next turn answer.',
+      ]),
+    );
+    expectSettledControls(root);
+    act(() => tree.unmount());
+  });
+
   it('keeps new-chat setup, presence, and workspace selection consistent after deleting its default', async () => {
     const { tree, root, store, runtime } = await renderShell({
       workspaces: [

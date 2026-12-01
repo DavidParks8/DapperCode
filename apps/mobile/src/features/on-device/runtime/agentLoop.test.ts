@@ -998,6 +998,138 @@ describe('metadata-driven tool approval', () => {
       'Do not retry it unless the user asks.',
     );
   });
+
+  test('mid-generation steer interrupts inference, preserves partial text, injects user text, and finishes in one turn', async () => {
+    const h = await harness();
+    const firstGen = deferred<LocalModelReply>();
+    const firstStarted = deferred<void>();
+    h.model.generate
+      .mockImplementationOnce((_messages, _tools, update, options) => {
+        options?.onStart?.();
+        update({ content: 'Starting with Python', reasoning: '' });
+        firstStarted.resolve();
+        return firstGen.promise;
+      })
+      .mockImplementationOnce((messages) => {
+        expect(messages.some((message) => message.content.includes('Use TypeScript instead'))).toBe(
+          true,
+        );
+        return Promise.resolve(response('Switched to TypeScript.'));
+      });
+    h.model.stop.mockImplementationOnce(async () => {
+      firstGen.reject(new LocalModelInterrupted());
+    });
+
+    const running = h.loop.send(h.thread.id, 'Write a helper script', 'turn-1');
+    await firstStarted.promise;
+
+    const steered = await h.loop.steer(h.thread.id, 'Use TypeScript instead', 'steer-1');
+    expect(steered).toBe(true);
+
+    const settled = await running;
+    expect(settled.status).toBe('complete');
+    expect(settled.messages.map((m) => `${m.role}:${m.content}`)).toEqual([
+      'user:Write a helper script',
+      'assistant:Starting with Python',
+      'user:Use TypeScript instead',
+      'assistant:Switched to TypeScript.',
+    ]);
+  });
+
+  test('mid-generation steer before any visible text drops empty draft and injects steered user turn', async () => {
+    const h = await harness();
+    const firstGen = deferred<LocalModelReply>();
+    const firstStarted = deferred<void>();
+    h.model.generate
+      .mockImplementationOnce((_messages, _tools, _update, options) => {
+        options?.onStart?.();
+        firstStarted.resolve();
+        return firstGen.promise;
+      })
+      .mockImplementationOnce((messages) => {
+        expect(messages.filter((message) => message.role === 'assistant')).toHaveLength(0);
+        expect(messages.filter((message) => message.role === 'user').map((m) => m.content)).toEqual(
+          ['Original request', 'Actually do B'],
+        );
+        return Promise.resolve(response('Did B.'));
+      });
+    h.model.stop.mockImplementationOnce(async () => {
+      firstGen.reject(new LocalModelInterrupted());
+    });
+
+    const running = h.loop.send(h.thread.id, 'Original request', 'turn-empty');
+    await firstStarted.promise;
+    await expect(h.loop.steer(h.thread.id, 'Actually do B', 'steer-empty')).resolves.toBe(true);
+    const settled = await running;
+    expect(settled.status).toBe('complete');
+    expect(settled.messages.map((m) => `${m.role}:${m.content}`)).toEqual([
+      'user:Original request',
+      'user:Actually do B',
+      'assistant:Did B.',
+    ]);
+  });
+
+  test('mid-tool steer lets the running tool finish, skips unstarted calls in the batch, and continues', async () => {
+    const h = await harness();
+    const firstTool = deferred<{ ok: true }>();
+    const firstToolStarted = deferred<void>();
+    h.execute.mockImplementationOnce(async () => {
+      firstToolStarted.resolve();
+      return firstTool.promise;
+    });
+    h.model.generate
+      .mockResolvedValueOnce(response('', ['write_file', 'delete_path']))
+      .mockResolvedValueOnce(response('Stopped deleting after steering.'));
+    h.loop.setApprovalPolicy('never');
+
+    const running = h.loop.send(h.thread.id, 'Edit and delete', 'turn-tool');
+    await firstToolStarted.promise;
+
+    const steerPromise = h.loop.steer(h.thread.id, 'Do not delete the file', 'steer-tool');
+    expect(h.model.stop).not.toHaveBeenCalled();
+
+    firstTool.resolve({ ok: true });
+    await expect(steerPromise).resolves.toBe(true);
+
+    const settled = await running;
+    expect(settled.status).toBe('complete');
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    const toolMessages = settled.messages.filter((m) => m.role === 'tool');
+    expect(toolMessages).toHaveLength(2);
+    expect(toolMessages[0]?.tool?.status).toBe('completed');
+    expect(toolMessages[1]?.tool?.status).toBe('interrupted');
+    expect(toolMessages[1]?.content).toContain('steered');
+    expect(settled.messages.at(-1)?.content).toBe('Stopped deleting after steering.');
+  });
+
+  test('explicit stop wins over an in-flight steer and resolves undelivered steers as false', async () => {
+    const h = await harness();
+    const firstGen = deferred<LocalModelReply>();
+    const firstStarted = deferred<void>();
+    const stopGate = deferred<void>();
+    h.model.generate.mockImplementationOnce((_messages, _tools, _update, options) => {
+      options?.onStart?.();
+      firstStarted.resolve();
+      return firstGen.promise;
+    });
+    h.model.stop.mockImplementation(async () => {
+      await stopGate.promise;
+      firstGen.reject(new LocalModelInterrupted());
+    });
+
+    const running = h.loop.send(h.thread.id, 'Start long run', 'turn-stop-wins');
+    await firstStarted.promise;
+
+    const steerPromise = h.loop.steer(h.thread.id, 'Steer text', 'steer-loses');
+    const stopping = h.loop.stop();
+    stopGate.resolve();
+
+    await stopping;
+    const settled = await running;
+    expect(settled.status).toBe('interrupted');
+    await expect(steerPromise).resolves.toBe(false);
+    expect(settled.messages.some((m) => m.content === 'Steer text')).toBe(false);
+  });
 });
 
 async function waitFor(condition: () => boolean): Promise<void> {

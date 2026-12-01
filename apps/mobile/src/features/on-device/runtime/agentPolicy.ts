@@ -1,26 +1,354 @@
 import type { LocalModelReply } from '../models/engine';
+import { LocalModelInterrupted } from '../models/session';
 import { randomUUID } from 'expo-crypto';
-import type { LocalAgentRun, LocalToolCall } from './types';
+import type { LocalAgentRun, LocalRunSnapshot, LocalThread, LocalToolCall } from './types';
 import type { LocalMessage, LocalToolApprovalPolicy } from './types';
+import type { LocalSkillRun } from './skillTool';
 import { emptyLocalAnswer } from './modelHistory';
 import { parallelLocalReads, LOCAL_FANOUT, type LocalThreadPort } from './delegation';
+
+const STEERED_SKIPPED_TOOL =
+  'Skipped because the user steered the conversation. Follow the newer user instruction.';
+
+const INTERRUPTIBLE_STEER_PHASES = new Set<LocalRunSnapshot['phase']>([
+  'preparing',
+  'generating',
+  'compacting',
+]);
+
+export interface LocalSteerBindings {
+  pending(): boolean;
+  consumeInterrupt(): boolean;
+  drain(): Promise<boolean>;
+}
+
+interface LocalRoundBindings {
+  check(): void;
+  generate(assistantId: string): Promise<LocalModelReply>;
+  tool(call: LocalToolCall, repeated: boolean): Promise<void>;
+  approval: LocalToolApprovalPolicy;
+  steer?: LocalSteerBindings;
+}
+
+interface RoundLoopState {
+  steps: number;
+  lastCall: string;
+  repeats: number;
+  steers: number;
+}
+
+export function createLocalAgentRun(
+  thread: LocalThread,
+  submissionId: string | null,
+  skills?: LocalSkillRun,
+): LocalAgentRun {
+  let signalStop: () => void = () => undefined;
+  const interrupt = new Promise<never>((_resolve, reject) => {
+    signalStop = () => reject(new LocalModelInterrupted());
+  });
+  interrupt.catch(() => undefined);
+  return {
+    threadId: thread.id,
+    workspaceId: thread.workspaceId,
+    modelId: thread.modelId,
+    turnId: randomUUID(),
+    submissionId,
+    started: false,
+    stopped: false,
+    steerInterrupt: false,
+    pendingSteers: [],
+    promise: null,
+    interrupt,
+    signalStop,
+    controller: new AbortController(),
+    approval: null,
+    guidance: { directories: new Set(['']), rules: '' },
+    childAdmissions: 0,
+    input: null,
+    skills: skills ?? { preApproved: new Set(), userSkills: new Set() },
+  };
+}
+
+export async function settleLocalRunError(
+  threads: LocalThreadPort,
+  run: LocalAgentRun,
+  started: boolean,
+  error: unknown,
+  settle: (status: LocalThread['status'], message: string | null) => Promise<LocalThread>,
+): Promise<LocalThread> {
+  if (!started) {
+    if (run.stopped || error instanceof LocalModelInterrupted) {
+      return threads.get(run.threadId);
+    }
+    const detail = error instanceof Error ? error.message : 'The local model could not start.';
+    threads.change(run.threadId, (thread) => ({ ...thread, lastError: detail }));
+    throw error;
+  }
+  if (run.stopped || error instanceof LocalModelInterrupted) {
+    return settle('interrupted', run.stopReason ?? 'Stopped. Completed edits are preserved.');
+  }
+  if (error instanceof LocalStepLimit) {
+    return settle('interrupted', error.message);
+  }
+  const detail = error instanceof Error ? error.message : 'The local agent failed.';
+  await settle('failed', detail);
+  throw error;
+}
+
+export function localSteerBindings(
+  threads: LocalThreadPort,
+  run: LocalAgentRun,
+  checkStopped: () => void,
+  onInjected?: (text: string) => Promise<void>,
+): LocalSteerBindings {
+  return {
+    pending: () => run.pendingSteers.length > 0,
+    consumeInterrupt: () => {
+      const hadInterrupt = run.steerInterrupt;
+      run.steerInterrupt = false;
+      return hadInterrupt && run.pendingSteers.length > 0;
+    },
+    drain: () => drainLocalSteers(threads, run, checkStopped, onInjected),
+  };
+}
+
+/** Enqueues a mid-turn steer onto an active run, interrupting model generation when active. */
+export function enqueueLocalSteer(
+  threads: LocalThreadPort,
+  run: LocalAgentRun | null,
+  phase: LocalRunSnapshot['phase'],
+  isChild: boolean,
+  stopModel: () => Promise<void>,
+  id: string,
+  input: string,
+  submissionId: string,
+): Promise<boolean> {
+  if (!input.trim() || input.length > 100_000 || !submissionId) {
+    return Promise.reject(new Error('Enter a message of at most 100000 characters.'));
+  }
+  const thread = threads.get(id);
+  if (thread.messages.some((m) => m.role === 'user' && m.id === `user-${submissionId}`)) {
+    return Promise.resolve(true);
+  }
+  if (!run || run.threadId !== id || run.stopped) {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    run.pendingSteers.push({ text: input, submissionId, resolve });
+    if (run.started && !isChild && INTERRUPTIBLE_STEER_PHASES.has(phase)) {
+      run.steerInterrupt = true;
+      void stopModel().catch(() => undefined);
+    }
+  });
+}
+
+/** Drains queued mid-turn steers into the thread and activates any slash skill they name. */
+export async function drainLocalSteers(
+  threads: LocalThreadPort,
+  run: LocalAgentRun,
+  checkStopped: () => void,
+  onInjected?: (text: string) => Promise<void>,
+): Promise<boolean> {
+  let drained = false;
+  while (run.pendingSteers.length > 0) {
+    checkStopped();
+    const steer = run.pendingSteers.shift();
+    if (!steer) {
+      break;
+    }
+    const userMessageId = `user-${steer.submissionId}`;
+    const exists = threads
+      .get(run.threadId)
+      .messages.some((m) => m.role === 'user' && m.id === userMessageId);
+    if (!exists) {
+      const now = new Date().toISOString();
+      threads.change(run.threadId, (current) => ({
+        ...current,
+        lastSubmissionId: steer.submissionId,
+        updatedAt: now,
+        messages: [
+          ...current.messages,
+          { id: userMessageId, role: 'user', content: steer.text, createdAt: now },
+        ],
+      }));
+      await threads.save(run.threadId);
+    }
+    steer.resolve(true);
+    drained = true;
+    await onInjected?.(steer.text);
+  }
+  return drained;
+}
+
+function recordSkippedToolCalls(
+  threads: LocalThreadPort,
+  threadId: string,
+  calls: readonly LocalToolCall[],
+): void {
+  if (!calls.length) {
+    return;
+  }
+  const now = new Date().toISOString();
+  const content = JSON.stringify({ error: STEERED_SKIPPED_TOOL });
+  threads.change(threadId, (thread) => ({
+    ...thread,
+    updatedAt: now,
+    messages: [
+      ...thread.messages,
+      ...calls.map((call): LocalMessage => ({
+        id: randomUUID(),
+        role: 'tool',
+        content,
+        createdAt: now,
+        tool: {
+          callId: call.id,
+          name: call.function.name,
+          status: 'interrupted',
+          startedAt: now,
+          completedAt: now,
+        },
+      })),
+    ],
+  }));
+}
+
+async function drainSteerAndReset(
+  bindings: LocalRoundBindings,
+  state: RoundLoopState,
+): Promise<void> {
+  await bindings.steer?.drain();
+  bindings.check();
+  state.lastCall = '';
+  state.repeats = 0;
+}
+
+async function finalizeSteeredAssistant(
+  threads: LocalThreadPort,
+  threadId: string,
+  assistantId: string,
+  reply?: LocalModelReply,
+): Promise<void> {
+  const updated = threads.change(threadId, (thread) => ({
+    ...thread,
+    ...(reply ? { updatedAt: new Date().toISOString() } : {}),
+    messages: thread.messages
+      .map((message) =>
+        reply && message.id === assistantId
+          ? {
+              ...message,
+              content: reply.content ?? message.content,
+              reasoning: reply.reasoning_content ?? message.reasoning,
+            }
+          : message,
+      )
+      .filter((message) => message.id !== assistantId || !emptyLocalAnswer(message)),
+  }));
+  if (updated.messages.some((message) => message.id === assistantId)) {
+    await threads.save(threadId);
+  }
+}
+
+async function generateRoundReply(
+  threads: LocalThreadPort,
+  run: LocalAgentRun,
+  assistantId: string,
+  bindings: LocalRoundBindings,
+  state: RoundLoopState,
+): Promise<LocalModelReply | null> {
+  try {
+    const reply = await bindings.generate(assistantId);
+    bindings.check();
+    if (bindings.steer?.consumeInterrupt()) {
+      await finalizeSteeredAssistant(threads, run.threadId, assistantId, reply);
+      await drainSteerAndReset(bindings, state);
+      return null;
+    }
+    return reply;
+  } catch (error) {
+    await finalizeSteeredAssistant(threads, run.threadId, assistantId);
+    if (
+      error instanceof LocalModelInterrupted &&
+      !run.stopped &&
+      bindings.steer?.consumeInterrupt()
+    ) {
+      await drainSteerAndReset(bindings, state);
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function runToolBatch(
+  threads: LocalThreadPort,
+  run: LocalAgentRun,
+  calls: readonly LocalToolCall[],
+  limit: number,
+  bindings: LocalRoundBindings,
+  state: RoundLoopState,
+): Promise<boolean> {
+  for (let index = 0; index < calls.length; index += 1) {
+    const call = calls[index];
+    if (!call) {
+      throw new Error('The local tool call is unavailable.');
+    }
+    bindings.check();
+    if (bindings.steer?.pending()) {
+      recordSkippedToolCalls(threads, run.threadId, calls.slice(index));
+      await threads.save(run.threadId);
+      await drainSteerAndReset(bindings, state);
+      return true;
+    }
+    if (state.steps === limit) {
+      throw new LocalStepLimit(
+        'The local tool limit was reached. Review the workspace before continuing.',
+      );
+    }
+    const reads = parallelLocalReads(
+      calls.slice(index, index + Math.min(LOCAL_FANOUT, limit - state.steps)),
+      bindings.approval,
+    );
+    if (reads.length > 1) {
+      state.steps += reads.length;
+      const results = await Promise.allSettled(reads.map((entry) => bindings.tool(entry, false)));
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure?.status === 'rejected') {
+        throw failure.reason;
+      }
+      index += reads.length - 1;
+      state.lastCall = '';
+      state.repeats = 0;
+      continue;
+    }
+    state.steps += 1;
+    const key = `${call.function.name} ${call.function.arguments}`;
+    state.repeats = key === state.lastCall ? state.repeats + 1 : 1;
+    state.lastCall = key;
+    if (state.repeats > REPEATED_TOOL_CALL_LIMIT) {
+      throw new LocalStepLimit(
+        `The local model kept repeating the same ${call.function.name} call. Review the conversation, then continue or rephrase the request.`,
+      );
+    }
+    await bindings.tool(call, state.repeats === REPEATED_TOOL_CALL_LIMIT);
+  }
+  if (bindings.steer?.pending()) {
+    await drainSteerAndReset(bindings, state);
+    return true;
+  }
+  return false;
+}
 
 export async function runLocalRounds(
   threads: LocalThreadPort,
   run: LocalAgentRun,
   limit: number,
-  bindings: {
-    check(): void;
-    generate(assistantId: string): Promise<LocalModelReply>;
-    tool(call: LocalToolCall, repeated: boolean): Promise<void>;
-    approval: LocalToolApprovalPolicy;
-  },
+  bindings: LocalRoundBindings,
 ): Promise<void> {
-  let steps = 0;
-  let lastCall = '';
-  let repeats = 0;
+  const state: RoundLoopState = { steps: 0, lastCall: '', repeats: 0, steers: 0 };
   for (let round = 0; round < limit; round += 1) {
     bindings.check();
+    if (bindings.steer?.pending()) {
+      await drainSteerAndReset(bindings, state);
+    }
     const assistant: LocalMessage = {
       id: randomUUID(),
       role: 'assistant',
@@ -31,19 +359,14 @@ export async function runLocalRounds(
       ...thread,
       messages: [...thread.messages, assistant],
     }));
-    let reply: LocalModelReply;
-    try {
-      reply = await bindings.generate(assistant.id);
-    } catch (error) {
-      threads.change(run.threadId, (thread) => ({
-        ...thread,
-        messages: thread.messages.filter(
-          (message) => message.id !== assistant.id || !emptyLocalAnswer(message),
-        ),
-      }));
-      throw error;
+    const reply = await generateRoundReply(threads, run, assistant.id, bindings, state);
+    if (!reply) {
+      if (state.steers < limit) {
+        state.steers += 1;
+        round -= 1;
+      }
+      continue;
     }
-    bindings.check();
     const calls = localReplyToolCalls(reply);
     threads.change(run.threadId, (thread) => ({
       ...thread,
@@ -61,46 +384,21 @@ export async function runLocalRounds(
     }));
     await threads.save(run.threadId);
     if (!calls.length) {
+      if (bindings.steer?.pending()) {
+        await drainSteerAndReset(bindings, state);
+        if (state.steers < limit) {
+          state.steers += 1;
+          round -= 1;
+        }
+        continue;
+      }
       requireLocalAnswer(reply);
       return;
     }
-    for (let index = 0; index < calls.length; index += 1) {
-      const call = calls[index];
-      if (!call) {
-        throw new Error('The local tool call is unavailable.');
-      }
-      bindings.check();
-      if (steps === limit) {
-        throw new LocalStepLimit(
-          'The local tool limit was reached. Review the workspace before continuing.',
-        );
-      }
-      const reads = parallelLocalReads(
-        calls.slice(index, index + Math.min(LOCAL_FANOUT, limit - steps)),
-        bindings.approval,
-      );
-      if (reads.length > 1) {
-        steps += reads.length;
-        const results = await Promise.allSettled(reads.map((entry) => bindings.tool(entry, false)));
-        const failure = results.find((result) => result.status === 'rejected');
-        if (failure?.status === 'rejected') {
-          throw failure.reason;
-        }
-        index += reads.length - 1;
-        lastCall = '';
-        repeats = 0;
-        continue;
-      }
-      steps += 1;
-      const key = `${call.function.name} ${call.function.arguments}`;
-      repeats = key === lastCall ? repeats + 1 : 1;
-      lastCall = key;
-      if (repeats > REPEATED_TOOL_CALL_LIMIT) {
-        throw new LocalStepLimit(
-          `The local model kept repeating the same ${call.function.name} call. Review the conversation, then continue or rephrase the request.`,
-        );
-      }
-      await bindings.tool(call, repeats === REPEATED_TOOL_CALL_LIMIT);
+    const steered = await runToolBatch(threads, run, calls, limit, bindings, state);
+    if (steered && state.steers < limit) {
+      state.steers += 1;
+      round -= 1;
     }
   }
   throw new LocalStepLimit(

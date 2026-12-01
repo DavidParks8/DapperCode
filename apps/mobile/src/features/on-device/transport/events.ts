@@ -9,7 +9,6 @@ import { WORKSPACE_HOST_NOTIFICATIONS } from '../../workspace/api/protocol';
 import type { LocalRunSnapshot } from '../runtime/agentLoop';
 import type { LocalMessage, LocalThread, LocalToolCall } from '../runtime/types';
 import type { LocalSkillCommand } from '../runtime/skills';
-import type { LocalAgentPort } from './port';
 import {
   describeLocalToolMessage,
   localReasoningId,
@@ -26,16 +25,6 @@ import {
 export interface LocalNotification {
   method: string;
   params: Record<string, unknown>;
-}
-
-/** Forwards native Git transfer progress as host notifications; returns the unsubscribe. */
-export function forwardLocalCloneProgress(
-  port: LocalAgentPort,
-  publish: (notification: LocalNotification) => void,
-): () => void {
-  return port.workspaceAdmin.onCloneProgress((progress) => {
-    publish({ method: WORKSPACE_HOST_NOTIFICATIONS.cloneProgress, params: { ...progress } });
-  });
 }
 
 interface RunTrack {
@@ -74,6 +63,8 @@ export class LocalEventProjector {
   private readonly cwds = new Map<string, string>();
   /** The skill commands last sent per opened chat, so a changed list reaches it live. */
   private readonly commands = new Map<string, readonly LocalSkillCommand[]>();
+  /** User message ids auto-dispatched from the queue so they also project live into AG-UI. */
+  private readonly queuedUserMessages = new Set<string>();
 
   constructor(
     private readonly context: () => LocalThreadProjectionContext,
@@ -85,6 +76,11 @@ export class LocalEventProjector {
     }),
   ) {}
 
+  /** Marks a queued auto-dispatched submission so its user message is emitted on run start. */
+  markQueuedDispatch(submissionId: string): void {
+    this.queuedUserMessages.add(`user-${submissionId}`);
+  }
+
   /** Records the current state as already delivered, without emitting anything. */
   prime(threads: readonly LocalThread[]): void {
     this.seen.clear();
@@ -93,6 +89,7 @@ export class LocalEventProjector {
     this.loading = null;
     this.cwds.clear();
     this.commands.clear();
+    this.queuedUserMessages.clear();
     const { workspaces } = this.context();
     const paths = localWorkspacePaths(workspaces);
     for (const thread of threads) {
@@ -230,6 +227,7 @@ export class LocalEventProjector {
       });
     }
     this.diffIdentity(previous, thread, out);
+    const existed = this.runs.has(thread.id);
     const run = this.startRunIfNeeded(previous, thread, out);
     if (!run) {
       return;
@@ -239,8 +237,9 @@ export class LocalEventProjector {
     const toolCalls = () => (calls ??= localToolCalls(thread));
     for (const message of thread.messages) {
       const prior = before.get(message.id);
-      if (message.role === 'assistant') {
-        // Runtime messages are replaced, never mutated, so an identical one has nothing new.
+      if (message.role === 'user') {
+        this.diffUser(thread.id, prior, message, existed, run, out);
+      } else if (message.role === 'assistant') {
         if (prior !== message) {
           this.diffAssistant(thread.id, prior, message, run, out);
         }
@@ -389,6 +388,28 @@ export class LocalEventProjector {
       name: RUN_ACTIVITY_EVENT_NAME,
       value: activity,
     });
+  }
+
+  private diffUser(
+    threadId: string,
+    prior: LocalMessage | undefined,
+    message: LocalMessage,
+    existed: boolean,
+    run: RunTrack,
+    out: LocalNotification[],
+  ): void {
+    const queued = this.queuedUserMessages.delete(message.id);
+    if (prior || !message.content || (!existed && !queued)) {
+      return;
+    }
+    this.closeOpenMessages(threadId, run, out);
+    for (const event of [
+      { type: EventType.TEXT_MESSAGE_START, messageId: message.id, role: 'user' },
+      { type: EventType.TEXT_MESSAGE_CONTENT, messageId: message.id, delta: message.content },
+      { type: EventType.TEXT_MESSAGE_END, messageId: message.id },
+    ]) {
+      this.emit(out, threadId, run, event);
+    }
   }
 
   private diffAssistant(
@@ -566,13 +587,12 @@ export class LocalEventProjector {
 
   private finish(thread: LocalThread, run: RunTrack, out: LocalNotification[]): void {
     this.closeOpenMessages(thread.id, run, out);
-    if (thread.status === 'failed' || thread.status === 'interrupted') {
+    const interrupted = thread.status === 'interrupted';
+    if (thread.status === 'failed' || interrupted) {
       this.emit(out, thread.id, run, {
         type: EventType.RUN_ERROR,
-        message:
-          thread.lastError ??
-          (thread.status === 'interrupted' ? 'Stopped.' : 'The local turn failed.'),
-        code: thread.status === 'interrupted' ? 'interrupted' : 'on_device_run_failed',
+        message: thread.lastError ?? (interrupted ? 'Stopped.' : 'The local turn failed.'),
+        code: interrupted ? 'interrupted' : 'on_device_run_failed',
       });
       return;
     }

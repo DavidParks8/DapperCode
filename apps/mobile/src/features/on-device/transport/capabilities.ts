@@ -9,15 +9,15 @@ export const LOCAL_STREAM_ID = 'on-device';
 export const LOCAL_PROTOCOL_VERSION = 2;
 
 /**
- * What the local agent supports. Everything false is hidden by the chat shell (steer/queue,
- * forking, plan mode, browser preview, review, bridge UI surfaces, fast mode).
+ * What the local agent supports. Everything false is hidden by the chat shell (forking, plan mode,
+ * browser preview, review, bridge UI surfaces, fast mode).
  */
 export const LOCAL_CAPABILITY_SUPPORT: BridgeCapabilitySupport = {
   reviewStart: false,
   goalSlash: false,
   planMode: false,
   agentList: false,
-  turnSteer: false,
+  turnSteer: true,
   threadFork: false,
   threadDelete: true,
   commandOutputDelta: false,
@@ -38,7 +38,7 @@ export function localCapabilities(): BridgeCapabilities {
       sessionList: true,
       sessionLoad: true,
       sessionResume: true,
-      sessionSteer: false,
+      sessionSteer: true,
       sessionFork: false,
       sessionDelete: true,
     },

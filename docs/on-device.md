@@ -1028,7 +1028,7 @@ the local profile. `LocalBridgeWsClient` is connected from creation until dispos
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Session    | `bridge/capabilities/read`, `bridge/health/read`, `thread/approvalPolicy/set` (accepted, no approvals locally)                                                                                                                                                |
 | Chats      | `thread/list`, `thread/loaded/list`, `bridge/thread/list/stream/start`/`cancel`, `thread/read`, `thread/start`, `bridge/thread/create`, `thread/name/update`, `thread/delete`, `thread/config/set` (model), `thread/resume`                                   |
-| Turns      | `bridge/thread/queue/send`, `turn/start`, `turn/interrupt`, `bridge/turn/retry` (local only), `bridge/thread/queue/read`, `bridge/thread/schedules/read` (always empty)                                                                                       |
+| Turns      | `bridge/thread/queue/send`, `bridge/thread/queue/read`, `bridge/thread/queue/steer`, `bridge/thread/queue/cancel`, `bridge/thread/queue/edit/start`, `bridge/thread/queue/edit/commit`, `bridge/thread/queue/edit/cancel`, `turn/start`, `turn/interrupt`, `bridge/turn/retry` (local only), `bridge/thread/schedules/read` (always empty) |
 | Models     | `model/list` (downloaded, runnable catalog models with load state in `description` and the new-chat model as `isDefault`)                                                                                                                                     |
 | Workspaces | `bridge/workspaces/list`, `bridge/fs/list` (workspace roots only), `bridge/git/clone` (HTTPS, into a new workspace)                                                                                                                                           |
 | Attention  | `bridge/approvals/list`, `bridge/approvals/resolve` (the loop's pending tool approval, such as a push), `bridge/userInput/list` (always empty)                                                                                                                |
@@ -1050,7 +1050,9 @@ turn with no items, so the shell's Stop (`interruptLatestTurn`) can find and can
 file paths are passed through exactly as sent; only an explicit `null` path discards every file. A tool approval requested by the agent loop is sent as
 `bridge/approval.requested`/`bridge/approval.resolved` with the bridge's `commandExecution` kind
 (the banner shows the tool's summary as the command), so the shared approval banner answers it,
-including Deny. Only one local chat runs at a time; there is no queue or steering.
+including Deny. Only one local chat runs at a time, while messages sent to the running chat enter
+its in-memory queue (`transport/queue.ts`) where they can be edited, cancelled, auto-dispatched on
+completion, or steered mid-turn (`bridge/thread/queue/steer`).
 
 `bridge/turn/retry` (`transport/retry.ts`) continues a failed or interrupted turn in place through
 `runtime.retryTurn`, without resending the user message or replaying tools. It resolves with the new
@@ -1116,8 +1118,9 @@ model when the composer sends none or a desktop path.
 
 ### Capability flags
 
-- Wire capabilities (`localCapabilities()`): one agent, `threadDelete` only; steer, fork, plan mode,
-  review, browser preview, bridge UI surfaces, and fast mode are false, so the shell hides them.
+- Wire capabilities (`localCapabilities()`): one agent, `threadDelete` and `turnSteer`
+  (`sessionSteer`) enabled; fork, plan mode, review, browser preview, bridge UI surfaces, and fast
+  mode are false, so the shell hides them.
 - Client profile features (`activeProfileFeaturesAtom`): `attachments`, `pushNotifications`,
   `connectionSettings`, and `browserPreview` are false for the local profile; `managedWorkspaces`,
   `workspaceFiles`, `gitSync`, `gitDiscard`, `gitBranchCreate`, `gitInit`, and `turnRetry` are true

@@ -1,8 +1,26 @@
 diff --git a/cpp/jsi/RNLlamaJSI.cpp b/cpp/jsi/RNLlamaJSI.cpp
-index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912a6fe473e 100644
+index 4699569ed018d8439551b33dd3686f9145c405ab..60f2b50cf90ca68644f2b988cef78c107c7b3c4b 100644
 --- a/cpp/jsi/RNLlamaJSI.cpp
 +++ b/cpp/jsi/RNLlamaJSI.cpp
-@@ -1103,7 +1103,7 @@ namespace rnllama_jsi {
+@@ -181,6 +181,17 @@ namespace rnllama_jsi {
+         return ctx->slot_manager && ctx->slot_manager->has_pending_work();
+     }
+ 
++    static void requestCompletionInterrupt(rnllama::llama_rn_context_completion* completion) {
++        if (completion != nullptr) {
++            __atomic_store_n(&completion->is_interrupted, true, __ATOMIC_RELEASE);
++        }
++    }
++
++    static bool isCompletionInterrupted(const rnllama::llama_rn_context_completion* completion) {
++        return completion != nullptr &&
++            __atomic_load_n(&completion->is_interrupted, __ATOMIC_ACQUIRE);
++    }
++
+     // Exclusive claim on a context for the duration of one JSI op. Taking it is
+     // atomic, so of two overlapping ops on the same context one fails with
+     // "Context is busy" instead of both racing on the sampler, params and KV
+@@ -1103,7 +1114,7 @@ namespace rnllama_jsi {
  
          auto completion = jsi::Function::createFromHostFunction(runtime,
              jsi::PropNameID::forAscii(runtime, "llamaCompletion"),
@@ -11,7 +29,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
              [callInvoker](jsi::Runtime& runtime, const jsi::Value& thisValue, const jsi::Value* arguments, size_t count) -> jsi::Value {
                  int contextId = (int)arguments[0].asNumber();
                  // Convert the params object once; every lookup below and the parser
-@@ -1117,10 +1117,14 @@ namespace rnllama_jsi {
+@@ -1117,10 +1128,14 @@ namespace rnllama_jsi {
                  const bool hasLogitBiasTable = readFloat32Array(
                      runtime, arguments[1].asObject(runtime).getProperty(runtime, "logit_bias"), logitBiasTable);
                  std::shared_ptr<jsi::Function> onToken;
@@ -26,7 +44,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
  
                  bool emitPartial = getPropertyAsBool(params, "emit_partial_completion", false);
  
-@@ -1157,7 +1161,19 @@ namespace rnllama_jsi {
+@@ -1157,7 +1172,19 @@ namespace rnllama_jsi {
                  std::string chat_parser = getPropertyAsString(params, "chat_parser");
                  std::string prefill_text = getPropertyAsString(params, "prefill_text");
  
@@ -47,11 +65,11 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
                      auto ctx = getContextOrThrow(contextId);
                      auto claim = ContextClaim::adopt(ctx);
  
-@@ -1192,6 +1208,155 @@ namespace rnllama_jsi {
+@@ -1192,9 +1219,158 @@ namespace rnllama_jsi {
                              throw std::runtime_error("Context is full");
                          }
  
-+                        if (ctx->completion->is_interrupted) {
++                        if (isCompletionInterrupted(ctx->completion)) {
 +                            ctx->completion->embd.resize(std::max<llama_pos>(0, ctx->completion->n_past));
 +                            ctx->completion->has_next_token = false;
 +                        }
@@ -69,7 +87,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                        // output instead of rolling back and reprocessing it from scratch.
 +                        if (canPrefill &&
 +                            ctx->completion->has_next_token &&
-+                            !ctx->completion->is_interrupted &&
++                            !isCompletionInterrupted(ctx->completion) &&
 +                            ctx->completion->n_past > 0 &&
 +                            (size_t) ctx->completion->n_past < ctx->completion->embd.size()) {
 +                            auto& c = *ctx->completion;
@@ -108,7 +126,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                        if (onPromptProgress &&
 +                            canPrefill &&
 +                            ctx->completion->has_next_token &&
-+                            !ctx->completion->is_interrupted) {
++                            !isCompletionInterrupted(ctx->completion)) {
 +                            auto& c = *ctx->completion;
 +                            int last_percent = emitInitialZero ? 0 : -1;
 +                            auto emit_prompt_progress = [&](int percent) {
@@ -147,7 +165,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                                // show reused context instead of restarting from 0%.
 +                                emit_prompt_progress((int) (((size_t) start_past * 100) / total));
 +
-+                                while ((size_t) c.n_past < total && !c.is_interrupted) {
++                                while ((size_t) c.n_past < total && !isCompletionInterrupted(&c)) {
 +                                    llama_pos decode_to = (llama_pos) total;
 +                                    if (c.prompt_checkpoint_pending) {
 +                                        const auto next_boundary = std::upper_bound(
@@ -172,7 +190,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                                        break;
 +                                    }
 +                                    c.n_past += n_eval;
-+                                    if (c.is_interrupted) {
++                                    if (isCompletionInterrupted(&c)) {
 +                                        c.embd.resize(c.n_past);
 +                                        c.has_next_token = false;
 +                                        break;
@@ -189,7 +207,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                                    emit_prompt_progress(percent);
 +                                }
 +                            }
-+                            if (c.is_interrupted) {
++                            if (isCompletionInterrupted(&c)) {
 +                                c.embd.resize(std::max<llama_pos>(0, c.n_past));
 +                                c.has_next_token = false;
 +                            } else if (c.has_next_token) {
@@ -202,8 +220,12 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +
                          size_t sent_count = 0;
  
-                         while (ctx->completion->has_next_token && !ctx->completion->is_interrupted) {
-@@ -1272,6 +1437,16 @@ namespace rnllama_jsi {
+-                        while (ctx->completion->has_next_token && !ctx->completion->is_interrupted) {
++                        while (ctx->completion->has_next_token && !isCompletionInterrupted(ctx->completion)) {
+                             const rnllama::completion_token_output token_with_probs = ctx->completion->doCompletion();
+                             if (token_with_probs.tok == -1 || ctx->completion->incomplete) {
+                                 continue;
+@@ -1278,6 +1454,14 @@ namespace rnllama_jsi {
                      };
                  }, contextId);
                  claim.detach();
@@ -211,17 +233,26 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..bb4d94071fd538573301847d28cff912
 +                    try {
 +                        onPromptProgress->call(runtime, jsi::Value(0.0));
 +                    } catch (...) {
-+                        if (ctx->completion != nullptr) {
-+                            ctx->completion->is_interrupted = true;
-+                        }
++                        requestCompletionInterrupt(ctx->completion);
 +                        throw;
 +                    }
 +                }
                  return promise;
              }
          );
+@@ -1289,9 +1473,7 @@ namespace rnllama_jsi {
+             [callInvoker](jsi::Runtime& runtime, const jsi::Value& thisValue, const jsi::Value* arguments, size_t count) -> jsi::Value {
+                 int contextId = (int)arguments[0].asNumber();
+                 auto ctx = getContextOrThrow(contextId);
+-                if (ctx->completion) {
+-                    ctx->completion->is_interrupted = true;
+-                }
++                requestCompletionInterrupt(ctx->completion);
+                 return jsi::Value::undefined();
+             }
+         );
 diff --git a/lib/commonjs/index.js b/lib/commonjs/index.js
-index d5f93b61454062ce81a56c6fef82db4b5d0b9861..4a648be26283877bc487c7375ac3b96a5918d6fb 100644
+index d5f93b61454062ce81a56c6fef82db4b5d0b9861..87730535fffc9ae38b25bacddd41b85e5de51bb0 100644
 --- a/lib/commonjs/index.js
 +++ b/lib/commonjs/index.js
 @@ -481,7 +481,7 @@ class LlamaContext {
@@ -233,7 +264,7 @@ index d5f93b61454062ce81a56c6fef82db4b5d0b9861..4a648be26283877bc487c7375ac3b96a
      const {
        speaker,
        ...rest
-@@ -558,7 +558,7 @@ class LlamaContext {
+@@ -558,13 +558,13 @@ class LlamaContext {
      const {
        llamaCompletion
      } = getJsi();
@@ -242,8 +273,15 @@ index d5f93b61454062ce81a56c6fef82db4b5d0b9861..4a648be26283877bc487c7375ac3b96a
    }
    stopCompletion() {
      const {
+       llamaStopCompletion
+     } = getJsi();
+-    return llamaStopCompletion(this.id);
++    return Promise.resolve(llamaStopCompletion(this.id));
+   }
+   tokenize(text, {
+     media_paths: mediaPaths
 diff --git a/lib/module/index.js b/lib/module/index.js
-index c4aaa5e530e2f7196b941281668eed950dfc9bc6..8fb0382a93b87927d4b8f5ff94da3fa18b3e3b03 100644
+index c4aaa5e530e2f7196b941281668eed950dfc9bc6..48ae10bd2c5ae4530e5f8622a4d04aae4e60aaee 100644
 --- a/lib/module/index.js
 +++ b/lib/module/index.js
 @@ -466,7 +466,7 @@ export class LlamaContext {
@@ -255,7 +293,7 @@ index c4aaa5e530e2f7196b941281668eed950dfc9bc6..8fb0382a93b87927d4b8f5ff94da3fa1
      const {
        speaker,
        ...rest
-@@ -543,7 +543,7 @@ export class LlamaContext {
+@@ -543,13 +543,13 @@ export class LlamaContext {
      const {
        llamaCompletion
      } = getJsi();
@@ -264,6 +302,13 @@ index c4aaa5e530e2f7196b941281668eed950dfc9bc6..8fb0382a93b87927d4b8f5ff94da3fa1
    }
    stopCompletion() {
      const {
+       llamaStopCompletion
+     } = getJsi();
+-    return llamaStopCompletion(this.id);
++    return Promise.resolve(llamaStopCompletion(this.id));
+   }
+   tokenize(text, {
+     media_paths: mediaPaths
 diff --git a/lib/typescript/index.d.ts b/lib/typescript/index.d.ts
 index 2e79fd16bbf292232bb41d651993440b7b1279ac..42f4804e37393aaafd386c2e5894f17fbda05ec2 100644
 --- a/lib/typescript/index.d.ts
@@ -291,7 +336,7 @@ index 31f7e39f9adc38563369f2a151e0c8f6d56d5d1c..e96d6ac70e9b0511b05216aabbbe7558
      var llamaApplyLoraAdapters: (contextId: number, adapters: Array<{
          path: string;
 diff --git a/src/index.ts b/src/index.ts
-index c49adbcb005776cad5e2ccb05ed2921a3e5ca7e4..689fa7a8e5c961f70bc662dd4aee0d523a05c49f 100644
+index c49adbcb005776cad5e2ccb05ed2921a3e5ca7e4..870e51a37f66982383a942e25700d86274ca11dc 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -911,6 +911,7 @@ export class LlamaContext {
@@ -302,7 +347,7 @@ index c49adbcb005776cad5e2ccb05ed2921a3e5ca7e4..689fa7a8e5c961f70bc662dd4aee0d52
    ): Promise<NativeCompletionResult> {
      const { speaker, ...rest } = params
      const nativeParams: NativeCompletionRequestParams & {
-@@ -1001,7 +1002,7 @@ export class LlamaContext {
+@@ -1001,12 +1002,12 @@ export class LlamaContext {
        throw new Error('Prompt is required')
  
      const { llamaCompletion } = getJsi()
@@ -311,6 +356,12 @@ index c49adbcb005776cad5e2ccb05ed2921a3e5ca7e4..689fa7a8e5c961f70bc662dd4aee0d52
    }
  
    stopCompletion(): Promise<void> {
+     const { llamaStopCompletion } = getJsi()
+-    return llamaStopCompletion(this.id)
++    return Promise.resolve(llamaStopCompletion(this.id))
+   }
+ 
+   tokenize(
 diff --git a/src/jsi.ts b/src/jsi.ts
 index a4755514dfcf5c9d8d3704d81cc6a4c1340661ab..9ac5e0cb978c2128909d91f68d90e4d6cc24825d 100644
 --- a/src/jsi.ts

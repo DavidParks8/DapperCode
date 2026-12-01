@@ -33,10 +33,13 @@ import {
 } from './delegation';
 import { IDLE_LOCAL_RUN as IDLE } from './types';
 import {
+  createLocalAgentRun,
+  enqueueLocalSteer,
   localConversationTitle,
-  LocalStepLimit,
+  localSteerBindings,
   interruptLocalRun,
   runLocalRounds,
+  settleLocalRunError,
 } from './agentPolicy';
 
 export { retryableLocalMessages } from './modelHistory';
@@ -220,6 +223,22 @@ export class LocalAgentLoop {
     });
   }
 
+  /** Steers the active run on `id` with a new user message; resolves false if the run settled first. */
+  steer(id: string, input: string, submissionId: string): Promise<boolean> {
+    const { phase } = this.value;
+    const stop = () => this.model.stop();
+    return enqueueLocalSteer(
+      this.threads,
+      this.active,
+      phase,
+      Boolean(this.childAgent),
+      stop,
+      id,
+      input,
+      submissionId,
+    );
+  }
+
   /** Stops the active run; `reason` replaces the default interruption message. */
   async stop(reason?: string): Promise<void> {
     const run = this.active;
@@ -230,6 +249,7 @@ export class LocalAgentLoop {
       run.stopReason = reason;
     }
     run.stopped = true;
+    run.steerInterrupt = false;
     this.publish(run, 'stopping');
     run.controller.abort();
     run.signalStop();
@@ -244,28 +264,7 @@ export class LocalAgentLoop {
   }
 
   private createRun(thread: LocalThread, submissionId: string | null, skills?: LocalSkillRun): Run {
-    let signalStop: () => void = () => undefined;
-    const interrupt = new Promise<never>((_resolve, reject) => {
-      signalStop = () => reject(new LocalModelInterrupted());
-    });
-    interrupt.catch(() => undefined);
-    const run: Run = {
-      threadId: thread.id,
-      workspaceId: thread.workspaceId,
-      modelId: thread.modelId,
-      turnId: randomUUID(),
-      submissionId,
-      stopped: false,
-      promise: null,
-      interrupt,
-      signalStop,
-      controller: new AbortController(),
-      approval: null,
-      guidance: { directories: new Set(['']), rules: '' },
-      childAdmissions: 0,
-      input: null,
-      skills: skills ?? { preApproved: new Set(), userSkills: new Set() },
-    };
+    const run = createLocalAgentRun(thread, submissionId, skills);
     this.active = run;
     return run;
   }
@@ -284,27 +283,18 @@ export class LocalAgentLoop {
       this.checkStopped(run);
       started = true;
       await begin();
+      run.started = true;
       this.checkStopped(run);
       await this.rounds(run);
       return await this.settle(run, 'complete', null);
     } catch (error) {
-      if (!started) {
-        return this.abandon(run, error);
-      }
-      if (run.stopped || error instanceof LocalModelInterrupted) {
-        return this.settle(
-          run,
-          'interrupted',
-          run.stopReason ?? 'Stopped. Completed edits are preserved.',
-        );
-      }
-      if (error instanceof LocalStepLimit) {
-        return this.settle(run, 'interrupted', error.message);
-      }
-      const detail = error instanceof Error ? error.message : 'The local agent failed.';
-      await this.settle(run, 'failed', detail);
-      throw error;
+      return settleLocalRunError(this.threads, run, started, error, (status, detail) =>
+        this.settle(run, status, detail),
+      );
     } finally {
+      for (const steer of run.pendingSteers.splice(0)) {
+        steer.resolve(false);
+      }
       if (this.active === run) {
         this.active = null;
         this.value = IDLE;
@@ -313,35 +303,40 @@ export class LocalAgentLoop {
     }
   }
 
-  /** A turn that never started leaves history untouched so the unsent draft can be resent. */
-  private abandon(run: Run, error: unknown): LocalThread {
-    if (run.stopped || error instanceof LocalModelInterrupted) {
-      return this.threads.get(run.threadId);
-    }
-    const detail = error instanceof Error ? error.message : 'The local model could not start.';
-    this.threads.change(run.threadId, (thread) => ({ ...thread, lastError: detail }));
-    throw error;
-  }
-
   private async rounds(run: Run): Promise<void> {
     return runLocalRounds(this.threads, run, this.childAgent ? CHILD_ROUNDS : 32, {
       check: () => this.checkStopped(run),
       tool: (call, repeated) => this.tool(run, call, repeated),
       approval: this.skills.policy(this.approval, run),
+      steer: localSteerBindings(
+        this.threads,
+        run,
+        () => this.checkStopped(run),
+        this.childAgent
+          ? undefined
+          : (text) =>
+              this.skills.activate(this.threads, run, text, (call) => this.tool(run, call, false)),
+      ),
       generate: async (assistantId) => {
+        if (run.steerInterrupt) {
+          throw new LocalModelInterrupted();
+        }
         if (this.value.phase !== 'preparing') {
           this.publish(run, 'preparing');
         }
         const contextTokens = this.contextTokens();
         const web = localToolAdvertised('web_search', contextTokens);
         const context = await interruptLocalRun(run, this.modelContext(run, assistantId, web));
+        if (run.steerInterrupt) {
+          throw new LocalModelInterrupted();
+        }
         const tools = advertisedLocalTools(
           this.skills.tools(this.definitions, run.workspaceId),
           contextTokens,
         );
         let announced = false;
         const enterGenerating = () => {
-          if (!announced && this.active === run && !run.stopped) {
+          if (!announced && this.active === run && !run.stopped && !run.steerInterrupt) {
             announced = true;
             this.publish(run, 'generating');
           }
@@ -351,7 +346,7 @@ export class LocalAgentLoop {
           context.messages,
           tools,
           ({ content, reasoning }) => {
-            if (this.active === run && !run.stopped) {
+            if (this.active === run && !run.stopped && !run.steerInterrupt) {
               this.message(run.threadId, assistantId, (m) => ({ ...m, content, reasoning }));
             }
           },
@@ -505,8 +500,8 @@ export class LocalAgentLoop {
     error: string | null,
   ): Promise<LocalThread> {
     this.publish(run, 'persisting');
-    const thread = this.threads.change(run.threadId, (thread) => ({
-      ...recoverLocalThread(thread),
+    const thread = this.threads.change(run.threadId, (current) => ({
+      ...recoverLocalThread(current),
       status,
       activeTurnId: null,
       lastError: error,

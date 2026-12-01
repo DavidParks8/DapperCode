@@ -67,6 +67,7 @@ import {
   errorAtom,
   liveAssistantByThreadAtom,
   sendingAtom,
+  stoppingTurnAtom,
 } from '../state/turn';
 import { createAgUiThreadMessageState } from '@bridge/agui/agUiMessages';
 import { activityAtom } from '../state/composer';
@@ -8003,6 +8004,55 @@ function MainRouteShell() {
       if (error) {
         expect(text(harness.tree.root as Queryable, error.message)).toBe(true);
       }
+      harness.unmount();
+    });
+
+    it('does not resurrect activeTurnId or Stopping turn when RUN_ERROR settles before interrupt resolves', async () => {
+      let resolveInterrupt: ((turnId: string) => void) | null = null;
+      const api = createApi();
+      requireTestValue(api['interruptLatestTurn'], 'indexed test value').mockImplementation(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveInterrupt = resolve;
+          }),
+      );
+      const running = { ...baseChat, status: 'running' as const, activeTurnId: null };
+      const harness = await renderMain({ api, chat: running });
+      const root = harness.tree.root as Queryable;
+      const chatInput = root.findAll((node) => typeof node.props['onStop'] === 'function')[0];
+      if (!chatInput) {
+        throw new Error('Running ChatInput not rendered');
+      }
+      await act(async () => {
+        (chatInput.props['onStop'] as () => void)();
+        await Promise.resolve();
+      });
+      expect(harness.store.get(stoppingTurnAtom)).toBe(true);
+
+      // In-process local stop emits RUN_ERROR before turn/interrupt returns.
+      await harness.emit({
+        method: 'bridge/agui.event',
+        params: {
+          threadId: baseChat.id,
+          runId: 'run-stop',
+          sourceTurnId: 'turn-latest',
+          event: { type: 'RUN_ERROR', code: 'interrupted', message: 'Stopped by user' },
+        },
+      });
+      expect(harness.store.get(stoppingTurnAtom)).toBe(false);
+      expect(harness.store.get(activeTurnIdAtom)).toBeNull();
+
+      await act(async () => {
+        resolveInterrupt?.('turn-latest');
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(harness.store.get(stoppingTurnAtom)).toBe(false);
+      expect(harness.store.get(activeTurnIdAtom)).toBeNull();
+      expect(harness.store.get(activityAtom)).not.toMatchObject({
+        tone: 'running',
+        title: 'Stopping turn',
+      });
       harness.unmount();
     });
 

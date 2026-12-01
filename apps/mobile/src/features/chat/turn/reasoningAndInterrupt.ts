@@ -24,6 +24,7 @@ export function useMainScreenReasoningAndInterrupt(
     setSelectedChat,
     stopRequestedRef,
     stopSystemMessageLoggedRef,
+    store,
     turnExecutionController,
   } = context;
   const setError = useSetAtom(errorAtom);
@@ -184,6 +185,15 @@ export function useMainScreenReasoningAndInterrupt(
     async (threadId: string, turnId: string) => {
       try {
         await turnExecutionController.interrupt(threadId, turnId);
+        // The run may already have emitted its terminal event before turn/interrupt resolved
+        // (for example on the in-process local runtime, where turn/interrupt awaits stop()).
+        if (
+          chatIdRef.current !== threadId ||
+          !stopRequestedRef.current ||
+          !store.get(stoppingTurnAtom)
+        ) {
+          return;
+        }
         setError(null);
         setActivity({
           tone: 'running',
@@ -201,14 +211,28 @@ export function useMainScreenReasoningAndInterrupt(
         stopRequestedRef.current = false;
       }
     },
-    [setActivity, setError, setStoppingTurn, stopRequestedRef, turnExecutionController],
+    [
+      chatIdRef,
+      setActivity,
+      setError,
+      setStoppingTurn,
+      stopRequestedRef,
+      store,
+      turnExecutionController,
+    ],
   );
 
   const interruptLatestTurn = useCallback(
     async (threadId: string) => {
       try {
         const interruptedTurnId = await turnExecutionController.interrupt(threadId);
+        if (chatIdRef.current !== threadId) {
+          return;
+        }
         if (interruptedTurnId) {
+          if (!stopRequestedRef.current || !store.get(stoppingTurnAtom)) {
+            return;
+          }
           setActiveTurnId(interruptedTurnId);
           setError(null);
           setActivity({
@@ -237,11 +261,13 @@ export function useMainScreenReasoningAndInterrupt(
       }
     },
     [
+      chatIdRef,
       setActiveTurnId,
       setActivity,
       setError,
       setStoppingTurn,
       stopRequestedRef,
+      store,
       turnExecutionController,
     ],
   );

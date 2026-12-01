@@ -118,7 +118,7 @@ describe('LocalBridgeServer', () => {
     };
     expect(capabilities.agents.map((agent) => agent.agentId)).toEqual([LOCAL_AGENT_ID]);
     expect(capabilities.supports).toMatchObject({
-      turnSteer: false,
+      turnSteer: true,
       threadFork: false,
       planMode: false,
       browserPreview: false,
@@ -587,6 +587,142 @@ describe('LocalBridgeServer', () => {
     expect(last).toMatchObject({ type: EventType.RUN_ERROR, code: 'interrupted' });
     expect(events().filter((event) => event.type === EventType.TEXT_MESSAGE_END)).toHaveLength(1);
     expect(port.thread(threadId)?.status).toBe('interrupted');
+  });
+
+  it('announces settled thread status when turn/interrupt arrives after the run already ended', async () => {
+    const { server, port, notifications } = setup();
+    const threadId = await createChat(server);
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-done',
+      content: 'Short task',
+    });
+    port.settle(threadId, 'complete');
+    notifications.length = 0;
+
+    await expect(
+      server.request('turn/interrupt', { threadId, turnId: 'stale-turn' }),
+    ).resolves.toEqual({ ok: true });
+    expect(notifications).toContainEqual({
+      method: 'thread/status/changed',
+      params: { threadId, status: { type: 'completed' } },
+    });
+  });
+
+  it('queues mid-turn messages and supports edit, cancel, mid-turn steering, and auto-dispatch', async () => {
+    const { server, port, events, notifications } = setup();
+    const threadId = await createChat(server);
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-1',
+      content: 'First request',
+    });
+    port.streamAssistant(threadId, 'assistant-1', 'Working on first');
+
+    const queued = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-2',
+      content: 'Original steer',
+      turnStart: {},
+    })) as {
+      disposition: string;
+      turnId: string | null;
+      queue: { items: { id: string; content: string }[]; editingItemId?: string | null };
+    };
+    expect(queued.disposition).toBe('queued');
+    expect(queued.turnId).toBeNull();
+    expect(queued.queue.items).toHaveLength(1);
+    const itemId = queued.queue.items[0]!.id;
+
+    // Edit start -> commit -> cancel edit lifecycle.
+    const startedEdit = (await server.request('bridge/thread/queue/edit/start', {
+      threadId,
+      itemId,
+    })) as { ok: boolean; queue: { editingItemId: string | null } };
+    expect(startedEdit.ok).toBe(true);
+    expect(startedEdit.queue.editingItemId).toBe(itemId);
+
+    const committedEdit = (await server.request('bridge/thread/queue/edit/commit', {
+      threadId,
+      itemId,
+      content: 'Revised steer',
+    })) as {
+      ok: boolean;
+      queue: { editingItemId: string | null; items: { id: string; content: string }[] };
+    };
+    expect(committedEdit.ok).toBe(true);
+    expect(committedEdit.queue.editingItemId).toBeNull();
+    expect(committedEdit.queue.items[0]?.content).toBe('Revised steer');
+
+    // Queue a second item and cancel it cleanly.
+    const second = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-3',
+      content: 'Cancel me',
+      turnStart: {},
+    })) as { queue: { items: { id: string }[] } };
+    const secondId = second.queue.items[1]!.id;
+    const afterCancel = (await server.request('bridge/thread/queue/cancel', {
+      threadId,
+      itemId: secondId,
+    })) as { ok: boolean; queue: { items: { id: string }[] } };
+    expect(afterCancel.ok).toBe(true);
+    expect(afterCancel.queue.items.map((item) => item.id)).toEqual([itemId]);
+
+    // Mid-turn steer injects the user message into the live AG-UI stream and clears the queue.
+    port.holdSteer = true;
+    const steered = (await server.request('bridge/thread/queue/steer', {
+      threadId,
+      itemId,
+    })) as {
+      ok: boolean;
+      queue: { items: unknown[]; pendingSteers: { id: string; content: string }[] };
+    };
+    expect(steered.ok).toBe(true);
+    expect(steered.queue.items).toEqual([]);
+    expect(steered.queue.pendingSteers).toHaveLength(1);
+
+    await Promise.resolve();
+    await expect(server.request('bridge/thread/queue/read', { threadId })).resolves.toMatchObject({
+      steeringInFlight: true,
+      pendingSteerCount: 1,
+    });
+
+    port.finishSteer(true);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(
+      notifications.filter((entry) => entry.method === 'bridge/thread/queue/updated').at(-1)
+        ?.params,
+    ).toMatchObject({ threadId, items: [], pendingSteers: [], steeringInFlight: false });
+    expect(events()).toContainEqual(
+      expect.objectContaining({
+        type: EventType.TEXT_MESSAGE_START,
+        messageId: 'user-submit-2',
+        role: 'user',
+      }),
+    );
+    expect(events()).toContainEqual(
+      expect.objectContaining({
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: 'user-submit-2',
+        delta: 'Revised steer',
+      }),
+    );
+
+    // Queue a follow-up for after completion and verify it auto-dispatches when the turn settles.
+    await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-4',
+      content: 'Next turn follow-up',
+      turnStart: {},
+    });
+    port.settle(threadId, 'complete');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(port.calls).toContain(`send:${threadId}:Next turn follow-up`);
   });
 
   it('reports a failed run after acceptance as RUN_ERROR without failing the send', async () => {

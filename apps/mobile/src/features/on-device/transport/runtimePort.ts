@@ -76,6 +76,7 @@ export function createRuntimeAgentPort(runtime: OnDeviceRuntime): LocalAgentPort
     deleteThread: (id) => runtime.deleteThread(id),
     send: (id, text, submissionId, accepted) =>
       runtime.sendMessage(id, text, submissionId, accepted),
+    steer: (id, text, submissionId) => runtime.steerMessage(id, text, submissionId),
     stop: () => runtime.stop(),
     retryTurn: (id) => runtime.retryTurn(id),
     modelSession: () => runtime.models.snapshot(),

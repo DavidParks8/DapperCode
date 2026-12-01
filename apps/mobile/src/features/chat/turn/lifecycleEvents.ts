@@ -411,6 +411,7 @@ function resetSettledExternalThreadState(
   });
   context.setActiveTurnId(null);
   context.setStoppingTurn(false);
+  context.stopRequestedRef.current = false;
   if (pendingApprovalId || pendingUserInputRequestId) {
     return;
   }

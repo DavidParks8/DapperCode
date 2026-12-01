@@ -27,6 +27,7 @@ import {
   LocalModelInterrupted,
   normalizePromptProgress,
   readyModelSession,
+  requestNativeStop,
   roundPredictBudget,
   roundThinks,
   type LocalGenerationOptions,
@@ -231,7 +232,7 @@ export class LocalModelSession {
     this.publish({ phase: 'stopping' });
     try {
       if (!generation.relocating) {
-        await generation.model.context.stopCompletion();
+        await requestNativeStop(generation.model.context);
       }
     } catch (error) {
       generation.stopFailure = this.error(error);
@@ -493,7 +494,7 @@ export class LocalModelSession {
       }
       const pending = generation.model.context.completion(params, callback, onPromptProgress);
       const reply = await awaitStartedCompletion(pending, onStart, generation, () =>
-        generation.model.context.stopCompletion(),
+        requestNativeStop(generation.model.context),
       );
       if (this.generation === generation) {
         this.setPromptProgress(null);
@@ -583,7 +584,7 @@ export class LocalModelSession {
     if (generation.interrupted) {
       if (!generation.lateStopRequested) {
         generation.lateStopRequested = true;
-        void generation.model.context.stopCompletion().catch((error: unknown) => {
+        void requestNativeStop(generation.model.context).catch((error: unknown) => {
           generation.stopFailure = this.error(error);
           if (this.generation === generation && !this.disposed) {
             this.publish({ phase: 'error', error: generation.stopFailure.message });
