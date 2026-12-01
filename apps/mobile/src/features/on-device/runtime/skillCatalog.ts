@@ -39,7 +39,8 @@ const SOURCE_DIRECTORIES = 256;
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const SKILL_ID = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/u;
 
-export type LocalSkillSourceKind = 'project-root' | 'config-path' | 'catalog' | 'personal';
+export type LocalSkillSourceKind =
+  'project-root' | 'config-path' | 'catalog' | 'personal' | 'builtin';
 
 export interface LocalSkill {
   /** The path-derived ID (directory holding SKILL.md, or a flat file's stem); case-sensitive. */
@@ -48,14 +49,14 @@ export interface LocalSkill {
   displayName: string;
   /** Empty when absent: the skill is registered but never advertised to the model. */
   description: string;
-  source: 'project' | 'personal';
-  /** A project root, an `opencode.json` path, an HTTPS catalog, or an imported personal skill. */
+  source: 'project' | 'personal' | 'builtin';
+  /** A project root, an `opencode.json` path, an HTTPS catalog, a personal skill, or a built-in skill. */
   sourceKind: LocalSkillSourceKind;
-  /** The root path, configured path, catalog URL, or `personal`. */
+  /** The root path, configured path, catalog URL, `personal`, or `builtin`. */
   sourceRoot: string;
   /** `flat` is a root-level `<id>.md` with no bundled files. */
   layout: 'directory' | 'flat';
-  /** Skill directory or flat file, `personal/<id>`, or the catalog skill URL. */
+  /** Skill directory or flat file, `personal/<id>`, `builtin/<id>`, or the catalog skill URL. */
   location: string;
   argumentHint: string | null;
   userInvocable: boolean;
@@ -69,7 +70,7 @@ export interface LocalSkill {
 
 /** A skipped or shadowed skill, or a warning about a registered one (shown in Settings). */
 export interface LocalSkillDiagnostic {
-  source: 'project' | 'personal';
+  source: 'project' | 'personal' | 'builtin';
   location: string;
   message: string;
   severity: 'skipped' | 'warning';

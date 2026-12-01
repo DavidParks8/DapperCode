@@ -314,20 +314,23 @@ export function SettingsButtonRow({
 export function SettingsTextFieldRow({
   label,
   error,
+  multiline,
   ...input
 }: TextInputProps & { label: string; error?: string | null }) {
   const theme = useAppTheme();
   const styles = useMemo(() => createStyles(theme), [theme]);
   return (
     <View style={styles.fieldRow}>
-      <View style={styles.fieldLine}>
-        <Text style={styles.fieldLabel}>{label}</Text>
+      <View style={multiline ? styles.fieldStack : styles.fieldLine}>
+        <Text style={multiline ? styles.fieldStackLabel : styles.fieldLabel}>{label}</Text>
         <TextInput
           accessibilityLabel={label}
           accessibilityHint={error ?? undefined}
           keyboardAppearance={theme.keyboardAppearance}
+          multiline={multiline}
           placeholderTextColor={theme.colors.textMuted}
-          style={styles.fieldInput}
+          style={multiline ? styles.fieldTextArea : styles.fieldInput}
+          textAlignVertical={multiline ? 'top' : undefined}
           {...input}
         />
       </View>
@@ -491,13 +494,21 @@ function createStyles(theme: AppTheme) {
       backgroundColor: colors.bgItem,
     },
     fieldLine: { flexDirection: 'row', alignItems: 'center', gap: theme.spacing.md },
+    fieldStack: { gap: theme.spacing.xs, paddingVertical: 6 },
     fieldLabel: { ...theme.typography.headline, fontWeight: '400', width: 64 },
+    fieldStackLabel: { ...theme.typography.headline, fontWeight: '400' },
     fieldInput: {
       ...theme.typography.body,
       color: colors.textPrimary,
       flex: 1,
       minHeight: 40,
       paddingVertical: 8,
+    },
+    fieldTextArea: {
+      ...theme.typography.mono,
+      color: colors.textPrimary,
+      minHeight: 120,
+      paddingVertical: 6,
     },
     fieldError: { ...theme.typography.caption, color: colors.error, paddingBottom: 6 },
     cardText: {

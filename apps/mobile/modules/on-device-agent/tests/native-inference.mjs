@@ -100,7 +100,7 @@ export default async function scenario(e2e) {
           result = JSON.parse(read.stdout);
           return result.status === 'pass' || result.status === 'fail';
         },
-        { timeoutMs: 600_000, intervalMs: 1000 },
+        { timeoutMs: 900_000, intervalMs: 1000 },
       );
       await e2e.check('native gate outcome', () => {
         if (result.status !== 'pass') {
@@ -129,10 +129,42 @@ export default async function scenario(e2e) {
         toolResultUsed: true,
         postCancelledToolContinuation: true,
         postCancelledToolBudget: true,
+        artifactOffloaded: true,
+        artifactSearchToolCall: true,
+        artifactSearchResult: true,
+        artifactReadOutput: true,
+        artifactToolResultUsed: true,
+        artifactMissingAndInvalidRejected: true,
+        artifactCleanup: true,
+        rollingSummaryGenerated: true,
+        rollingSummaryRetainsFacts: true,
+        rollingSummaryFitsBudget: true,
+        rollingSummaryTruncatedRejected: true,
+        rollingSummaryInterruptedRejected: true,
+        globFilesToolCall: true,
+        globFilesNativeResult: true,
+        globFilesResultUsed: true,
+        searchFilesToolCall: true,
+        searchFilesNativeResult: true,
+        searchFilesResultUsed: true,
+        applyPatchToolCall: true,
+        applyPatchNativeResult: true,
+        applyPatchVerifiedOnDisk: true,
+        applyPatchResultUsed: true,
+        applyPatchStaleRevisionRejected: true,
+        applyPatchBadHunkRejected: true,
+        skillCatalogDiscovery: true,
+        skillToolCall: true,
+        skillNativeLoaded: true,
+        skillResultUsed: true,
+        skillInvalidAndMalformedRejected: true,
+        nativeWorkspaceOperationCancel: true,
         nativeStreaming: true,
         nativeCancellation: true,
+        postCancellationRecovery: true,
         modelUnloaded: true,
         modelReloaded: true,
+        workspaceCleanup: true,
       });
       if (testModel.family === 'LFM3') {
         await e2e.expectSubset('LFM3 research routing', result.checks, {

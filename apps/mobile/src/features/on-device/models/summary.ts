@@ -168,6 +168,8 @@ function validSummary(reply: LocalModelReply): boolean {
   return (
     !reply.truncated &&
     !reply.stopped_limit &&
+    !reply.interrupted &&
+    !reply.context_full &&
     !reply.tool_calls?.length &&
     Boolean(reply.content?.trim())
   );

@@ -85,7 +85,10 @@ export class LocalApprovalRelay {
       title: approval.summary,
       message: approval.summary,
       command: approval.summary,
-      reason: 'It runs on this iPhone and reaches the network. Nothing runs until you allow it.',
+      reason:
+        approval.toolName === 'skill'
+          ? 'Loading this skill lets its instructions guide the agent and may pre-approve tools for this run.'
+          : 'It runs on this iPhone and reaches the network. Nothing runs until you allow it.',
       requestedAt: new Date().toISOString(),
       options: [
         { id: LOCAL_APPROVAL_ALLOW, label: 'Allow', kind: 'AllowOnce' },

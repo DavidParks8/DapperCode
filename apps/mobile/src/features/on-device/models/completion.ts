@@ -1,7 +1,12 @@
 import type { CompletionParams, FormattedChatResult, JinjaFormattedChatResult } from 'llama.rn';
-import type { LocalModelContext, LocalModelReply } from './engine';
+import type {
+  LocalContextLoader,
+  LocalInferenceBackend,
+  LocalModelContext,
+  LocalModelReply,
+} from './engine';
 import type { LocalSummaryCheckpoint } from './summary';
-import type { LocalModelDefinition } from './types';
+import type { DeviceMemory, LocalModelDefinition, LocalModelFile } from './types';
 
 /** Native llamaStopCompletion returns undefined instead of a Promise; normalize here. */
 export function requestNativeStop(
@@ -173,4 +178,40 @@ export function completionParams(
     temperature: 0.2,
     n_predict: nPredict,
   };
+}
+
+/** Native llama.rn/llama.cpp load failures that can recover by stepping down the context window. */
+const NATIVE_CONTEXT_ALLOCATION_FAILURE = /failed to load model|failed to allocate/i;
+
+/**
+ * Loads a native context, stepping the window down by half toward `model.contextTokens` if a
+ * large-context allocation fails (for example exceeding Metal's single-buffer limit).
+ */
+export async function loadContextWithFallback(
+  loadContext: LocalContextLoader,
+  model: LocalModelDefinition,
+  file: LocalModelFile,
+  options: { contextTokens: number; memory: DeviceMemory; backend: LocalInferenceBackend },
+  check: () => void,
+  onProgress: (percent: number) => void,
+): Promise<{ context: LocalModelContext; contextTokens: number }> {
+  let contextTokens = options.contextTokens;
+  for (;;) {
+    try {
+      const context = await loadContext(model, file, { ...options, contextTokens }, onProgress);
+      return { context, contextTokens };
+    } catch (error) {
+      check();
+      const message = error instanceof Error ? error.message : '';
+      if (
+        error instanceof LocalModelInterrupted ||
+        contextTokens <= model.contextTokens ||
+        !NATIVE_CONTEXT_ALLOCATION_FAILURE.test(message)
+      ) {
+        throw error;
+      }
+      contextTokens = Math.max(model.contextTokens, Math.floor(contextTokens / 2));
+      onProgress(0);
+    }
+  }
 }

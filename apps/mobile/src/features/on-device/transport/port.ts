@@ -79,7 +79,7 @@ export interface LocalAgentPort {
    * change. `refresh` re-checks the workspace in the background; a change notifies `subscribe`.
    * Ports without skills omit it.
    */
-  commands?(workspaceId: string, refresh?: boolean): readonly LocalSkillCommand[];
+  commands?(workspaceId: string | null, refresh?: boolean): readonly LocalSkillCommand[];
   git: LocalGitPort;
   workspaceAdmin: LocalWorkspaceAdminPort;
   files: LocalFilesPort;

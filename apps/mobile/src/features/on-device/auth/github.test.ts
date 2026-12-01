@@ -287,3 +287,355 @@ describe('authorization cancellation and timeouts', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 });
+
+describe('backgrounding and transient fetch failures during device sign-in', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  test('pauses polling while backgrounded and polls immediately on return once interval elapsed', async () => {
+    jest.useFakeTimers();
+    let now = 1000;
+    let waitStartedResolve: (() => void) | undefined;
+    const waitStarted = new Promise<void>((resolve) => {
+      waitStartedResolve = resolve;
+    });
+    const clock: AuthorizationClock = {
+      now: () => now,
+      wait: (milliseconds, signal) => {
+        waitStartedResolve?.();
+        return authorizationClock.wait(milliseconds, signal).then(() => {
+          now += milliseconds;
+        });
+      },
+    };
+    const responses: unknown[] = [device, token, identity];
+    const request = jest.fn<ReturnType<GitHubRequest>, Parameters<GitHubRequest>>(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => responses.shift(),
+    }));
+    const store = jest.fn(async () => account.credentialRef);
+    const strategy = new GitHubAuthStrategy({
+      clientId: 'public-client-id',
+      credentials: { store, remove: jest.fn(async () => undefined) },
+      request,
+      clock,
+    });
+    const present = jest.fn(async () => undefined);
+    const signIn = strategy.signIn(present);
+
+    await waitStarted;
+    expect(present).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(1);
+
+    // User switches to Safari before the first poll fires.
+    strategy.pauseSignIn();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(jest.getTimerCount()).toBe(0);
+
+    // 25 seconds pass while the user approves in Safari; no background polls run.
+    now += 25_000;
+    await jest.advanceTimersByTimeAsync(25_000);
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // Returning to the app polls right away without waiting another 5s interval.
+    strategy.resumeSignIn();
+    await expect(signIn).resolves.toEqual(account);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(store).toHaveBeenCalledTimes(1);
+  });
+
+  test('recovers when switching apps aborts an in-flight poll and the first post-resume fetch fails', async () => {
+    const h = harness([]);
+    let pollAbort: (() => void) | undefined;
+    let pollStartedResolve: (() => void) | undefined;
+    const pollStarted = new Promise<void>((resolve) => {
+      pollStartedResolve = resolve;
+    });
+    let attempt = 0;
+    h.request.mockImplementation((url, init) => {
+      attempt += 1;
+      if (attempt === 1) {
+        expect(url).toBe('https://github.com/login/device/code');
+        return Promise.resolve({ ok: true, status: 200, json: async () => device });
+      }
+      if (attempt === 2) {
+        return new Promise((_resolve, reject) => {
+          pollAbort = () => reject(new Error('fetch failed: The network connection was lost.'));
+          init.signal?.addEventListener('abort', () => pollAbort?.(), { once: true });
+          pollStartedResolve?.();
+        });
+      }
+      if (attempt === 3) {
+        return Promise.reject(new Error('fetch failed: Software caused connection abort'));
+      }
+      if (attempt === 4) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => token });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => identity });
+    });
+
+    const signIn = h.strategy.signIn(h.present);
+    await pollStarted;
+
+    // Switching out aborts the in-flight poll without failing sign-in.
+    h.strategy.pauseSignIn();
+    h.advance(20_000);
+    h.strategy.resumeSignIn();
+
+    await expect(signIn).resolves.toEqual(account);
+    expect(h.waits).toEqual([5000, 1000]);
+    expect(h.store).toHaveBeenCalledTimes(1);
+  });
+
+  test('respects the remaining server poll interval after a brief background round-trip', async () => {
+    const h = harness([]);
+    let pollStartedResolve: (() => void) | undefined;
+    const pollStarted = new Promise<void>((resolve) => {
+      pollStartedResolve = resolve;
+    });
+    let attempt = 0;
+    h.request.mockImplementation((_url, init) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => device });
+      }
+      if (attempt === 2) {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('fetch failed: The operation was aborted.')),
+            { once: true },
+          );
+          pollStartedResolve?.();
+        });
+      }
+      if (attempt === 3) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => token });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => identity });
+    });
+
+    const signIn = h.strategy.signIn(h.present);
+    await pollStarted;
+    h.strategy.pauseSignIn();
+    h.advance(1000);
+    h.strategy.resumeSignIn();
+
+    await expect(signIn).resolves.toEqual(account);
+    expect(h.waits).toEqual([5000, 4000]);
+  });
+
+  test('retries transient fetch and timeout errors during polling without dropping the device code', async () => {
+    jest.useFakeTimers();
+    const h = harness([]);
+    let attempt = 0;
+    h.request.mockImplementation((_url, init) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => device });
+      }
+      if (attempt === 2) {
+        return Promise.reject(new Error('fetch failed: Network connection lost'));
+      }
+      if (attempt === 3) {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('fetch failed: The operation was aborted.')),
+            { once: true },
+          );
+        });
+      }
+      if (attempt === 4) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => token });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => identity });
+    });
+
+    const signIn = h.strategy.signIn(h.present);
+    await jest.advanceTimersByTimeAsync(30_000);
+    await expect(signIn).resolves.toEqual(account);
+    expect(h.waits).toEqual([5000, 1000, 2000]);
+  });
+
+  test('recovers from pause and transient fetch errors while fetching the GitHub user after token exchange', async () => {
+    const h = harness([]);
+    let userStartedResolve: (() => void) | undefined;
+    const userStarted = new Promise<void>((resolve) => {
+      userStartedResolve = resolve;
+    });
+    let attempt = 0;
+    h.request.mockImplementation((_url, init) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => device });
+      }
+      if (attempt === 2) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => token });
+      }
+      if (attempt === 3) {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('fetch failed: The operation was aborted.')),
+            { once: true },
+          );
+          userStartedResolve?.();
+        });
+      }
+      if (attempt === 4) {
+        return Promise.reject(new Error('fetch failed: The network connection was lost.'));
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => identity });
+    });
+
+    const signIn = h.strategy.signIn(h.present);
+    await userStarted;
+    h.strategy.pauseSignIn();
+    h.strategy.resumeSignIn();
+    await expect(signIn).resolves.toEqual(account);
+    expect(h.waits).toEqual([5000, 1000]);
+    expect(h.store).toHaveBeenCalledTimes(1);
+  });
+
+  test('fails with a friendly network error when the initial device request or user retries fail', async () => {
+    const initial = harness([]);
+    initial.request.mockRejectedValue(new Error('fetch failed: Offline'));
+    await expect(initial.strategy.signIn(initial.present)).rejects.toMatchObject({
+      code: 'network',
+      message: 'Could not reach GitHub. Check your connection and retry.',
+    });
+
+    const userFail = harness([]);
+    let attempt = 0;
+    userFail.request.mockImplementation(() => {
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => device });
+      }
+      if (attempt === 2) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => token });
+      }
+      return Promise.reject(new Error('fetch failed: Offline'));
+    });
+    await expect(userFail.strategy.signIn(userFail.present)).rejects.toMatchObject({
+      code: 'network',
+      message: 'Could not reach GitHub. Check your connection and retry.',
+    });
+    expect(userFail.waits).toEqual([5000, 1000, 2000, 4000]);
+    expect(userFail.store).not.toHaveBeenCalled();
+  });
+
+  test('cancels cleanly and detects expiration while paused', async () => {
+    const cancelled = harness([device]);
+    let cancelPresented!: () => void;
+    const cancelReady = new Promise<void>((resolve) => {
+      cancelPresented = resolve;
+    });
+    cancelled.present.mockImplementation(async () => {
+      cancelled.strategy.pauseSignIn();
+      cancelPresented();
+    });
+    const pendingCancel = cancelled.strategy.signIn(cancelled.present);
+    await cancelReady;
+    cancelled.strategy.cancelSignIn();
+    await expect(pendingCancel).rejects.toMatchObject({ code: 'cancelled' });
+    expect(cancelled.request).toHaveBeenCalledTimes(1);
+
+    const expired = harness([device]);
+    let expirePresented!: () => void;
+    const expireReady = new Promise<void>((resolve) => {
+      expirePresented = resolve;
+    });
+    expired.present.mockImplementation(async () => {
+      expired.strategy.pauseSignIn();
+      expirePresented();
+    });
+    const pendingExpire = expired.strategy.signIn(expired.present);
+    await expireReady;
+    expired.advance(900_000);
+    expired.strategy.resumeSignIn();
+    await expect(pendingExpire).rejects.toMatchObject({ code: 'expired' });
+    expect(expired.request).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not mask HTTP or invalid JSON errors as pause interruptions when backgrounded concurrently', async () => {
+    const httpError = harness([]);
+    let attempt = 0;
+    httpError.request.mockImplementation(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { ok: true, status: 200, json: async () => device };
+      }
+      httpError.strategy.pauseSignIn();
+      return { ok: false, status: 401, json: async () => ({}) };
+    });
+    await expect(httpError.strategy.signIn(httpError.present)).rejects.toMatchObject({
+      code: 'http',
+      message: 'GitHub request failed (HTTP 401).',
+    });
+    expect(httpError.request).toHaveBeenCalledTimes(2);
+
+    const badJson = harness([]);
+    let badAttempt = 0;
+    badJson.request.mockImplementation(async () => {
+      badAttempt += 1;
+      if (badAttempt === 1) {
+        return { ok: true, status: 200, json: async () => device };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => {
+          badJson.strategy.pauseSignIn();
+          throw new SyntaxError('invalid json');
+        },
+      };
+    });
+    await expect(badJson.strategy.signIn(badJson.present)).rejects.toMatchObject({
+      code: 'invalid_response',
+      message: 'GitHub did not return valid JSON.',
+    });
+    expect(badJson.request).toHaveBeenCalledTimes(2);
+  });
+
+  test('waits until resumed before writing the credential to Keychain if paused as /user completes', async () => {
+    const h = harness([]);
+    let userResponded!: () => void;
+    const userDone = new Promise<void>((resolve) => {
+      userResponded = resolve;
+    });
+    let attempt = 0;
+    h.request.mockImplementation(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { ok: true, status: 200, json: async () => device };
+      }
+      if (attempt === 2) {
+        return { ok: true, status: 200, json: async () => token };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => {
+          h.strategy.pauseSignIn();
+          userResponded();
+          return identity;
+        },
+      };
+    });
+
+    const signIn = h.strategy.signIn(h.present);
+    await userDone;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.store).not.toHaveBeenCalled();
+
+    h.strategy.resumeSignIn();
+    await expect(signIn).resolves.toEqual(account);
+    expect(h.store).toHaveBeenCalledTimes(1);
+  });
+});

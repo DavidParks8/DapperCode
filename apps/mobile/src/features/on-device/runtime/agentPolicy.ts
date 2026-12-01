@@ -90,12 +90,7 @@ export async function settleLocalRunError(
   settle: (status: LocalThread['status'], message: string | null) => Promise<LocalThread>,
 ): Promise<LocalThread> {
   if (!started) {
-    if (run.stopped || error instanceof LocalModelInterrupted) {
-      return threads.get(run.threadId);
-    }
-    const detail = error instanceof Error ? error.message : 'The local model could not start.';
-    threads.change(run.threadId, (thread) => ({ ...thread, lastError: detail }));
-    throw error;
+    return abandonLocalRun(threads, run, error);
   }
   if (run.stopped || error instanceof LocalModelInterrupted) {
     return settle('interrupted', run.stopReason ?? 'Stopped. Completed edits are preserved.');
@@ -425,6 +420,24 @@ export class LocalStepLimit extends Error {}
 export function interruptLocalRun<T>(run: LocalAgentRun, work: Promise<T>): Promise<T> {
   work.catch(() => undefined);
   return Promise.race([work, run.interrupt]);
+}
+
+/**
+ * Settles a turn that failed or was stopped before recording the user message, preserving any
+ * explicit stop reason (such as a low-memory warning or background-time expiration).
+ */
+export function abandonLocalRun(
+  threads: LocalThreadPort,
+  run: LocalAgentRun,
+  error: unknown,
+): LocalThread {
+  if ((run.stopped || error instanceof LocalModelInterrupted) && !run.stopReason) {
+    return threads.get(run.threadId);
+  }
+  const detail =
+    run.stopReason ?? (error instanceof Error ? error.message : 'The local model could not start.');
+  threads.change(run.threadId, (thread) => ({ ...thread, lastError: detail }));
+  throw run.stopReason ? new Error(detail) : error;
 }
 
 export function localReplyToolCalls(reply: LocalModelReply): LocalToolCall[] {

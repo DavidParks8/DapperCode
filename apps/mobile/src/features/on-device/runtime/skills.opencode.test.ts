@@ -4,7 +4,7 @@ import { randomUUID } from 'expo-crypto';
 import { fetch } from 'expo/fetch';
 import { loadNativeModelContext } from '../models/engine';
 import { OnDeviceRuntime } from './runtime';
-import { LocalSkills } from './skills';
+import { BUILTIN_SKILLS, LocalSkills } from './skills';
 import { createFakeOnDeviceNative, FakeLlama, type ScriptedReply } from './testing';
 import { toolDefinitionName } from './toolDefinition';
 import type { LocalMessage, LocalThread } from './types';
@@ -14,6 +14,9 @@ jest.mock('../models/engine', () => ({ loadNativeModelContext: jest.fn() }));
 jest.mock('expo/fetch', () => ({ fetch: jest.fn() }));
 
 Object.defineProperty(globalThis, 'TextDecoder', { configurable: true, value: TextDecoder });
+
+const BUILTIN_NAMES = BUILTIN_SKILLS.map((entry) => entry.name);
+const BUILTIN_COUNT = BUILTIN_SKILLS.length;
 
 const modelId = 'qwen3-1.7b-q4-k-m';
 const skill = (name: string, fields = '', body = `${name.toUpperCase()} BODY`) =>
@@ -109,12 +112,14 @@ test('OpenCode layouts: root-level flat files and grouped SKILL.md leaves within
   expect(
     listing.skills.map((entry) => [entry.id, entry.displayName, entry.layout, entry.location]),
   ).toEqual([
+    ...BUILTIN_NAMES.map((name) => [name, name, 'directory', `builtin/${name}`]),
     ['Mixed_Case', 'Mixed_Case', 'flat', '.opencode/skills/Mixed_Case.md'],
     ['review', 'review', 'flat', '.opencode/skills/review.md'],
     ['release', 'Git Release', 'directory', '.opencode/skills/teams/release'],
     ['six', 'six', 'directory', '.opencode/skills/a/b/c/d/e/six'],
   ]);
   expect(listing.skills.map((entry) => [entry.id, entry.advertised, entry.sourceKind])).toEqual([
+    ...BUILTIN_NAMES.map((name) => [name, true, 'builtin']),
     ['Mixed_Case', true, 'project-root'],
     ['review', false, 'project-root'],
     ['release', true, 'project-root'],
@@ -139,6 +144,7 @@ test('OpenCode layouts: root-level flat files and grouped SKILL.md leaves within
     h.calls.some((entry) => /hidden|secret|node_modules|seven|inner\/SKILL/u.test(entry)),
   ).toBe(false);
   expect(h.runtime.skills.commands('ws-one')).toEqual([
+    ...BUILTIN_NAMES.map((name) => expect.objectContaining({ name })),
     { name: 'review', description: 'review' },
     { name: 'release', description: 'Ship it.' },
     { name: 'six', description: 'six description.' },
@@ -270,6 +276,7 @@ test('opencode.json(c) sources outrank project roots, project beats personal, an
   expect(
     listing.skills.map((entry) => [entry.id, entry.sourceKind, entry.sourceRoot, entry.location]),
   ).toEqual([
+    ...BUILTIN_NAMES.map((name) => [name, 'builtin', 'builtin', `builtin/${name}`]),
     ['review', 'config-path', 'shared', 'shared/review'],
     ['lint', 'config-path', 'team-skills', 'team-skills/lint.md'],
     ['plan', 'project-root', '.claude/skills', '.claude/skills/plan'],
@@ -360,16 +367,14 @@ test('HTTPS catalogs download only on request, refresh by version, and reject un
     },
   ]);
   const listing = await h.runtime.skills.list('ws-one');
-  expect(listing.skills).toMatchObject([
-    {
-      id: 'release',
-      source: 'personal',
-      sourceKind: 'catalog',
-      sourceRoot: base,
-      layout: 'flat',
-      advertised: true,
-    },
-  ]);
+  expect(listing.skills.find((entry) => entry.id === 'release')).toMatchObject({
+    id: 'release',
+    source: 'personal',
+    sourceKind: 'catalog',
+    sourceRoot: base,
+    layout: 'flat',
+    advertised: true,
+  });
   h.llama.reply(
     call('skill', { name: 'release' }),
     call('skill', { name: 'release', resource: 'references/guide.md' }),
@@ -403,12 +408,18 @@ test('HTTPS catalogs download only on request, refresh by version, and reject un
   expect(await h.runtime.skills.catalogs(null)).toMatchObject([
     { state: 'cached', skills: [{ name: 'release', version: '2' }], error: null },
   ]);
-  expect((await h.runtime.skills.list('ws-one')).skills).toMatchObject([
-    { id: 'release', layout: 'directory', description: 'Release v2.' },
-  ]);
+  expect(
+    (await h.runtime.skills.list('ws-one')).skills.find((entry) => entry.id === 'release'),
+  ).toMatchObject({
+    id: 'release',
+    layout: 'directory',
+    description: 'Release v2.',
+  });
 
   await h.runtime.skills.removePersonalCatalog(base);
-  expect((await h.runtime.skills.list('ws-one')).skills).toEqual([]);
+  expect((await h.runtime.skills.list('ws-one')).skills.map((entry) => entry.id)).toEqual(
+    BUILTIN_NAMES,
+  );
   expect([...h.documents.keys()].some((name) => name.startsWith('skillcat-'))).toBe(false);
   expect(h.runtime.preferences().skillCatalogs).toEqual([]);
   await h.runtime.dispose();
@@ -484,6 +495,7 @@ test('OpenCode skill permissions: wildcards and last match, per-agent rules, too
       entry.advertised,
     ]),
   ).toEqual([
+    ...BUILTIN_NAMES.map((name) => [name, 'allow', 'opencode.json permission.skill', true, true]),
     ['exp-a', 'ask', 'opencode.json permission.skill', true, true],
     ['exp-ab', 'allow', 'opencode.json permission.skill', true, true],
     ['internal-docs', 'allow', 'opencode.json permissions[0]', true, true],
@@ -492,6 +504,7 @@ test('OpenCode skill permissions: wildcards and last match, per-agent rules, too
     ['secret', 'deny', 'opencode.json agents.build.permissions[0]', false, false],
   ]);
   expect(h.runtime.skills.commands('ws-one').map((command) => command.name)).toEqual([
+    ...BUILTIN_NAMES,
     'exp-a',
     'exp-ab',
     'internal-docs',
@@ -540,6 +553,7 @@ test('OpenCode skill permissions: wildcards and last match, per-agent rules, too
       entry.permission.rule?.origin ?? null,
     ]),
   ).toEqual([
+    ...BUILTIN_NAMES.map((name) => [name, 'allow', 'opencode.json permission.skill']),
     ['exp-a', 'deny', 'user'],
     ['exp-ab', 'deny', 'user'],
     ['internal-docs', 'allow', 'user'],
@@ -548,6 +562,7 @@ test('OpenCode skill permissions: wildcards and last match, per-agent rules, too
     ['secret', 'allow', 'user'],
   ]);
   expect(h.runtime.skills.commands('ws-one').map((command) => command.name)).toEqual([
+    ...BUILTIN_NAMES,
     'internal-docs',
     'internal-tools',
     'secret',
@@ -571,7 +586,15 @@ test('OpenCode skill permissions: wildcards and last match, per-agent rules, too
   expect(reloaded.runtime.skills.rules()).toEqual(h.runtime.skills.rules());
   expect(
     (await reloaded.runtime.skills.list('ws-one')).skills.map((entry) => entry.permission.effect),
-  ).toEqual(['allow', 'deny', 'allow', 'allow', 'deny', 'allow']);
+  ).toEqual([
+    ...BUILTIN_NAMES.map(() => 'allow'),
+    'allow',
+    'deny',
+    'allow',
+    'allow',
+    'deny',
+    'allow',
+  ]);
   await reloaded.runtime.dispose();
 });
 
@@ -623,14 +646,18 @@ test('ask skills need the real approval flow for model loads; user-named loads c
 test('the global switch turns skills off: no catalog, tool, slash commands, or mentions', async () => {
   const h = await harness({ 'ws-one:.github/skills/review/SKILL.md': skill('review') });
   await h.runtime.skills.list('ws-one');
-  expect(h.runtime.skills.commands('ws-one')).toHaveLength(1);
+  expect(h.runtime.skills.commands('ws-one')).toHaveLength(1 + BUILTIN_COUNT);
   await h.runtime.skills.setSkillsEnabled(false);
   expect(h.runtime.skills.skillsEnabled()).toBe(false);
   expect(h.runtime.preferences().skillsEnabled).toBe(false);
   expect(h.runtime.skills.commands('ws-one')).toEqual([]);
-  expect((await h.runtime.skills.list('ws-one')).skills).toMatchObject([
-    { id: 'review', enabled: true, advertised: false },
-  ]);
+  expect(
+    (await h.runtime.skills.list('ws-one')).skills.find((entry) => entry.id === 'review'),
+  ).toMatchObject({
+    id: 'review',
+    enabled: true,
+    advertised: false,
+  });
   h.llama.reply(call('skill', { name: 'review' }), { content: 'Off.' });
   const off = await h.runtime.loop.send(h.thread.id, '/review and @review', 'off');
   expect(h.prompt(0)).not.toContain('Skills (');
@@ -642,7 +669,7 @@ test('the global switch turns skills off: no catalog, tool, slash commands, or m
   expect(reloaded.runtime.skills.skillsEnabled()).toBe(false);
   await reloaded.runtime.dispose();
   await h.runtime.skills.setSkillsEnabled(true);
-  expect(h.runtime.skills.commands('ws-one')).toHaveLength(1);
+  expect(h.runtime.skills.commands('ws-one')).toHaveLength(1 + BUILTIN_COUNT);
   await h.runtime.dispose();
 });
 

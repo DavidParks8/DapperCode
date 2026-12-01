@@ -32,8 +32,17 @@ export const EFFECT_ICON = {
 const PREFERENCE_SLICES: readonly OnDeviceRuntimeSlice[] = ['preferences'];
 const WORKSPACE_SLICES: readonly OnDeviceRuntimeSlice[] = ['workspaces'];
 
+export function skillIcon(skill: Pick<LocalSkill, 'source'>) {
+  if (skill.source === 'builtin') {
+    return 'sparkles-outline' as const;
+  }
+  return skill.source === 'personal' ? ('person-outline' as const) : ('folder-outline' as const);
+}
+
 export function skillSourceLine(skill: LocalSkill): string {
   switch (skill.sourceKind) {
+    case 'builtin':
+      return 'Built-in · every workspace';
     case 'personal':
       return 'Personal · every workspace';
     case 'catalog':

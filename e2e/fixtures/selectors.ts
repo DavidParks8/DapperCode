@@ -60,17 +60,40 @@ export const nativeOnDeviceSelectors = {
   skillsPage: 'settings-local-skills-screen',
   skillRow: (name: string) => `settings-local-skill-row-${name}`,
   skillPermission: (id: string) => `settings-local-skill-permission-${id}`,
+  skillInfoPermission: 'settings-local-skill-permission',
+  skillPermissionOption: (label: 'Allow' | 'Ask' | 'Deny' | 'Follow rules') => ({
+    predicate: `type == "XCUIElementTypeButton" AND label == ${JSON.stringify(label)}`,
+  }),
   useSkills: { predicate: 'type == "XCUIElementTypeSwitch" AND label == "Use skills"' },
   skillRules: {
     predicate: 'type == "XCUIElementTypeButton" AND label BEGINSWITH "Permission rules"',
   },
   skillRulesPage: 'settings-local-skills-rules-screen',
+  skillRuleRow: 'settings-local-skill-rule',
   skillRulePattern: 'settings-local-skill-rule-pattern',
+  skillRuleEffect: (label: 'Allow' | 'Ask' | 'Deny') => ({
+    predicate: `type == "XCUIElementTypeButton" AND (label == ${JSON.stringify(label)} OR label == ${JSON.stringify(`${label}, Active`)})`,
+  }),
   skillRuleAdd: 'settings-local-skill-rule-add',
+  skillRuleDelete: (index: number, pattern: string) => `Delete rule ${String(index)}, ${pattern}`,
   skillCatalogs: { predicate: 'type == "XCUIElementTypeButton" AND label == "Catalogs"' },
   skillCatalogsPage: 'settings-local-skills-catalogs-screen',
+  skillCatalogRow: 'settings-local-skill-catalog',
   skillCatalogUrl: 'settings-local-skill-catalog-url',
   skillCatalogAdd: 'settings-local-skill-catalog-add',
+  skillCatalogDownload: (url: string) => `Download ${url}`,
+  skillCatalogUpdate: (url: string) => `Update ${url}`,
+  skillCatalogRemove: (url: string) => `Remove ${url}`,
+  skillCatalogResult: 'settings-local-skill-catalog-result',
+  skillCatalogError: 'settings-local-skill-catalog-error',
+  removeCatalogDialog: {
+    predicate: 'type == "XCUIElementTypeAlert" AND label == "Remove catalog?"',
+  },
+  removePersonalSkillDialog: (name: string) => ({
+    predicate: `type == "XCUIElementTypeAlert" AND label == ${JSON.stringify(`Remove ${name}?`)}`,
+  }),
+  alertCancel: { predicate: 'type == "XCUIElementTypeButton" AND label == "Cancel"' },
+  alertRemove: { predicate: 'type == "XCUIElementTypeButton" AND label == "Remove"' },
   skillDetails: (name: string) => `settings-local-skill-details-${name}`,
   skillRemove: (name: string) => `settings-local-skill-remove-${name}`,
   skillDiagnostic: 'settings-local-skill-diagnostic',
@@ -79,6 +102,10 @@ export const nativeOnDeviceSelectors = {
   skillAdd: 'settings-local-skill-add',
   skillAddPage: 'settings-local-skill-add-screen',
   skillImport: (name: string) => `settings-local-skill-import-${name}`,
+  skillBrowseFolder: (name: string) => ({
+    predicate: `type == "XCUIElementTypeButton" AND label == ${JSON.stringify(name)}`,
+  }),
+  skillBrowseAdd: 'settings-local-skill-browse-add',
   skillAdded: 'settings-local-skill-added',
   skillAddSkipped: 'settings-local-skill-add-skipped',
   workspace: { predicate: 'label BEGINSWITH "Workspace, "' },
@@ -97,6 +124,30 @@ export const nativeOnDeviceSelectors = {
   activityError: 'activity-error-surface',
   approvalAllow: 'Allow',
   approvalDeny: 'Deny',
+  approvalDetails: 'Approval request details',
+  clarificationSheet: { predicate: 'label == "Clarification needed"' },
+  clarificationOption: (label: string) => ({
+    predicate: `label == ${JSON.stringify(label)}`,
+  }),
+  clarificationInput: (label: string) => ({
+    predicate: `(type == "XCUIElementTypeTextView" OR type == "XCUIElementTypeTextField") AND label == ${JSON.stringify(label)}`,
+  }),
+  clarificationStop: 'Stop request',
+  clarificationCancel: 'Cancel request',
+  clarificationDecline: 'Decline request',
+  clarificationSubmit: 'Submit answers',
+  executionCardHeader: {
+    predicate: 'type == "XCUIElementTypeButton" AND label BEGINSWITH "Execution, "',
+  },
+  subAgentOpen: {
+    predicate: 'type == "XCUIElementTypeButton" AND label == "Open agent chat"',
+  },
+  subAgentBack: {
+    predicate: 'type == "XCUIElementTypeButton" AND label == "Back from sub-agent transcript"',
+  },
+  slashSuggestion: (name: string, hint?: string) => ({
+    predicate: `label BEGINSWITH ${JSON.stringify(hint ? `/${name} ${hint}` : `/${name}`)}`,
+  }),
   gitPushFailed: {
     predicate: 'type == "XCUIElementTypeButton" AND label == "Failed Git push"',
   },
@@ -276,6 +327,12 @@ export const selectors = {
   toolPatchName: (root: Page | Locator): Locator => root.getByTestId('tool-patch-name'),
   toolPatchPath: (root: Page | Locator): Locator => root.getByTestId('tool-patch-path'),
   toolPatchStats: (root: Page | Locator): Locator => root.getByTestId('tool-patch-stats'),
+  reasoningCard: (root: Page | Locator): Locator => root.getByTestId('reasoning-card'),
+  reasoningPreviewViewport: (root: Page | Locator): Locator =>
+    root.getByTestId('reasoning-preview-viewport'),
+  reasoningPreviewText: (root: Page | Locator): Locator =>
+    root.getByTestId('reasoning-preview-text'),
+  reasoningDetail: (root: Page | Locator): Locator => root.getByTestId('reasoning-detail'),
 
   composer: (page: Page): Locator => page.getByTestId('chat-composer'),
   phoneCallDock: (page: Page): Locator => page.getByTestId('phone-call-dock'),

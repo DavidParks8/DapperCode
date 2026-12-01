@@ -1,4 +1,6 @@
+import { getMessageText } from '@bridge/messages';
 import type { Chat } from '@bridge/types/types';
+import { normalizeChatMessageMatchContent } from '../helpers/helpers';
 import { resolveEquivalentChat } from '../state/chatState';
 
 type AcceptedTurnStateArgs = {
@@ -91,4 +93,46 @@ export function resolveAcceptedTurnChat(
   return args.mergeChatWithPendingOptimisticMessages(
     currentChat ? resolveEquivalentChat(currentChat, args.result.chat) : args.result.chat,
   );
+}
+
+/**
+ * Reverts an unaccepted optimistic user message and the synthetic `running` state applied when
+ * sending on an existing chat, without clobbering a real active turn if one attached.
+ */
+export function revertOptimisticSentChat(
+  prev: Chat,
+  messageId: string,
+  previous: {
+    status: Chat['status'] | null;
+    lastError: string | undefined;
+    preview: string | null;
+  },
+): Chat {
+  const nextMessages = prev.messages.filter((message) => message.id !== messageId);
+  if (nextMessages.length === prev.messages.length) {
+    return prev;
+  }
+  const latestMessage = nextMessages.at(-1);
+  const fallbackPreview =
+    normalizeChatMessageMatchContent(latestMessage ? getMessageText(latestMessage) : '').slice(
+      0,
+      120,
+    ) || '';
+  const restoredStatus =
+    prev.status === 'running' &&
+    !prev.activeTurnId &&
+    previous.status !== null &&
+    previous.status !== 'running'
+      ? previous.status
+      : null;
+  return {
+    ...prev,
+    status: restoredStatus ?? prev.status,
+    ...(restoredStatus !== null && previous.lastError !== undefined
+      ? { lastError: previous.lastError }
+      : {}),
+    lastMessagePreview:
+      previous.preview ?? (fallbackPreview.length > 0 ? fallbackPreview : prev.lastMessagePreview),
+    messages: nextMessages,
+  };
 }
