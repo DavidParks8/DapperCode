@@ -327,6 +327,17 @@ It disables automatic alert acceptance so cancellation is actually exercised. Th
 only its tracked loopback Git-server PID, resumes it in `finally`, and verifies a real retry.
 Run it with the same E2E runner and a new evidence path.
 
+`native-agent-capabilities.mjs` reuses the `native-product.mjs` bootstrap (`afterModelSheet`,
+supporting `singleModelFamily: true`) to drive Agent Skills settings and an owned loopback HTTPS
+catalog fixture (`skill-catalog-server.mjs`, verifying zero requests before Download plus non-HTTPS,
+HTTP 500, and unsafe-path failures), slash/mention/ask/fork skills and nested `AGENTS.md` discovery
+in chat, the `ask_user` Clarification sheet (44pt WDA touch targets, Decline/Cancel/Stop-while-pending,
+and Submit), durable `todo_write`/`todo_read` tasks and the Execution card across cold relaunch,
+`task` delegation with read-only `SubAgentDetailView` and Stop interruption, coordinated
+`apply_patch` + Prettier + `code_diagnostics` (including invalid-hunk recovery), and offloaded
+`toolartifact-*` retrieval and cold-relaunch persistence. Run it with the same E2E runner and a new
+evidence path.
+
 Tool-result expansion/collapse uses one physical tap at the measured header center per toggle.
 The fixture's read-only shell journal records expansion state, distinguishing native hit routing
 from application-state and rendering failures without a second, failure-hiding tap.

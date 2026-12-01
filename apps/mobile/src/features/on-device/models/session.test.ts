@@ -16,7 +16,7 @@ import {
   LocalModelSession,
   type LocalModelSessionSnapshot,
 } from './session';
-import { summaryCharacters } from './summary';
+import { rollingSummary, summaryCharacters } from './summary';
 
 const small = localModelDefinition('qwen3-0.6b-q4-0');
 const medium = localModelDefinition('qwen3-1.7b-q4-k-m');
@@ -1346,6 +1346,7 @@ test.each([
   { ...reply, content: '', name: 'empty' },
   { ...reply, content: 'partial summary', truncated: true, name: 'truncated' },
   { ...reply, content: 'partial summary', stopped_limit: 1, name: 'limited' },
+  { ...reply, content: 'partial summary', context_full: true, name: 'context-full' },
 ])(
   'a $name summary falls back to elision without publishing memory, and is not retried',
   async (invalid) => {
@@ -1371,6 +1372,22 @@ test.each([
     expect(h.initial.completion).toHaveBeenCalledTimes(1);
   },
 );
+
+test.each([
+  { ...reply, content: 'partial summary', interrupted: true, name: 'interrupted' },
+  { ...reply, content: 'partial summary', context_full: true, name: 'context-full' },
+])('rollingSummary rejects $name replies even with non-empty content', async (invalid) => {
+  await expect(
+    rollingSummary(
+      messages,
+      null,
+      8192,
+      512,
+      async () => ({ prompt: formatted, tokens: 100 }),
+      async () => invalid,
+    ),
+  ).rejects.toThrow('valid rolling summary');
+});
 
 test('a summary round whose native decode fails is evaluated again before memory is committed', async () => {
   const h = await summaryHarness();

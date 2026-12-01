@@ -101,7 +101,8 @@ export class LocalSkills {
   private readonly projects = new Map<string, { token: string; value: Promise<ProjectSkills> }>();
   private readonly latest = new Map<string, LocalSkillCatalog>();
   private readonly commandLists = new Map<string, readonly LocalSkillCommand[]>();
-  private readonly refreshing = new Set<string>();
+  private readonly refreshing = new Map<string, Promise<unknown>>();
+  private readonly generations = new Map<string, number>();
   private readonly remote = new Map<string, Promise<RemoteCatalog>>();
   private readonly catalogErrors = new Map<string, string>();
   private personal: Promise<PartialCatalog> | null = null;
@@ -184,6 +185,8 @@ export class LocalSkills {
   }
 
   async catalog(workspace: string): Promise<LocalSkillCatalog> {
+    const generation = (this.generations.get(workspace) ?? 0) + 1;
+    this.generations.set(workspace, generation);
     const project = await this.project(workspace);
     this.personal ??= personalCatalog(this.native);
     const seen = new Set<string>();
@@ -216,8 +219,10 @@ export class LocalSkills {
       diagnostics: [...problems, ...merged.diagnostics],
       config: project.config,
     };
-    this.latest.set(workspace, catalog);
-    this.publishCommands(workspace, catalog);
+    if (this.generations.get(workspace) === generation) {
+      this.latest.set(workspace, catalog);
+      this.publishCommands(workspace, catalog);
+    }
     return catalog;
   }
 
@@ -247,10 +252,13 @@ export class LocalSkills {
   commands(workspace: string, refresh = false): readonly LocalSkillCommand[] {
     const cached = this.commandLists.get(workspace);
     if (refresh || (!cached && !this.refreshing.has(workspace))) {
-      this.refreshing.add(workspace);
-      void this.catalog(workspace)
-        .catch(() => undefined)
-        .finally(() => this.refreshing.delete(workspace));
+      const task = this.catalog(workspace).catch(() => undefined);
+      this.refreshing.set(workspace, task);
+      void task.finally(() => {
+        if (this.refreshing.get(workspace) === task) {
+          this.refreshing.delete(workspace);
+        }
+      });
     }
     return cached ?? NO_COMMANDS;
   }
