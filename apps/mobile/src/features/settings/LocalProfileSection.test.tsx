@@ -91,12 +91,17 @@ test('the Skills row counts enabled skills in the new-chat workspace and opens t
   expect(await screen.findByLabelText('Skills, 3 enabled')).toBeTruthy();
 });
 
-test('the Skills row says None without workspaces or skills', async () => {
+test('the Skills row lists device skills even without workspaces and updates when a workspace arrives', async () => {
   const runtime = new FakeSettingsRuntime();
+  runtime.skillListing = {
+    skills: [skillEntry('create-skill', true)],
+    diagnostics: [],
+  };
   await renderSection(runtime);
-  expect(screen.getByLabelText('Skills, None')).toBeTruthy();
-  expect(runtime.skills.list).not.toHaveBeenCalled();
+  expect(await screen.findByLabelText('Skills, 1 enabled')).toBeTruthy();
+  expect(runtime.skills.list).toHaveBeenCalledWith(null);
 
+  runtime.skillListing = { skills: [], diagnostics: [] };
   await act(() => {
     runtime.workspaceList = [{ id: 'ws-one', name: 'App', isRepository: true }];
     runtime.emit('workspaces');

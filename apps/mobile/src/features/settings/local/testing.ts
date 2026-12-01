@@ -127,7 +127,7 @@ export class FakeSettingsRuntime {
   workspaces = () => this.workspaceList;
   skillListing: LocalSkillListing = { skills: [], diagnostics: [] };
   readonly skills = {
-    list: jest.fn(async (workspaceId: string) => {
+    list: jest.fn(async (workspaceId: string | null) => {
       void workspaceId;
       return this.skillListing;
     }),

@@ -24,6 +24,7 @@ import {
   SettingsCardText,
   SettingsDetailRow,
   SettingsInlineActions,
+  SettingsTextFieldRow,
 } from './localSettingsUi';
 import { SettingsSubpage } from './SettingsSubpage';
 
@@ -31,8 +32,26 @@ const FOLDER_ENTRIES = 500;
 
 /** The last add attempt, shown beside the row or folder it came from. */
 type ImportOutcome = { directory: string } & ({ value: LocalSkillImport } | { error: string });
+type CreateOutcome = { name: string; created: boolean } | { error: string };
 
-function outcomeAnnouncement(outcome: ImportOutcome | null): string | null {
+const SKILL_TEMPLATE = `---
+name: my-skill
+description: Describe what this skill does and when to use it.
+---
+
+# My Skill
+
+Write clear, concise instructions here.`;
+
+function outcomeAnnouncement(
+  outcome: ImportOutcome | null,
+  created: CreateOutcome | null,
+): string | null {
+  if (created) {
+    return 'error' in created
+      ? created.error
+      : `${created.created ? 'Created' : 'Updated'} personal skill ${created.name}.`;
+  }
   if (!outcome) {
     return null;
   }
@@ -44,8 +63,9 @@ function outcomeAnnouncement(outcome: ImportOutcome | null): string | null {
 }
 
 /**
- * Adds a personal skill from a workspace folder that contains SKILL.md: one tap for the
- * workspace's discovered project skills, or browse to any folder (such as a cloned skills repo).
+ * Adds a personal skill either directly on this iPhone (works without a workspace) or by copying
+ * a workspace folder that contains SKILL.md (one tap for discovered project skills, or browse to
+ * any folder such as a cloned skills repo).
  */
 export function LocalSkillImportScreen() {
   const router = useRouter();
@@ -55,7 +75,11 @@ export function LocalSkillImportScreen() {
   const { listing, error, reload } = useSkillListing(workspaceId);
   const [importing, setImporting] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<ImportOutcome | null>(null);
-  useAccessibilityAnnouncement(outcomeAnnouncement(outcome));
+  const [skillName, setSkillName] = useState('');
+  const [skillContent, setSkillContent] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [createOutcome, setCreateOutcome] = useState<CreateOutcome | null>(null);
+  useAccessibilityAnnouncement(outcomeAnnouncement(outcome, createOutcome));
   // Only directory skills from workspace folders can be copied (not flat files or catalog copies).
   const candidates =
     listing?.skills.filter(
@@ -67,6 +91,7 @@ export function LocalSkillImportScreen() {
   const add = (workspace: string, directory: string) => {
     setImporting(directory);
     setOutcome(null);
+    setCreateOutcome(null);
     runtime.skills
       .importPersonal(workspace, directory)
       .then((value) => {
@@ -79,6 +104,29 @@ export function LocalSkillImportScreen() {
       .finally(() => setImporting(null));
   };
 
+  const saveDirect = () => {
+    const submittedName = skillName;
+    const submittedContent = skillContent;
+    const trimmed = submittedName.trim();
+    setSaving(true);
+    setCreateOutcome(null);
+    setOutcome(null);
+    runtime.skills
+      .savePersonal(trimmed, submittedContent)
+      .then((saved) => {
+        void feedback.success();
+        setSkillName((current) => (current === submittedName ? '' : current));
+        setSkillContent((current) => (current === submittedContent ? '' : current));
+        setCreateOutcome({ name: saved.name, created: saved.created });
+      })
+      .catch((reason: unknown) =>
+        setCreateOutcome({
+          error: failureMessage(reason, 'The personal skill could not be saved.'),
+        }),
+      )
+      .finally(() => setSaving(false));
+  };
+
   return (
     <SettingsSubpage
       title="Add personal skill"
@@ -86,8 +134,67 @@ export function LocalSkillImportScreen() {
       backTitle={LOCAL_SKILLS_TITLE}
       testID="settings-local-skill-add-screen"
     >
+      <SettingsGroup
+        title="Create on this iPhone"
+        footer="Personal skills are stored on this iPhone and work without a workspace. Built-in skills can’t be edited or overwritten."
+      >
+        <SettingsTextFieldRow
+          label="Name"
+          value={skillName}
+          editable={!saving}
+          onChangeText={(value) => {
+            setSkillName(value);
+            setCreateOutcome(null);
+          }}
+          placeholder="my-skill"
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="next"
+          testID="settings-local-skill-create-name"
+        />
+        <SettingsTextFieldRow
+          label="SKILL.md"
+          value={skillContent}
+          editable={!saving}
+          onChangeText={(value) => {
+            setSkillContent(value);
+            setCreateOutcome(null);
+          }}
+          placeholder={SKILL_TEMPLATE}
+          autoCapitalize="none"
+          autoCorrect={false}
+          multiline
+          testID="settings-local-skill-create-content"
+        />
+        <SettingsButtonRow
+          label="Save personal skill"
+          disabled={!skillName.trim() || !skillContent.trim() || importing !== null}
+          busy={saving}
+          testID="settings-local-skill-create-save"
+          onPress={saveDirect}
+        />
+        {createOutcome && 'error' in createOutcome ? (
+          <SettingsDetailRow
+            icon="alert-circle-outline"
+            title="Not saved"
+            status={createOutcome.error}
+            statusTone="error"
+            testID="settings-local-skill-create-error"
+          />
+        ) : createOutcome ? (
+          <SettingsDetailRow
+            icon="checkmark-circle-outline"
+            title={`${createOutcome.created ? 'Created' : 'Updated'} ${createOutcome.name}`}
+            status="Personal skills work in every workspace, even without a workspace."
+            testID="settings-local-skill-created"
+          />
+        ) : null}
+      </SettingsGroup>
       {workspaceId === null ? (
-        <SettingsGroup footer="Clone a skills repository or create a workspace from a chat’s workspace picker, then add its skills here.">
+        <SettingsGroup
+          title="Import from a workspace"
+          footer="Clone a skills repository or create a workspace from a chat’s workspace picker to import folder skills too."
+        >
           <SettingsRow label="No workspaces yet" />
         </SettingsGroup>
       ) : (
@@ -133,7 +240,7 @@ export function LocalSkillImportScreen() {
                         accessibilityLabel: `Add ${skill.name}`,
                         icon: 'add-circle-outline',
                         busy: importing === skill.location,
-                        disabled: importing !== null,
+                        disabled: importing !== null || saving,
                         testID: `settings-local-skill-import-${skill.name}`,
                         onPress: () => add(workspaceId, skill.location),
                       },
@@ -148,6 +255,7 @@ export function LocalSkillImportScreen() {
             key={workspaceId}
             workspaceId={workspaceId}
             importing={importing}
+            busy={importing !== null || saving}
             outcome={outcome}
             onAdd={(directory) => add(workspaceId, directory)}
           />
@@ -248,11 +356,13 @@ function folderStatus(folder: FolderState | null, empty: boolean) {
 function SkillFolderBrowser({
   workspaceId,
   importing,
+  busy,
   outcome,
   onAdd,
 }: {
   workspaceId: string;
   importing: string | null;
+  busy: boolean;
   outcome: ImportOutcome | null;
   onAdd: (directory: string) => void;
 }) {
@@ -286,7 +396,7 @@ function SkillFolderBrowser({
         <SettingsButtonRow
           label={`Add ${path.split('/').at(-1) ?? path}`}
           busy={importing === path}
-          disabled={importing !== null}
+          disabled={busy}
           testID="settings-local-skill-browse-add"
           onPress={() => onAdd(path)}
         />

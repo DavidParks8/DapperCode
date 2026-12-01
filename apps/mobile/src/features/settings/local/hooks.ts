@@ -256,9 +256,9 @@ export function useSkillsQuery<T>(
 }
 
 const listSkills = (runtime: OnDeviceRuntime, workspaceId: string | null) =>
-  workspaceId === null ? null : runtime.skills.list(workspaceId);
+  runtime.skills.list(workspaceId);
 
-/** A workspace's merged skill listing, as the agent sees it. */
+/** A workspace's merged skill listing (or device-only skills when `workspaceId` is null). */
 export function useSkillListing(workspaceId: string | null): {
   listing: LocalSkillListing | null;
   error: string | null;
