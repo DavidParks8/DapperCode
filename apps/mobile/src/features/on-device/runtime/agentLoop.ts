@@ -2,7 +2,6 @@ import { randomUUID } from 'expo-crypto';
 import type { ApprovalPolicy, ChatToolKind } from '@bridge/types/types';
 import { LocalModelInterrupted } from '../models/session';
 import type { LocalModelSession } from '../models/session';
-import { recoverLocalThread } from './threadCodec';
 import { retryableLocalMessages } from './modelHistory';
 import type {
   LocalMessage,
@@ -35,14 +34,18 @@ import { IDLE_LOCAL_RUN as IDLE } from './types';
 import {
   abandonLocalRun,
   awaitStoppedRun,
+  clearLocalInterruptionNotice,
   localConversationTitle,
-  LocalStepLimit,
+  localRunFailureSettlement,
   interruptLocalRun,
+  type LocalThreadSettlement,
   runLocalRounds,
+  settledLocalThread,
 } from './agentPolicy';
 
 export { retryableLocalMessages } from './modelHistory';
 export {
+  LOCAL_STOPPED_DEFAULT_MESSAGE,
   localConversationTitle,
   REPEATED_TOOL_CALL_LIMIT,
   repeatedToolCallError,
@@ -150,6 +153,7 @@ export class LocalAgentLoop {
         activeTurnId: run.turnId,
         lastSubmissionId: submissionId,
         lastError: null,
+        ...clearLocalInterruptionNotice(current),
         updatedAt: now,
         title: current.messages.length === 0 ? localConversationTitle(input) : current.title,
         messages: [
@@ -184,6 +188,7 @@ export class LocalAgentLoop {
         status: 'running',
         activeTurnId: run.turnId,
         lastError: null,
+        ...clearLocalInterruptionNotice(current),
         updatedAt: new Date().toISOString(),
         messages: retryableLocalMessages(current) ?? current.messages,
       }));
@@ -235,7 +240,7 @@ export class LocalAgentLoop {
     this.publish(run, 'stopping');
     run.controller.abort();
     run.signalStop();
-    const children = [...this.children].map((child) => child.stop());
+    const children = [...this.children].map((child) => child.stop(run.stopReason));
     if (!this.childAgent) {
       await this.model.stop();
     }
@@ -286,24 +291,17 @@ export class LocalAgentLoop {
       await begin();
       this.checkStopped(run);
       await this.rounds(run);
-      return await this.settle(run, 'complete', null);
+      return await this.settle(run, { status: 'complete', error: null });
     } catch (error) {
       if (!started) {
         return abandonLocalRun(this.threads, run, error);
       }
-      if (run.stopped || error instanceof LocalModelInterrupted) {
-        return this.settle(
-          run,
-          'interrupted',
-          run.stopReason ?? 'Stopped. Completed edits are preserved.',
-        );
+      const outcome = localRunFailureSettlement(run, error);
+      const settled = await this.settle(run, outcome);
+      if (outcome.rethrow) {
+        throw error;
       }
-      if (error instanceof LocalStepLimit) {
-        return this.settle(run, 'interrupted', error.message);
-      }
-      const detail = error instanceof Error ? error.message : 'The local agent failed.';
-      await this.settle(run, 'failed', detail);
-      throw error;
+      return settled;
     } finally {
       if (this.active === run) {
         this.active = null;
@@ -489,19 +487,12 @@ export class LocalAgentLoop {
     }));
   }
 
-  private async settle(
-    run: Run,
-    status: LocalThread['status'],
-    error: string | null,
-  ): Promise<LocalThread> {
+  private async settle(run: Run, outcome: LocalThreadSettlement): Promise<LocalThread> {
     this.publish(run, 'persisting');
-    const thread = this.threads.change(run.threadId, (thread) => ({
-      ...recoverLocalThread(thread),
-      status,
-      activeTurnId: null,
-      lastError: error,
-      updatedAt: new Date().toISOString(),
-    }));
+    const now = new Date().toISOString();
+    const thread = this.threads.change(run.threadId, (current) =>
+      settledLocalThread(current, outcome, now),
+    );
     await this.threads.save(run.threadId);
     return thread;
   }

@@ -3,6 +3,7 @@ import type { LocalModelDefinition } from '../models/types';
 import type { ApprovalPolicy } from '@bridge/types/types';
 import { localModelDefinition } from '../models/catalog';
 import { localConversationTitle, type LocalRunSnapshot } from '../runtime/agentLoop';
+import { interruptionNoticeField, LOCAL_STOPPED_DEFAULT_MESSAGE } from '../runtime/agentPolicy';
 import { IDLE_LOCAL_RUN as IDLE, type LocalMessage, type LocalThread } from '../runtime/types';
 import { OnDeviceNativeError } from '../native/services.errors';
 import type { LocalWorkspace, LocalWorkspaceSize } from '../workspaces/types';
@@ -381,7 +382,7 @@ export class FakeAgentPort implements LocalAgentPort {
       });
       return;
     }
-    this.settle(threadId, 'interrupted', 'Stopped. Completed edits are preserved.');
+    this.settle(threadId, 'interrupted', LOCAL_STOPPED_DEFAULT_MESSAGE);
   };
 
   modelSession = () => this.modelValue;
@@ -541,21 +542,20 @@ export class FakeAgentPort implements LocalAgentPort {
   settle(threadId: string, status: LocalThread['status'], error: string | null = null): void {
     this.runValue = { ...this.runValue, phase: 'persisting', toolName: null, approval: null };
     this.emit();
-    const thread = this.change(threadId, (current) => ({
-      ...current,
+    const notice =
+      status === 'interrupted' && Boolean(error) && error !== LOCAL_STOPPED_DEFAULT_MESSAGE;
+    const thread = this.change(threadId, (c) => ({
+      ...c,
       status,
       activeTurnId: null,
       lastError: error,
+      ...interruptionNoticeField(c, notice),
     }));
-    this.runValue = IDLE;
-    this.emit();
-    const pending = this.pending;
-    this.pending = null;
-    if (status === 'failed') {
-      pending?.reject(new Error(error ?? 'failed'));
-    } else {
-      pending?.resolve(thread);
-    }
+    this.endRun((pending) =>
+      status === 'failed'
+        ? pending?.reject(new Error(error ?? 'failed'))
+        : pending?.resolve(thread),
+    );
   }
 
   put(thread: LocalThread): void {

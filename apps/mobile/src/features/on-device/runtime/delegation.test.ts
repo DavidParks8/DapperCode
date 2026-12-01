@@ -644,6 +644,26 @@ test('child failure is surfaced to parent, while a healthy sibling and resident 
   await h.close();
 });
 
+test('stopping a parent with an explicit reason forwards that reason to active children', async () => {
+  const h = await harness((messages) => {
+    if (user(messages) === 'parent private request') {
+      return tasks(['child A']);
+    }
+    return { content: 'Child never finishes' };
+  });
+  h.llama.holdCompletions = true;
+  const pending = h.start();
+  await until(() => h.llama.completionPending);
+  h.llama.finishCompletion();
+  await until(() => h.llama.executions.length === 2 && h.llama.completionPending);
+  const reason = 'iOS ended background time for this turn.';
+  await h.loop.stop(reason);
+  await pending;
+  const [child] = childEntries(h.current());
+  expect(child).toMatchObject({ status: 'interrupted', lastError: reason });
+  await h.close();
+});
+
 test('child step, fanout, admission and nesting limits return explicit failures without runaway work', async () => {
   let batch = 0;
   const h = await harness((messages) => {

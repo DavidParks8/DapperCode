@@ -4,6 +4,7 @@ import { findLocalModelDefinition, localModelDefinition, localModelName } from '
 import type { LocalModelSessionSnapshot } from '../models/session';
 import type { LocalModelDefinition } from '../models/types';
 import type { LocalRunSnapshot } from '../runtime/agentLoop';
+import { hasLocalInterruptionNotice } from '../runtime/agentPolicy';
 import type { LocalChild, LocalMessage, LocalThread } from '../runtime/types';
 import type { LocalWorkspace } from '../workspaces/types';
 import {
@@ -226,17 +227,14 @@ function seconds(iso: string): number {
   return Number.isFinite(parsed) ? parsed / 1000 : 0;
 }
 
+const WIRE_STATUSES: Partial<Record<LocalThread['status'], string>> = {
+  running: 'running',
+  complete: 'completed',
+  failed: 'failed',
+};
+
 function wireStatus(thread: LocalThread): string {
-  switch (thread.status) {
-    case 'running':
-      return 'running';
-    case 'complete':
-      return 'completed';
-    case 'failed':
-      return 'failed';
-    default:
-      return 'idle';
-  }
+  return hasLocalInterruptionNotice(thread) ? 'failed' : (WIRE_STATUSES[thread.status] ?? 'idle');
 }
 
 function preview(thread: LocalThread): string {
@@ -325,18 +323,19 @@ function contextSize(modelId: string): number | null {
 }
 
 /**
- * A failed conversation lists its last turn as failed with the runtime's message, which is how the
- * bridge reports a failed turn: reopening the chat shows why it failed and offers a retry.
+ * Lists the last turn on failed threads and interrupted threads with a specific notice so
+ * reload/reopen keeps the reason visible with a Retry action; default stops stay idle.
  */
 function failedTurn(thread: LocalThread): Pick<RawThread, 'turns'> | Record<string, never> {
-  if (thread.status !== 'failed') {
+  const interrupted = hasLocalInterruptionNotice(thread);
+  if (thread.status !== 'failed' && !interrupted) {
     return {};
   }
   return {
     turns: [
       {
         id: `submission-${thread.lastSubmissionId ?? thread.id}`,
-        status: 'failed',
+        status: interrupted ? 'interrupted' : 'failed',
         error: { message: thread.lastError ?? 'The local turn failed.' },
         items: [],
       },
