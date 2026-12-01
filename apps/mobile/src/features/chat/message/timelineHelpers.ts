@@ -62,7 +62,12 @@ export function formatCompactionLabel(content: string): string {
 
 export function summarizeReasoningPreview(details: string[]): string | null {
   const preview = details
-    .map((line) => line.trim())
+    .map((line) =>
+      line
+        .replace(/\r\n?/g, '\n')
+        .replace(/\n\s*\n+/g, '\n')
+        .trim(),
+    )
     .filter(Boolean)
     .join(' ');
   return preview || null;
