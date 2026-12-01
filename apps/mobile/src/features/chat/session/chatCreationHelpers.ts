@@ -412,7 +412,36 @@ export function handleCreateChatFailure(params: {
     });
   }
   if (params.tracker.createdChatId) {
-    params.discardOptimisticUserMessage(params.tracker.createdChatId, params.optimisticMessage.id);
+    const createdChatId = params.tracker.createdChatId;
+    params.discardOptimisticUserMessage(createdChatId, params.optimisticMessage.id);
+    if (params.selectedChatIdRef.current === createdChatId) {
+      params.setSelectedChat((prev) => {
+        if (!prev || prev.id !== createdChatId) {
+          return prev;
+        }
+        const nextMessages = prev.messages.filter(
+          (message) => message.id !== params.optimisticMessage.id,
+        );
+        const removedOptimistic = nextMessages.length !== prev.messages.length;
+        // Revert the synthetic running state `buildVisibleCreatedChat` applied when no real turn
+        // ever recorded a message on this newly created chat.
+        const nextStatus =
+          prev.status === 'running' && nextMessages.length === 0 ? 'idle' : prev.status;
+        if (!removedOptimistic && nextStatus === prev.status) {
+          return prev;
+        }
+        const settledChat: Chat = {
+          ...prev,
+          status: nextStatus,
+          ...(nextMessages.length === 0 ? { lastMessagePreview: '' } : {}),
+          messages: nextMessages,
+        };
+        if (params.selectedChatRef.current?.id === createdChatId) {
+          params.selectedChatRef.current = settledChat;
+        }
+        return settledChat;
+      });
+    }
   }
   if (!params.tracker.createdChatId) {
     clearOptimisticChatSelection({

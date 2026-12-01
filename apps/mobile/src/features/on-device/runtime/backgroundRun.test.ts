@@ -1,5 +1,5 @@
 import { randomUUID } from 'expo-crypto';
-import { loadNativeModelContext } from '../models/engine';
+import { loadNativeModelContext, type LocalModelContext } from '../models/engine';
 import type { NativeLocalRunActivityKind } from '../native/services.types';
 import { OnDeviceRuntime } from './runtime';
 import { LOCAL_RUN_EXPIRED_MESSAGE } from './runActivity';
@@ -313,5 +313,60 @@ test('a turn refused at admission after the phone locked still unloads the model
   expect(h.controls()).toMatchObject(settled);
   await h.runtime.foreground();
   expect(h.llama.resident.size).toBe(1);
+  await h.runtime.dispose();
+});
+
+test('background time expiring while loading a model settles cleanly without reporting a runtime issue', async () => {
+  const h = await harness('continued');
+  h.llama.holdLoads = true;
+  const sending = h.send('Explain the workspace');
+  await until(() => h.llama.loadPending);
+  await h.runtime.background();
+
+  h.fake.expireLocalRun();
+  await expect(sending).rejects.toThrow(LOCAL_RUN_EXPIRED_MESSAGE);
+  h.llama.finishLoad();
+  await until(() => h.activity()?.ended !== null);
+
+  expect(h.runtime.issues()).toEqual([]);
+  expect(h.llama.resident.size).toBe(0);
+  expect(h.runtime.threads.get(h.thread.id)).toMatchObject({
+    status: 'idle',
+    messages: [],
+    lastError: LOCAL_RUN_EXPIRED_MESSAGE,
+  });
+  await h.runtime.dispose();
+});
+
+test('a memory warning during post-load prompt preparation stops as interrupted rather than a model-load error', async () => {
+  const h = await harness('continued');
+  await h.runtime.selectModel(modelId, h.thread.id);
+  const [ctx] = [...h.llama.resident.keys()] as [LocalModelContext];
+  let formattingStarted = false;
+  let finishFormatting: (() => void) | null = null;
+  const originalFormat = ctx.getFormattedChat;
+  ctx.getFormattedChat = async (...args) => {
+    formattingStarted = true;
+    await new Promise<void>((resolve) => {
+      finishFormatting = resolve;
+    });
+    return originalFormat(...args);
+  };
+  const running = h.send('Summarize the repo');
+  await until(
+    () =>
+      formattingStarted &&
+      h.runtime.loop.snapshot().phase === 'preparing' &&
+      h.runtime.threads.get(h.thread.id).status === 'running',
+  );
+
+  const relieving = h.runtime.relieveMemory();
+  finishFormatting!();
+  await relieving;
+  await expect(running).resolves.toMatchObject({
+    status: 'interrupted',
+    lastError: 'Stopped. Completed edits are preserved.',
+  });
+  expect(h.runtime.issues()).toEqual([]);
   await h.runtime.dispose();
 });

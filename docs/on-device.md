@@ -622,9 +622,15 @@ prompt-state budget of hybrid/sliding-window models, and a 384 MiB reserve. When
 allows, each load doubles the context from 4,096 through 8K, 16K, 32K and higher, up to the
 pinned GGUF's native limit: **40,960** for Qwen3, **131,072** for Gemma 4 E2B, and **262,144**
 for Qwen3.5, Bonsai 2, and LFM3. There is no global 16K cap and no extrapolated RoPE scaling.
-The complete estimate, including the larger KV cache and reserve, must fit measured app headroom;
-marketed device RAM alone never enables a tier. Reloading re-measures headroom, so another load can
-choose a smaller or larger context. The loaded size is shown separately from the supported range.
+The complete estimate, including the larger KV cache, per-token compute-buffer growth (`3,072`
+bytes per token above 4,096 tokens at `n_ubatch = 256`), and reserve, must fit measured app
+headroom; marketed device RAM alone never enables a tier. Context loads pass `use_mmap: true` so
+weights (including tied embeddings on Qwen3.5) stay file-backed instead of duplicating into dirty
+anonymous RAM, and step down by half toward 4,096 tokens if native context allocation fails at a
+higher tier. If iOS still raises a memory warning while a model is loading, the pending send fails
+with an explicit low-memory message instead of a generic interruption. Reloading re-measures
+headroom, so another load can choose a smaller or larger context. The loaded size is shown
+separately from the supported range.
 This does not resize an active native context in place. The Models page credits the memory of a currently loaded model when
 judging another one ("Loading replaces the current model in memory"), because loading always
 releases the previous context first and then checks memory again. Free memory is re-measured every
