@@ -5,6 +5,8 @@ import type { LocalMessage, LocalThread, LocalToolApprovalPolicy } from './types
 import { emptyLocalAnswer } from './modelHistory';
 import { parallelLocalReads, LOCAL_FANOUT, type LocalThreadPort } from './delegation';
 import { recoverLocalThread } from './threadCodec';
+import { LocalModelInterrupted } from '../models/session';
+import { unstartedToolError } from './toolRunner';
 
 export async function runLocalRounds(
   threads: LocalThreadPort,
@@ -135,34 +137,105 @@ export function requireLocalAnswer(reply: LocalModelReply): void {
   }
 }
 
-export const LOCAL_STOPPED_BY_USER_MESSAGE = 'Stopped. Completed edits are preserved.';
+/** Default message for a stop without a specific reason (manual stop or app/memory suspension). */
+export const LOCAL_STOPPED_DEFAULT_MESSAGE = 'Stopped. Completed edits are preserved.';
 
-export function isInvoluntaryLocalInterruption(
-  thread: Pick<LocalThread, 'status' | 'lastError'>,
+/**
+ * True when a top-level interrupted thread carries an explicit stop notice (doom-loop stop,
+ * tool/output limit, background-time expiry, or crash recovery). Read-only child threads and
+ * pre-start load failures on manually stopped threads are excluded.
+ */
+export function hasLocalInterruptionNotice(
+  thread: Pick<LocalThread, 'status' | 'lastError' | 'parentThreadId' | 'interruptionNotice'>,
 ): boolean {
   return (
+    !thread.parentThreadId &&
     thread.status === 'interrupted' &&
-    Boolean(thread.lastError) &&
-    thread.lastError !== LOCAL_STOPPED_BY_USER_MESSAGE
+    thread.interruptionNotice === true &&
+    Boolean(thread.lastError)
   );
+}
+
+export function interruptionNoticeField(
+  thread: Pick<LocalThread, 'interruptionNotice' | 'parentThreadId'>,
+  active: boolean,
+): Pick<LocalThread, 'interruptionNotice'> {
+  if (active && !thread.parentThreadId) {
+    return { interruptionNotice: true };
+  }
+  return thread.interruptionNotice ? { interruptionNotice: false } : {};
+}
+
+export function clearLocalInterruptionNotice(
+  thread: Pick<LocalThread, 'interruptionNotice'>,
+): Pick<LocalThread, 'interruptionNotice'> {
+  return thread.interruptionNotice ? { interruptionNotice: false } : {};
+}
+
+export interface LocalRunFailureSettlement {
+  status: 'interrupted' | 'failed';
+  error: string;
+  unadmittedError: string;
+  interruptionNotice: boolean;
+  rethrow: boolean;
+}
+
+export function localRunFailureSettlement(
+  run: Pick<LocalAgentRun, 'stopped' | 'stopReason'>,
+  error: unknown,
+): LocalRunFailureSettlement {
+  if (run.stopped || error instanceof LocalModelInterrupted) {
+    return {
+      status: 'interrupted',
+      error: run.stopReason ?? LOCAL_STOPPED_DEFAULT_MESSAGE,
+      unadmittedError: unstartedToolError(run.stopReason),
+      interruptionNotice: Boolean(run.stopReason),
+      rethrow: false,
+    };
+  }
+  if (error instanceof LocalStepLimit) {
+    return {
+      status: 'interrupted',
+      error: error.message,
+      unadmittedError: `Not run: ${error.message}`,
+      interruptionNotice: true,
+      rethrow: false,
+    };
+  }
+  const detail = error instanceof Error ? error.message : 'The local agent failed.';
+  return {
+    status: 'failed',
+    error: detail,
+    unadmittedError: `Not run: ${detail}`,
+    interruptionNotice: false,
+    rethrow: true,
+  };
+}
+
+export interface LocalThreadSettlement {
+  status: LocalThread['status'];
+  error: string | null;
+  unadmittedError?: string;
+  interruptionNotice?: boolean;
 }
 
 export function settledLocalThread(
   thread: LocalThread,
-  status: LocalThread['status'],
-  error: string | null,
-  unadmittedError: string | undefined,
+  outcome: LocalThreadSettlement,
   now: string,
 ): LocalThread {
+  const notice = Boolean(outcome.interruptionNotice) && !thread.parentThreadId;
   return {
     ...recoverLocalThread(thread, {
-      ...(unadmittedError ? { unadmittedError } : {}),
+      ...(outcome.unadmittedError ? { unadmittedError: outcome.unadmittedError } : {}),
       settledAt: now,
+      interruptionNotice: notice,
     }),
-    status,
+    status: outcome.status,
     activeTurnId: null,
-    lastError: error,
+    lastError: outcome.error,
     updatedAt: now,
+    ...interruptionNoticeField(thread, notice),
   };
 }
 

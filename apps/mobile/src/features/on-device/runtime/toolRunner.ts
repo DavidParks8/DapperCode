@@ -18,6 +18,10 @@ export const STOPPED_BEFORE_APPROVAL =
 
 export const STOPPED_BEFORE_EXECUTION = 'Stopped before this tool call ran. It did not run.';
 
+export function unstartedToolError(stopReason?: string): string {
+  return stopReason ? `Not run: ${stopReason}` : STOPPED_BEFORE_EXECUTION;
+}
+
 export function updateLocalToolStatus(
   threads: LocalThreadPort,
   threadId: string,
@@ -66,21 +70,67 @@ function resultJson(result: unknown, limit: number | undefined): string {
     : content;
 }
 
-async function settleUnstartedInterruption(
+async function saveToolIntent(
   threads: LocalThreadPort,
-  threadId: string,
+  run: LocalAgentRun,
   messageId: string,
 ): Promise<void> {
-  const current = threads.get(threadId).messages.find((entry) => entry.id === messageId);
+  try {
+    await threads.save(run.threadId);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : 'The local tool failed.';
+    const reason =
+      run.stopped || error instanceof LocalModelInterrupted
+        ? unstartedToolError(run.stopReason)
+        : `Not run: ${detail}`;
+    updateLocalToolStatus(
+      threads,
+      run.threadId,
+      messageId,
+      'interrupted',
+      JSON.stringify({ error: reason }),
+    );
+    throw error;
+  }
+}
+
+function isToolSettled(threads: LocalThreadPort, threadId: string, messageId: string): boolean {
+  const status = threads.get(threadId).messages.find((entry) => entry.id === messageId)
+    ?.tool?.status;
+  return status !== undefined && status !== 'pending' && status !== 'running';
+}
+
+async function settleUnstartedInterruption(
+  threads: LocalThreadPort,
+  run: LocalAgentRun,
+  messageId: string,
+): Promise<void> {
+  const current = threads.get(run.threadId).messages.find((entry) => entry.id === messageId);
   if (current?.tool?.status === 'pending') {
     updateLocalToolStatus(
       threads,
-      threadId,
+      run.threadId,
       messageId,
       'interrupted',
-      JSON.stringify({ error: STOPPED_BEFORE_EXECUTION }),
+      JSON.stringify({ error: unstartedToolError(run.stopReason) }),
     );
-    await threads.save(threadId);
+    await threads.save(run.threadId);
+  }
+}
+
+async function checkBeforeDispatch(
+  threads: LocalThreadPort,
+  run: LocalAgentRun,
+  messageId: string,
+  check: () => void,
+): Promise<void> {
+  try {
+    check();
+  } catch (error) {
+    if (error instanceof LocalModelInterrupted) {
+      await settleUnstartedInterruption(threads, run, messageId);
+    }
+    throw error;
   }
 }
 
@@ -117,21 +167,21 @@ export async function performLocalTool(
       },
     ],
   }));
-  await threads.save(run.threadId);
+  await saveToolIntent(threads, run, id);
+  await checkBeforeDispatch(threads, run, id, bindings.check);
+  if (repeated) {
+    updateLocalToolStatus(
+      threads,
+      run.threadId,
+      id,
+      'failed',
+      JSON.stringify({ error: repeatedToolCallError(call.function.name) }),
+    );
+    await threads.save(run.threadId);
+    return;
+  }
   let dispatched = false;
   try {
-    bindings.check();
-    if (repeated) {
-      updateLocalToolStatus(
-        threads,
-        run.threadId,
-        id,
-        'failed',
-        JSON.stringify({ error: repeatedToolCallError(call.function.name) }),
-      );
-      await threads.save(run.threadId);
-      return;
-    }
     const args = argumentsOf(call);
     bindings.validate(call.function.name);
     const permission = bindings.permission(call.function.name, args);
@@ -149,22 +199,21 @@ export async function performLocalTool(
           error: `The user declined this request (${permission.summary}). It did not run. Do not retry it unless the user asks.`,
         }),
       );
-      await threads.save(run.threadId);
-      return;
+    } else {
+      bindings.check();
+      bindings.started();
+      dispatched = true;
+      updateLocalToolStatus(threads, run.threadId, id, 'running');
+      const result = await bindings.execute(call.function.name, args, id);
+      updateLocalToolStatus(
+        threads,
+        run.threadId,
+        id,
+        'completed',
+        // Skill pages are already bounded and must reach the model whole.
+        resultJson(result, call.function.name === 'skill' ? undefined : bindings.outputLimit),
+      );
     }
-    bindings.check();
-    bindings.started();
-    dispatched = true;
-    updateLocalToolStatus(threads, run.threadId, id, 'running');
-    const result = await bindings.execute(call.function.name, args, id);
-    updateLocalToolStatus(
-      threads,
-      run.threadId,
-      id,
-      'completed',
-      // Skill pages are already bounded and must reach the model whole.
-      resultJson(result, call.function.name === 'skill' ? undefined : bindings.outputLimit),
-    );
   } catch (error) {
     if (error instanceof LocalArtifactStorageError) {
       updateLocalToolStatus(threads, run.threadId, id, 'completed', JSON.stringify(error.result));
@@ -173,8 +222,11 @@ export async function performLocalTool(
     }
     if (error instanceof LocalModelInterrupted) {
       if (!dispatched) {
-        await settleUnstartedInterruption(threads, run.threadId, id);
+        await settleUnstartedInterruption(threads, run, id);
       }
+      throw error;
+    }
+    if (isToolSettled(threads, run.threadId, id)) {
       throw error;
     }
     const detail = error instanceof Error ? error.message : 'The local tool failed.';

@@ -16,6 +16,7 @@ import {
   LOCAL_TURN_RETRY_METHOD,
 } from './server';
 import { localModelDisplayName } from '../models/catalog';
+import { localChildThreadId } from './children';
 import { FakeAgentPort } from './testing';
 import { MODEL_HOST_METHODS } from '@shared/hostModels';
 import { localModelDefinition } from '../models/catalog';
@@ -459,6 +460,11 @@ describe('LocalBridgeServer', () => {
     const involuntaryChat = mapChat(toRawThread(involuntary.thread));
     expect(involuntaryChat.status).toBe('error');
     expect(involuntaryChat.lastError).toBe(repeatReason);
+    const involuntarySummary = (await server.request('thread/read', {
+      threadId,
+      includeTurns: false,
+    })) as { thread: { status: string } };
+    expect(involuntarySummary.thread.status).toBe('failed');
 
     // Manual user stop keeps the chat idle with no error/retry banner.
     const manualId = await createChat(server, 'create-stop');
@@ -476,6 +482,61 @@ describe('LocalBridgeServer', () => {
     const manualChat = mapChat(toRawThread(manual.thread));
     expect(manualChat.status).toBe('idle');
     expect(manualChat.lastError).toBeUndefined();
+
+    const listed = (await server.request('thread/list', { limit: 10 })) as {
+      data: { id: string; status: string }[];
+    };
+    expect(listed.data.find((entry) => entry.id === threadId)?.status).toBe('failed');
+    expect(listed.data.find((entry) => entry.id === manualId)?.status).toBe('idle');
+
+    // Read-only sub-agent children never promote involuntary interruption notices to failed/retryable.
+    const childId = '00000000-0000-4000-8000-0000000000c1';
+    const parent = port.thread(manualId)!;
+    port.put({
+      ...parent,
+      messages: [
+        ...parent.messages,
+        {
+          id: 'tool-task-1',
+          role: 'tool',
+          content: '{}',
+          createdAt: parent.updatedAt,
+          tool: {
+            callId: 'call-task-1',
+            name: 'task',
+            status: 'completed',
+            startedAt: parent.updatedAt,
+            completedAt: parent.updatedAt,
+          },
+          children: [
+            {
+              id: childId,
+              agent: 'explore',
+              workspaceId: parent.workspaceId,
+              modelId: parent.modelId,
+              status: 'interrupted',
+              updatedAt: parent.updatedAt,
+              lastError:
+                'The local tool limit was reached. Review the workspace before continuing.',
+              messages: [],
+            },
+          ],
+        },
+      ],
+    });
+    const childThreadId = localChildThreadId(childId);
+    const childRead = (await server.request('thread/read', {
+      threadId: childThreadId,
+      includeTurns: true,
+    })) as { thread: unknown };
+    const childChat = mapChat(toRawThread(childRead.thread));
+    expect(childChat.status).toBe('idle');
+    expect(childChat.lastError).toBeUndefined();
+    const withChildren = (await server.request('thread/list', {
+      limit: 10,
+      includeSubAgents: true,
+    })) as { data: { id: string; status: string }[] };
+    expect(withChildren.data.find((entry) => entry.id === childThreadId)?.status).toBe('idle');
   });
 
   it.each([

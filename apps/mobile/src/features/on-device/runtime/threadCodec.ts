@@ -146,6 +146,7 @@ export const LOCAL_THREAD_HEADER_KEYS = [
   'activeTurnId',
   'lastSubmissionId',
   'lastError',
+  'interruptionNotice',
   'contextSummary',
   'tasks',
 ] as const;
@@ -190,6 +191,15 @@ export function parseLocalThreadField(
     }
     case 'tasks':
       return value === undefined ? undefined : parseLocalTasks(value);
+    case 'interruptionNotice': {
+      if (value === undefined) {
+        return undefined;
+      }
+      if (typeof value !== 'boolean') {
+        throw new Error('The local conversation interruption notice flag is invalid.');
+      }
+      return value;
+    }
     case 'status':
       return status(value);
     case 'activeTurnId':
@@ -282,6 +292,14 @@ export function parseLocalThreadBase(raw: string, expectedId: string): LocalThre
             ) as LocalThread['contextSummary'],
           }),
       ...(item['tasks'] === undefined ? {} : { tasks: parseLocalTasks(item['tasks']) }),
+      ...(item['interruptionNotice'] === undefined
+        ? {}
+        : {
+            interruptionNotice: parseLocalThreadField(
+              'interruptionNotice',
+              item['interruptionNotice'],
+            ) as LocalThread['interruptionNotice'],
+          }),
     },
   };
 }
@@ -305,6 +323,17 @@ export interface RecoverLocalThreadOptions {
   unadmittedError?: string;
   /** Timestamp for recovered/settled tool entries (defaults to `thread.updatedAt`). */
   settledAt?: string;
+  /** Whether the recovered thread carries a visible interruption notice (defaults to `true`). */
+  interruptionNotice?: boolean;
+}
+
+function settledToolCompletedAt(startedAt: string, timestamp: string): string {
+  const startedMs = Date.parse(startedAt);
+  const settledMs = Date.parse(timestamp);
+  if (Number.isFinite(startedMs) && Number.isFinite(settledMs) && settledMs < startedMs) {
+    return startedAt;
+  }
+  return timestamp;
 }
 
 export function recoverLocalThread(
@@ -367,11 +396,13 @@ export function recoverLocalThread(
         },
       })),
   );
+  const notice = options?.interruptionNotice ?? true;
   return {
     ...thread,
     status: 'interrupted',
     activeTurnId: null,
     lastError: LOCAL_INTERRUPTED_DETAIL,
+    ...(notice && !thread.parentThreadId ? { interruptionNotice: true } : {}),
     messages: [
       ...thread.messages.map((message): LocalMessage =>
         message.tool && (message.tool.status === 'pending' || message.tool.status === 'running')
@@ -381,7 +412,9 @@ export function recoverLocalThread(
               tool: {
                 ...message.tool,
                 status: 'interrupted',
-                completedAt: message.tool.completedAt ?? timestamp,
+                completedAt:
+                  message.tool.completedAt ??
+                  settledToolCompletedAt(message.tool.startedAt, timestamp),
               },
             }
           : message,

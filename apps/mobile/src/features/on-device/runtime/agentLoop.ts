@@ -15,7 +15,7 @@ import type {
 import { advertisedLocalTools, localToolAdvertised, toolDefinitionName } from './toolDefinition';
 import { localAgentSystemPrompt } from './systemPrompt';
 import type { LocalWorkspaceGuidance } from './workspaceGuidance';
-import { awaitLocalApproval, performLocalTool, STOPPED_BEFORE_EXECUTION } from './toolRunner';
+import { awaitLocalApproval, performLocalTool } from './toolRunner';
 import * as skillTool from './skillTool';
 import type { LocalSkillRun } from './skillTool';
 import { LocalInferenceScheduler } from './inferenceScheduler';
@@ -32,17 +32,18 @@ import {
 } from './delegation';
 import { IDLE_LOCAL_RUN as IDLE } from './types';
 import {
-  LOCAL_STOPPED_BY_USER_MESSAGE,
+  clearLocalInterruptionNotice,
   localConversationTitle,
-  LocalStepLimit,
+  localRunFailureSettlement,
   interruptLocalRun,
+  type LocalThreadSettlement,
   runLocalRounds,
   settledLocalThread,
 } from './agentPolicy';
 
 export { retryableLocalMessages } from './modelHistory';
 export {
-  LOCAL_STOPPED_BY_USER_MESSAGE,
+  LOCAL_STOPPED_DEFAULT_MESSAGE,
   localConversationTitle,
   REPEATED_TOOL_CALL_LIMIT,
   repeatedToolCallError,
@@ -150,6 +151,7 @@ export class LocalAgentLoop {
         activeTurnId: run.turnId,
         lastSubmissionId: submissionId,
         lastError: null,
+        ...clearLocalInterruptionNotice(current),
         updatedAt: now,
         title: current.messages.length === 0 ? localConversationTitle(input) : current.title,
         messages: [
@@ -184,6 +186,7 @@ export class LocalAgentLoop {
         status: 'running',
         activeTurnId: run.turnId,
         lastError: null,
+        ...clearLocalInterruptionNotice(current),
         updatedAt: new Date().toISOString(),
         messages: retryableLocalMessages(current) ?? current.messages,
       }));
@@ -235,7 +238,7 @@ export class LocalAgentLoop {
     this.publish(run, 'stopping');
     run.controller.abort();
     run.signalStop();
-    const children = [...this.children].map((child) => child.stop());
+    const children = [...this.children].map((child) => child.stop(run.stopReason));
     if (!this.childAgent) {
       await this.model.stop();
     }
@@ -288,22 +291,17 @@ export class LocalAgentLoop {
       await begin();
       this.checkStopped(run);
       await this.rounds(run);
-      return await this.settle(run, 'complete', null);
+      return await this.settle(run, { status: 'complete', error: null });
     } catch (error) {
       if (!started) {
         return this.abandon(run, error);
       }
-      if (run.stopped || error instanceof LocalModelInterrupted) {
-        const reason = run.stopReason ?? LOCAL_STOPPED_BY_USER_MESSAGE;
-        const unadmitted = run.stopReason ? `Not run: ${reason}` : STOPPED_BEFORE_EXECUTION;
-        return this.settle(run, 'interrupted', reason, unadmitted);
+      const outcome = localRunFailureSettlement(run, error);
+      const settled = await this.settle(run, outcome);
+      if (outcome.rethrow) {
+        throw error;
       }
-      if (error instanceof LocalStepLimit) {
-        return this.settle(run, 'interrupted', error.message, `Not run: ${error.message}`);
-      }
-      const detail = error instanceof Error ? error.message : 'The local agent failed.';
-      await this.settle(run, 'failed', detail, `Not run: ${detail}`);
-      throw error;
+      return settled;
     } finally {
       if (this.active === run) {
         this.active = null;
@@ -499,16 +497,11 @@ export class LocalAgentLoop {
     }));
   }
 
-  private async settle(
-    run: Run,
-    status: LocalThread['status'],
-    error: string | null,
-    unadmittedError?: string,
-  ): Promise<LocalThread> {
+  private async settle(run: Run, outcome: LocalThreadSettlement): Promise<LocalThread> {
     this.publish(run, 'persisting');
     const now = new Date().toISOString();
     const thread = this.threads.change(run.threadId, (current) =>
-      settledLocalThread(current, status, error, unadmittedError, now),
+      settledLocalThread(current, outcome, now),
     );
     await this.threads.save(run.threadId);
     return thread;

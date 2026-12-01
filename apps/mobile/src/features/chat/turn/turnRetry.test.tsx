@@ -166,4 +166,24 @@ describe('useFailedTurnRetry', () => {
     expect(retry()!.retrying).toBe(true);
     act(() => tree().unmount());
   });
+
+  it('never offers Retry on read-only sub-agent child chats', async () => {
+    const { store, ids, lifecycle, tree } = await setup();
+    let latest: FailedTurnRetry | null = null;
+    function ChildProbe() {
+      latest = useFailedTurnRetry({
+        selectedChat: { ...failedChat('child-1'), parentThreadId: ids[0]! },
+        visibleError: null,
+        running: false,
+        lifecycle,
+      });
+      return null;
+    }
+    await act(async () => {
+      tree().update(withAppStore(store, <ChildProbe />));
+      await flush();
+    });
+    expect(latest).toBeNull();
+    act(() => tree().unmount());
+  });
 });

@@ -5,7 +5,7 @@ import { findLocalModelDefinition, localModelDefinition, localModelName } from '
 import type { LocalModelSessionSnapshot } from '../models/session';
 import type { LocalModelDefinition } from '../models/types';
 import type { LocalRunSnapshot } from '../runtime/agentLoop';
-import { isInvoluntaryLocalInterruption } from '../runtime/agentPolicy';
+import { hasLocalInterruptionNotice } from '../runtime/agentPolicy';
 import type { LocalChild, LocalMessage, LocalThread, LocalToolCall } from '../runtime/types';
 import type { LocalWorkspace } from '../workspaces/types';
 
@@ -379,7 +379,7 @@ const WIRE_STATUSES: Partial<Record<LocalThread['status'], string>> = {
 };
 
 function wireStatus(thread: LocalThread): string {
-  return WIRE_STATUSES[thread.status] ?? 'idle';
+  return hasLocalInterruptionNotice(thread) ? 'failed' : (WIRE_STATUSES[thread.status] ?? 'idle');
 }
 
 function preview(thread: LocalThread): string {
@@ -468,11 +468,11 @@ function contextSize(modelId: string): number | null {
 }
 
 /**
- * Lists the last turn on failed or involuntarily interrupted threads so reload/reopen keeps the
- * reason visible with a Retry action; manual user stops stay idle.
+ * Lists the last turn on failed threads and interrupted threads with a specific notice so
+ * reload/reopen keeps the reason visible with a Retry action; default stops stay idle.
  */
 function failedTurn(thread: LocalThread): Pick<RawThread, 'turns'> | Record<string, never> {
-  const interrupted = isInvoluntaryLocalInterruption(thread);
+  const interrupted = hasLocalInterruptionNotice(thread);
   if (thread.status !== 'failed' && !interrupted) {
     return {};
   }
