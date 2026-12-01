@@ -47,6 +47,7 @@ import renderer, { act, type ReactTestInstance, type ReactTestRenderer } from 'r
 import { getMessageText } from '@bridge/messages';
 import type { ChatMessage } from '@bridge/types/types';
 import type { LocalContextLoader } from '../../features/on-device/models/engine';
+import { BUILTIN_SKILLS } from '../../features/on-device/runtime/skills';
 import {
   createFakeOnDeviceNative,
   FakeLlama,
@@ -2120,8 +2121,11 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
       .at(-1);
     expect(skill?.tool).toMatchObject({ name: 'skill', status: 'completed' });
     expect(JSON.parse(skill?.content ?? '{}')).toEqual({
-      skills: [{ name: 'demo', description: 'Demo skill.' }],
-      total: 1,
+      skills: [
+        ...BUILTIN_SKILLS.map((entry) => expect.objectContaining({ name: entry.name })),
+        { name: 'demo', description: 'Demo skill.' },
+      ],
+      total: 1 + BUILTIN_SKILLS.length,
       nextOffset: null,
     });
     // The new turn shows only its own typed rows: the earlier task result is not re-sent into it

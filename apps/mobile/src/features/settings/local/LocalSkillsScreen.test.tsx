@@ -7,7 +7,7 @@ import { resetRouterMock } from '@shared/testing/expoRouterMock';
 import { routes } from '@shell/navigation/routes';
 import { PREFERENCES_DOCUMENT } from '../../on-device/runtime/preferences';
 import type { OnDeviceRuntime } from '../../on-device/runtime/runtime';
-import type { LocalSkillListing } from '../../on-device/runtime/skills';
+import { BUILTIN_SKILLS, type LocalSkillListing } from '../../on-device/runtime/skills';
 import type { LocalWorkspace } from '../../on-device/workspaces/types';
 import { LocalSkillImportScreen } from './LocalSkillImportScreen';
 import { LocalSkillInfoScreen } from './LocalSkillInfoScreen';
@@ -213,16 +213,16 @@ describe('Skills settings over the real on-device runtime', () => {
     expect(await screen.findByTestId('settings-local-skill-row-notes')).toBeTruthy();
   });
 
-  it('explains where skills come from when there are none', async () => {
+  it('shows built-in skills and lets personal skills exist even when there are no workspaces yet', async () => {
     await open(<LocalSkillsScreen />, { files: {}, workspaces: [WORKSPACES[0]!] });
     expect(
       await screen.findByText(
         'No project skills in App. Add a folder with a SKILL.md file, such as .github/skills/<name>/SKILL.md.',
       ),
     ).toBeTruthy();
-    expect(
-      screen.getByText(/In place of gh skill install, clone a skills repository as a workspace/u),
-    ).toBeTruthy();
+    expect(screen.getByText('Built-in')).toBeTruthy();
+    expect(row('create-skill').getByText('Built-in · every workspace')).toBeTruthy();
+    expect(row('create-skill').queryByLabelText('Remove create-skill')).toBeNull();
     expect(screen.queryByTestId('settings-local-skill-diagnostic')).toBeNull();
     await fireEvent.press(screen.getByTestId('settings-local-skill-add'));
     expect(router.push).toHaveBeenLastCalledWith(routes.settingsSkillImport('on-device', 'ws-one'));
@@ -230,7 +230,64 @@ describe('Skills settings over the real on-device runtime', () => {
 
     await open(<LocalSkillsScreen />, { files: {}, workspaces: [] });
     expect(screen.getByText('No workspaces yet')).toBeTruthy();
-    expect(screen.queryByTestId('settings-local-skill-add')).toBeNull();
+    expect(await screen.findByTestId('settings-local-skill-row-create-skill')).toBeTruthy();
+    expect(row('create-skill').getByText('Built-in · every workspace')).toBeTruthy();
+    expect(row('create-skill').queryByLabelText('Remove create-skill')).toBeNull();
+    await fireEvent.press(screen.getByTestId('settings-local-skill-add'));
+    expect(router.push).toHaveBeenLastCalledWith(routes.settingsSkillImport('on-device', null));
+    await fireEvent.press(screen.getByLabelText('create-skill details'));
+    expect(router.push).toHaveBeenLastCalledWith(
+      routes.settingsSkill('on-device', 'create-skill', null),
+    );
+    await screen.unmount();
+
+    // Built-in skill details open cleanly with no workspaces and never offer Remove.
+    await open(<LocalSkillInfoScreen />, { files: {}, workspaces: [] });
+    expect(await screen.findByText('Built into DapperCode')).toBeTruthy();
+    expect(screen.getByText('Built-in skill · builtin')).toBeTruthy();
+    expect(screen.getByTestId('settings-local-skill-source')).toHaveTextContent(
+      /name: create-skill/u,
+    );
+    expect(screen.queryByTestId('settings-local-skill-remove')).toBeNull();
+  });
+
+  it('creates a personal skill directly without a workspace and rejects built-in skill names', async () => {
+    router.push(routes.settingsSkillImport('on-device', null));
+    const { runtime } = await open(<LocalSkillImportScreen />, { files: {}, workspaces: [] });
+    expect(screen.getByText('Create on this iPhone')).toBeTruthy();
+    expect(screen.getByText('No workspaces yet')).toBeTruthy();
+
+    await fireEvent.changeText(
+      screen.getByTestId('settings-local-skill-create-name'),
+      'create-skill',
+    );
+    await fireEvent.changeText(
+      screen.getByTestId('settings-local-skill-create-content'),
+      skill('create-skill'),
+    );
+    await act(async () => {
+      await fireEvent.press(screen.getByTestId('settings-local-skill-create-save'));
+    });
+    expect(
+      within(await screen.findByTestId('settings-local-skill-create-error')).getByText(
+        /built-in skill and cannot be edited/u,
+      ),
+    ).toBeTruthy();
+
+    await fireEvent.changeText(screen.getByTestId('settings-local-skill-create-name'), 'standup');
+    await fireEvent.changeText(
+      screen.getByTestId('settings-local-skill-create-content'),
+      skill('standup'),
+    );
+    await act(async () => {
+      await fireEvent.press(screen.getByTestId('settings-local-skill-create-save'));
+    });
+    expect(await screen.findByText('Created standup')).toBeTruthy();
+    expect(
+      (await runtime.skills.list(null)).skills
+        .filter((entry) => entry.source === 'personal')
+        .map((entry) => entry.name),
+    ).toEqual(['standup']);
   });
 
   it('removes a personal skill only after confirmation', async () => {
@@ -252,7 +309,11 @@ describe('Skills settings over the real on-device runtime', () => {
     });
     await waitFor(() => expect(screen.queryByTestId('settings-local-skill-row-notes')).toBeNull());
     expect(remove).toHaveBeenCalledWith('notes');
-    expect((await listed(runtime)).skills.map((entry) => entry.name)).toEqual(['review', 'plan']);
+    expect((await listed(runtime)).skills.map((entry) => entry.name)).toEqual([
+      ...BUILTIN_SKILLS.map((entry) => entry.name),
+      'review',
+      'plan',
+    ]);
   });
 
   it('opens skill details with location, hint, compatibility, and the pre-approved tools warning', async () => {

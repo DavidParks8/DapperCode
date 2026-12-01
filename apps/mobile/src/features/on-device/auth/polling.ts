@@ -5,8 +5,8 @@ export interface AuthorizationClock {
   wait(milliseconds: number, signal: AbortSignal): Promise<void>;
 }
 
-export function checkCancellation(signal: AbortSignal): void {
-  if (signal.aborted) {
+export function checkCancellation(signal: AbortSignal | null | undefined): void {
+  if (signal?.aborted) {
     throw new GitAuthenticationError('cancelled', 'GitHub sign-in was cancelled.');
   }
 }

@@ -400,6 +400,30 @@ describe('the local transport over the real on-device runtime', () => {
     expect(lifecycle(events())).toEqual([]);
   });
 
+  it('surfaces a low-memory warning during model load instead of a generic interruption', async () => {
+    const { runtime, events, createChat, send } = await setup();
+    const threadId = await createChat();
+    mockLlama.holdLoads = true;
+    const sent = send(threadId, 'What tools are available to you?');
+    await until(() => mockLlama.loadPending, 'the model load');
+
+    const relieved = runtime.relieveMemory();
+    await expect(sent).rejects.toMatchObject({
+      message: expect.stringContaining('low memory while loading'),
+      data: { error: 'on_device_failed' },
+    });
+    mockLlama.finishLoad();
+    await relieved;
+
+    expect(runtime.threads.get(threadId)).toMatchObject({
+      status: 'idle',
+      messages: [],
+      lastError: expect.stringContaining('low memory while loading'),
+    });
+    expect(runtime.issues()).toEqual([]);
+    expect(lifecycle(events())).toEqual([]);
+  });
+
   it('does not turn a manually stopped chat into a failed retryable turn after a later model-load failure', async () => {
     const { runtime, server, createChat, send } = await setup();
     const threadId = await createChat();

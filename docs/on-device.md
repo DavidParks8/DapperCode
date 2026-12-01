@@ -91,17 +91,22 @@ reported as shadowed.
 
 | Source                  | Where                                                         | Notes                                                            |
 | ----------------------- | ------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Built-in skills         | App-bundled (read-only)                                       | Reserved default IDs (`create-skill`, `code-review`, `debug-issue`, `web-research`); exist without a workspace |
 | Explicit config sources | `skills` in `opencode.json(c)` / `.opencode/opencode.json(c)` | Workspace paths and downloaded HTTPS catalogs; later entries win |
 | `.opencode/skills`      | Workspace                                                     |                                                                  |
 | `.github/skills`        | Workspace                                                     | Copilot                                                          |
 | `.agents/skills`        | Workspace                                                     | Copilot and OpenCode                                             |
 | `.claude/skills`        | Workspace                                                     | Copilot and OpenCode                                             |
-| Personal catalogs       | App-owned (Settings)                                          | OpenCode's global `skills` URLs                                  |
-| Personal skills         | App-owned (imported)                                          | Copilot's `~/.copilot/skills` equivalent                         |
+| Personal catalogs       | App-owned (Settings)                                          | OpenCode's global `skills` URLs; work without a workspace        |
+| Personal skills         | App-owned (created or imported)                               | Copilot's `~/.copilot/skills` equivalent; work without a workspace |
 
-A project source always beats a personal one, as in Copilot. (OpenCode lets global
-`~/.config/opencode/skills` beat project `.claude`/`.agents` skills; the iPhone has no home directory,
-so personal skills stay last.)
+Built-in skill IDs are reserved first so neither workspace files nor catalogs can hijack them.
+Among non-built-in skills, a project source always beats a personal one, as in Copilot. (OpenCode
+lets global `~/.config/opencode/skills` beat project `.claude`/`.agents` skills; the iPhone has no
+home directory, so personal skills stay below project sources.) Built-in skills and non-built-in
+personal skills (plus personal catalogs) exist on this iPhone even before any workspace is created
+or cloned. Built-in skills are immutable and cannot be edited, overwritten, or deleted by the agent
+or personal-skill APIs, though their permission (**Allow / Ask / Deny**) can still be changed.
 
 **Layout.** Each source root may hold flat `<id>.md` files at its top level and `SKILL.md`
 directories nested in grouping directories up to six levels below it: `skills/teams/release/SKILL.md`
@@ -130,10 +135,16 @@ as fit the guidance budget (one quarter of the loaded context window, at most 8,
 shared with rules); the prompt says how many were omitted, and `skill` without a name lists them all,
 in pages (so does a blank name, or `list`, `all`, or `*` when no skill has that ID, because small
 models name the listing instead of omitting `name`). `skill` with a name returns the whole
-`SKILL.md` in 8 KiB pages (follow `nextOffset`) plus every bundled file path; `skill` with
-`resource` reads one bundled file by path relative to the skill directory, also paged. Skill results
-are never offloaded to saved-output artifacts. Bundled files are UTF-8 text only; binary files fail
-with an explicit error.
+`SKILL.md` in 8 KiB pages (follow `nextOffset`) plus every bundled file path and `editable` (`false`
+for built-in skills); `skill` with `resource` reads one bundled file by path relative to the skill
+directory, also paged. `skill` with `action: "save"` (passing `name`, `content`, and optional
+`resource`) creates or updates a personal skill on this device, and `action: "delete"` removes a
+personal skill or bundled file. Under **Ask always** and **On request**, both prompt for
+edit/delete approval (only **Never ask** skips the prompt); under every approval policy, both are
+refused in read-only `explore` children, cannot be pre-approved by `allowed-tools`, cannot author
+`allowed-tools` grants, re-check cancellation and skill enablement immediately before persisting,
+and reject built-in skill IDs. Skill results are never offloaded to saved-output artifacts. Bundled
+files are UTF-8 text only; binary files fail with an explicit error.
 
 - **Slash commands and mentions.** A message that starts with `/<id>` (optionally followed by
   arguments), and up to three `@<id>` mentions anywhere in it (at a word boundary, exact ID), load
@@ -209,21 +220,23 @@ keeps its previous copy. Workspace catalogs rank with the explicit config source
 rank just above personal skills. Removing a personal catalog deletes its cached copies.
 
 Not available on this iPhone: running bundled scripts (there is no shell; they are readable text),
-`~` and absolute skill paths, `#file:` references to a home directory, OpenCode's built-in skills,
-OpenCode Console skill sharing, custom agent profiles (agent-frontmatter permissions), and plugins
-or skill marketplaces.
+`~` and absolute skill paths, `#file:` references to a home directory, OpenCode Console skill
+sharing, custom agent profiles (agent-frontmatter permissions), and plugins or skill marketplaces.
 
 Limits: an 8,192-byte frontmatter prefix, 160 description characters per prompt entry, 64 listed
 bundled files at most 6 directories deep, up to 64 personal skills of at most 128 files and 4 MiB
 each, 16 personal catalogs, 32 config sources, and 256 rules per list. Project skills and config are
-cached until the workspace changes; personal and catalog skills until one is imported, removed, or
-downloaded.
+cached until the workspace changes; personal and catalog skills until one is saved, imported,
+removed, or downloaded.
 
 **Runtime API for Settings** (`runtime.skills`, announced through the `skills` slice):
-`list(workspaceId)` returns each skill with `id`, `displayName`, `sourceKind`
-(`project-root` | `config-path` | `catalog` | `personal`), `sourceRoot`, `layout` (`directory` |
-`flat`), `permission` (`effect` plus the matching `rule` and its `origin`, or null for the default),
-`enabled`, and `advertised`, plus diagnostics with `severity`. `rules()`/`setRules(rules)` edit the
+`list(workspaceId | null)` returns each skill with `id`, `displayName`, `sourceKind`
+(`project-root` | `config-path` | `catalog` | `personal` | `builtin`), `sourceRoot`, `layout`
+(`directory` | `flat`), `permission` (`effect` plus the matching `rule` and its `origin`, or null
+for the default), `enabled`, and `advertised`, plus diagnostics with `severity` (`workspaceId` null
+lists personal catalogs, personal skills, and built-in skills without a workspace).
+`savePersonal(name, content, resource?)` and `deletePersonal(name, resource?)` manage personal
+skills without needing a workspace and reject built-in IDs. `rules()`/`setRules(rules)` edit the
 device owner's rules, `setEnabled(id, on)` is the per-skill switch, and `skillsEnabled()`/
 `setSkillsEnabled(on)` is the global switch. `catalogs(workspaceId | null)` lists workspace-configured
 and personal catalogs with `state` (`not-downloaded` | `cached` | `failed`), cached skill versions,
@@ -231,23 +244,25 @@ and the last error; `addPersonalCatalog(url)`, `removePersonalCatalog(url)`, and
 `downloadCatalog(workspaceId | null, url)` (null for a personal catalog; returns per-skill
 `downloaded` | `unchanged` | `failed` results) manage them.
 
-**Managing skills.** Settings › On this iPhone › Skills shows a workspace's project, catalog, and
-personal skills exactly as the agent sees them (the new-chat workspace by default; choose another
-under Workspace). **Use skills** turns every skill off or on: off, the agent gets no skill list, no
-`skill` tool, and no slash commands, and your skills, choices, and rules are kept. Each skill shows
-its display name (and ID when they differ), description, source and location, slash command and
-`argument-hint`, whether it is shown to the model (and why not), `context: fork`, single-file
-layout, any pre-approved tools (with a warning that they skip confirmation), and its effective
-permission with the rule that decided it (no rule, your choice, your pattern rule, or the
-`opencode.json` key). Its **Allow / Ask / Deny** control applies to that ID in every workspace:
-Allow and Ask are saved as exact-ID rules after your others, Deny is the `/skills` off switch and
-always wins, and **Follow rules** removes your choice. Ask means the model asks before loading the
-skill; running `/id` or `@id` yourself counts as consent. **Details** adds the ID, display name,
-source kind and root, layout, license, `compatibility`, the start of `SKILL.md`, and the bundled
-files, so a skill can be reviewed before it is allowed. **Skipped** lists skills the agent cannot
-use and **Warnings** lists ones that still load (for example, no description or a display name
-that differs from the ID), each with its location and reason. **Add personal skill** imports from
-any workspace: tap a discovered project skill, or browse to any folder that contains `SKILL.md`,
+**Managing skills.** Settings › On this iPhone › Skills shows built-in and personal skills even when
+no workspaces exist yet, merged with the selected workspace's project and catalog skills once one is
+present (the new-chat workspace by default; choose another under Workspace). **Use skills** turns
+every skill off or on: off, the agent gets no skill list, no `skill` tool, and no slash commands,
+and your skills, choices, and rules are kept. Each skill shows its display name (and ID when they
+differ), description, source and location, slash command and `argument-hint`, whether it is shown to
+the model (and why not), `context: fork`, single-file layout, any pre-approved tools (with a warning
+that they skip confirmation), and its effective permission with the rule that decided it (no rule,
+your choice, your pattern rule, or the `opencode.json` key). Its **Allow / Ask / Deny** control
+applies to that ID in every workspace: Allow and Ask are saved as exact-ID rules after your others,
+Deny is the `/skills` off switch and always wins, and **Follow rules** removes your choice. Ask
+means the model asks before loading the skill; running `/id` or `@id` yourself counts as consent.
+**Details** adds the ID, display name, source kind and root, layout, license, `compatibility`, the
+start of `SKILL.md`, and the bundled files, so a skill can be reviewed before it is allowed (and
+works without a workspace for personal, catalog, and built-in skills). **Skipped** lists skills the
+agent cannot use and **Warnings** lists ones that still load (for example, no description or a
+display name that differs from the ID), each with its location and reason. **Add personal skill**
+lets you create a personal skill directly on this iPhone (even with no workspaces yet) or import one
+from any workspace: tap a discovered project skill, or browse to any folder that contains `SKILL.md`,
 such as `skills/<name>` in a cloned skills repository (the replacement for `gh skill install`). The
 copied and skipped files, or the reason it failed, appear beside what you added; adding the same
 ID again replaces the copy, and **Remove** asks first.
@@ -607,9 +622,15 @@ prompt-state budget of hybrid/sliding-window models, and a 384 MiB reserve. When
 allows, each load doubles the context from 4,096 through 8K, 16K, 32K and higher, up to the
 pinned GGUF's native limit: **40,960** for Qwen3, **131,072** for Gemma 4 E2B, and **262,144**
 for Qwen3.5, Bonsai 2, and LFM3. There is no global 16K cap and no extrapolated RoPE scaling.
-The complete estimate, including the larger KV cache and reserve, must fit measured app headroom;
-marketed device RAM alone never enables a tier. Reloading re-measures headroom, so another load can
-choose a smaller or larger context. The loaded size is shown separately from the supported range.
+The complete estimate, including the larger KV cache, per-token compute-buffer growth (`3,072`
+bytes per token above 4,096 tokens at `n_ubatch = 256`), and reserve, must fit measured app
+headroom; marketed device RAM alone never enables a tier. Context loads pass `use_mmap: true` so
+weights (including tied embeddings on Qwen3.5) stay file-backed instead of duplicating into dirty
+anonymous RAM, and step down by half toward 4,096 tokens if native context allocation fails at a
+higher tier. If iOS still raises a memory warning while a model is loading, the pending send fails
+with an explicit low-memory message instead of a generic interruption. Reloading re-measures
+headroom, so another load can choose a smaller or larger context. The loaded size is shown
+separately from the supported range.
 This does not resize an active native context in place. The Models page credits the memory of a currently loaded model when
 judging another one ("Loading replaces the current model in memory"), because loading always
 releases the previous context first and then checks memory again. Free memory is re-measured every

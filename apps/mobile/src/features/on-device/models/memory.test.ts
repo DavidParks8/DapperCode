@@ -1,5 +1,6 @@
 import { LOCAL_MODEL_CATALOG, localModelDefinition } from './catalog';
 import {
+  COMPUTE_BYTES_PER_CONTEXT_TOKEN,
   MODEL_MEMORY_RESERVE_BYTES,
   modelContextTokens,
   modelMemoryAdmission,
@@ -187,4 +188,21 @@ test('reported headroom cannot grow a context beyond physical device RAM', () =>
       availableBytes: ample,
     }),
   ).toBe(16384);
+});
+
+test('large context tiers count per-token compute-buffer growth beyond 4K', () => {
+  const qwen35 = localModelDefinition('qwen35-2b-q4-k-m');
+  const base = modelMemoryBytes(qwen35, qwen35.contextTokens);
+  const at256k = modelMemoryBytes(qwen35, 262_144);
+  const kvGrowth = qwen35.kvBytesPerToken * (262_144 - qwen35.contextTokens);
+  const computeGrowth = COMPUTE_BYTES_PER_CONTEXT_TOKEN * (262_144 - qwen35.contextTokens);
+  expect(at256k - base).toBe(kvGrowth + computeGrowth);
+  // 5.5 GiB headroom fits 128K but not 256K once llama.cpp's 756 MiB compute-buffer growth is counted.
+  expect(
+    modelContextTokens(qwen35, {
+      physicalBytes: 8 * GiB,
+      availableBytes: Math.round(5.5 * GiB),
+      isSimulator: false,
+    }),
+  ).toBe(131_072);
 });

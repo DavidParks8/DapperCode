@@ -79,16 +79,16 @@ export const routes = {
     return { pathname: '/profiles/[profileId]/settings/skills', params: { profileId } };
   },
   /** One skill's details. Under `info/` so a skill named `add` cannot shadow the add page. */
-  settingsSkill(profileId: string, name: string, workspaceId: string): Href {
+  settingsSkill(profileId: string, name: string, workspaceId: string | null): Href {
     return {
       pathname: '/profiles/[profileId]/settings/skills/info/[name]',
-      params: { profileId, name, workspaceId },
+      params: workspaceId === null ? { profileId, name } : { profileId, name, workspaceId },
     };
   },
-  settingsSkillImport(profileId: string, workspaceId: string): Href {
+  settingsSkillImport(profileId: string, workspaceId: string | null): Href {
     return {
       pathname: '/profiles/[profileId]/settings/skills/add',
-      params: { profileId, workspaceId },
+      params: workspaceId === null ? { profileId } : { profileId, workspaceId },
     };
   },
   settingsSkillRules(profileId: string): Href {

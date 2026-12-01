@@ -69,6 +69,7 @@ test('native context tuning uses the admitted context, one sequence, and hybrid 
     n_threads: 4,
     n_batch: 512,
     n_gpu_layers: 99,
+    use_mmap: true,
     state_cache_budget_mb: 0,
   });
   expect(gpu).not.toHaveProperty('devices');
@@ -82,6 +83,7 @@ test('native context tuning uses the admitted context, one sequence, and hybrid 
     n_ctx: 4096,
     n_threads: 6,
     n_gpu_layers: 0,
+    use_mmap: true,
     state_cache_budget_mb: 128,
   });
   expect(simulator).not.toHaveProperty('devices');
@@ -1460,4 +1462,59 @@ test('a later summary-round error or a checkpoint persistence failure never comm
   expect(answer).not.toContain('Memory: ');
   expect(answer).toContain('Current user request must survive verbatim.');
   expect(h.session.snapshot().phase).toBe('ready');
+});
+
+test('native context allocation failure at a high tier steps down by half until Qwen3.5 loads', async () => {
+  const qwen35 = localModelDefinition('qwen35-4b-q4-k-m');
+  const h = harness();
+  h.native.getMemoryInfo.mockReturnValue({
+    physicalBytes: 8 * 1024 ** 3,
+    availableBytes: modelMemoryBytes(qwen35, 32768),
+    isSimulator: false,
+  });
+  h.loader
+    .mockRejectedValueOnce(new Error('Failed to load model'))
+    .mockRejectedValueOnce(new Error('Failed to load model'))
+    .mockResolvedValueOnce(h.initial);
+
+  await h.session.load(qwen35.id);
+
+  expect(h.loader.mock.calls.map((call) => call[2].contextTokens)).toEqual([32768, 16384, 8192]);
+  expect(h.session.snapshot()).toMatchObject({
+    phase: 'ready',
+    modelId: qwen35.id,
+    contextTokens: 8192,
+    error: null,
+  });
+  await h.session.dispose();
+});
+
+test('step-down retries stop at the minimum context and never run after cancellation', async () => {
+  const qwen35 = localModelDefinition('qwen35-2b-q4-k-m');
+  const h = harness();
+  h.native.getMemoryInfo.mockReturnValue({
+    physicalBytes: 8 * 1024 ** 3,
+    availableBytes: modelMemoryBytes(qwen35, 8192),
+    isSimulator: false,
+  });
+  h.loader.mockRejectedValue(new Error('Failed to load model'));
+
+  await expect(h.session.load(qwen35.id)).rejects.toThrow('Failed to load model');
+  expect(h.loader.mock.calls.map((call) => call[2].contextTokens)).toEqual([8192, 4096]);
+  expect(h.session.snapshot()).toMatchObject({ phase: 'error', contextTokens: null });
+
+  const pending = deferred<LocalModelContext>();
+  const started = deferred<void>();
+  h.loader.mockReset();
+  h.loader.mockImplementationOnce(() => {
+    started.resolve();
+    return pending.promise;
+  });
+  const loading = h.session.load(qwen35.id);
+  const interrupted = loading.catch((error: unknown) => error);
+  await started.promise;
+  await h.session.stop();
+  pending.reject(new Error('Failed to load model'));
+  expect(await interrupted).toBeInstanceOf(LocalModelInterrupted);
+  expect(h.loader).toHaveBeenCalledTimes(1);
 });

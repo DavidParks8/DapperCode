@@ -8,7 +8,6 @@ import type {
   ReasoningEffort,
   ServiceTier,
 } from '@bridge/types/types';
-import { getMessageText } from '@bridge/messages';
 import {
   toMentionInput,
   toOptimisticUserContent,
@@ -28,6 +27,7 @@ import {
   applyPendingAcceptedTurn,
   registerAcceptedTurn,
   resolveAcceptedTurnChat,
+  revertOptimisticSentChat,
 } from './acceptedTurnState';
 export type GoalSurfaceStateArgs = {
   targetChatId: string;
@@ -316,6 +316,8 @@ export function createSentMessageState(args: SentMessageStateArgs) {
       } satisfies ChatTranscriptMessage)
     : null;
   let sentMessageApplied = false;
+  let previousSelectedChatStatus: Chat['status'] | null = null;
+  let previousSelectedChatLastError: string | undefined;
   const previousSelectedChatPreview =
     args.selectedChatRef.current?.id === args.targetChatId
       ? args.selectedChatRef.current.lastMessagePreview
@@ -348,6 +350,8 @@ export function createSentMessageState(args: SentMessageStateArgs) {
         return prev;
       }
       appliedToSelectedChat = true;
+      previousSelectedChatStatus = prev.status;
+      previousSelectedChatLastError = prev.lastError;
       const nowIso = new Date().toISOString();
       const updated: Chat = {
         ...prev,
@@ -388,24 +392,15 @@ export function createSentMessageState(args: SentMessageStateArgs) {
         if (!prev || prev.id !== args.targetChatId) {
           return prev;
         }
-        const nextMessages = prev.messages.filter(
-          (message) => message.id !== optimisticSentMessage.id,
-        );
-        if (nextMessages.length === prev.messages.length) {
-          return prev;
+        const reverted = revertOptimisticSentChat(prev, optimisticSentMessage.id, {
+          status: previousSelectedChatStatus,
+          lastError: previousSelectedChatLastError,
+          preview: previousSelectedChatPreview,
+        });
+        if (reverted !== prev && args.selectedChatRef.current?.id === args.targetChatId) {
+          args.selectedChatRef.current = reverted;
         }
-        const latestMessage = nextMessages.at(-1);
-        const fallbackPreview =
-          normalizeChatMessageMatchContent(
-            latestMessage ? getMessageText(latestMessage) : '',
-          ).slice(0, 120) || '';
-        return {
-          ...prev,
-          lastMessagePreview:
-            previousSelectedChatPreview ??
-            (fallbackPreview.length > 0 ? fallbackPreview : prev.lastMessagePreview),
-          messages: nextMessages,
-        };
+        return reverted;
       });
     },
   };

@@ -1,5 +1,5 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useState } from 'react';
+import { useState, type ReactElement } from 'react';
 
 import { useOnDeviceSelector } from '../../on-device/runtime/OnDeviceProvider';
 import {
@@ -30,6 +30,7 @@ import {
 import {
   LOCAL_SKILLS_TITLE,
   permissionLine,
+  skillIcon,
   SkillPermissionButton,
   SkillsLoading,
   skillSourceLine,
@@ -84,59 +85,16 @@ export function LocalSkillsScreen() {
   const { removing, remove } = useSkillRemoval(setNotice);
   const permissions = useSkillPermissionSheet(setNotice);
 
-  const row = (skill: LocalSkillListEntry, id: string) => (
-    <SettingsDetailRow
+  const row = (skill: LocalSkillListEntry) => (
+    <SkillRow
       key={skill.id}
-      icon={skill.source === 'personal' ? 'person-outline' : 'folder-outline'}
-      title={skill.displayName}
-      subtitle={skill.description}
-      status={skillSourceLine(skill)}
-      accessory={
-        <SkillPermissionButton
-          skill={skill}
-          busy={permissions.saving === skill.id}
-          onPress={() => permissions.open(skill)}
-        />
-      }
-      testID={`settings-local-skill-row-${skill.id}`}
-    >
-      {skill.displayName === skill.id ? null : (
-        <SettingsRowNote>{`ID ${skill.id}`}</SettingsRowNote>
-      )}
-      <SettingsRowNote>{skillTraits(skill).join(' · ')}</SettingsRowNote>
-      <SettingsRowNote>{permissionLine(skill)}</SettingsRowNote>
-      {skill.allowedTools.length > 0 ? (
-        <SettingsRowNote tone="error">
-          {`Pre-approves ${skill.allowedTools.join(', ')}: they run without confirmation once the skill loads.`}
-        </SettingsRowNote>
-      ) : null}
-      <SettingsInlineActions
-        actions={[
-          {
-            key: 'details',
-            label: 'Details',
-            accessibilityLabel: `${skill.id} details`,
-            icon: 'information-circle-outline',
-            testID: `settings-local-skill-details-${skill.id}`,
-            onPress: () => router.push(routes.settingsSkill(profileId, skill.id, id)),
-          },
-          ...(skill.sourceKind === 'personal'
-            ? [
-                {
-                  key: 'remove',
-                  label: 'Remove',
-                  accessibilityLabel: `Remove ${skill.id}`,
-                  icon: 'trash-outline' as const,
-                  tone: 'destructive' as const,
-                  busy: removing === skill.id,
-                  testID: `settings-local-skill-remove-${skill.id}`,
-                  onPress: () => void remove(skill.id),
-                },
-              ]
-            : []),
-        ]}
-      />
-    </SettingsDetailRow>
+      skill={skill}
+      savingPermission={permissions.saving === skill.id}
+      removing={removing === skill.id}
+      onPermission={() => permissions.open(skill)}
+      onDetails={() => router.push(routes.settingsSkill(profileId, skill.id, workspaceId))}
+      onRemove={() => void remove(skill.id)}
+    />
   );
 
   return (
@@ -164,7 +122,7 @@ export function LocalSkillsScreen() {
         />
       </SettingsGroup>
       {workspaceId === null ? (
-        <SettingsGroup footer="Skills live in a workspace. Create or clone one from a chat’s workspace picker, then come back here.">
+        <SettingsGroup footer="Built-in and personal skills work even without a workspace. Create or clone a workspace from a chat’s workspace picker to add project skills.">
           <SettingsRow label="No workspaces yet" />
         </SettingsGroup>
       ) : (
@@ -174,55 +132,18 @@ export function LocalSkillsScreen() {
           footer="Allow, Ask, and Deny apply to every skill with that ID, in every workspace."
         />
       )}
-      {workspaceId === null ? null : error ? (
+      {error ? (
         <SettingsNotice text={error} action="Try again" onPress={reload} />
       ) : !listing ? (
         <SkillsLoading />
       ) : (
-        <>
-          <SettingsGroup
-            title="Project"
-            footer={`Read from opencode.json skills paths and catalogs, then ${PROJECT_SKILL_ROOTS.join(', ')}, in that order.`}
-            separatorInset={ICON_ROW_SEPARATOR_INSET}
-          >
-            {listing.skills
-              .filter((skill) => skill.source === 'project')
-              .map((skill) => row(skill, workspaceId))}
-            {listing.skills.some((skill) => skill.source === 'project') ? null : (
-              <SettingsCardNote>
-                <SettingsNoteText>
-                  {`No project skills in ${workspaceName ?? 'this workspace'}. Add a folder with a SKILL.md file, such as .github/skills/<name>/SKILL.md.`}
-                </SettingsNoteText>
-              </SettingsCardNote>
-            )}
-          </SettingsGroup>
-          <SettingsGroup
-            title="Personal"
-            footer="Personal skills are stored on this iPhone and work in every workspace. A project skill with the same ID wins. In place of gh skill install, clone a skills repository as a workspace, then add its skills here."
-            separatorInset={ICON_ROW_SEPARATOR_INSET}
-          >
-            {listing.skills
-              .filter((skill) => skill.source === 'personal')
-              .map((skill) => row(skill, workspaceId))}
-            <SettingsButtonRow
-              label="Add personal skill"
-              testID="settings-local-skill-add"
-              onPress={() => router.push(routes.settingsSkillImport(profileId, workspaceId))}
-            />
-          </SettingsGroup>
-          <Diagnostics
-            title="Skipped"
-            footer="The agent can’t use these. Fix the SKILL.md or config, or rename a shadowed skill."
-            diagnostics={listing.diagnostics.filter((entry) => entry.severity === 'skipped')}
-            testID="settings-local-skill-diagnostic"
-          />
-          <Diagnostics
-            title="Warnings"
-            footer="These skills still load. Fix them to keep them portable to GitHub Copilot and OpenCode."
-            diagnostics={listing.diagnostics.filter((entry) => entry.severity === 'warning')}
-            testID="settings-local-skill-warning"
-          />
-        </>
+        <SkillListingSections
+          listing={listing}
+          workspaceId={workspaceId}
+          workspaceName={workspaceName}
+          renderRow={row}
+          onAddPersonal={() => router.push(routes.settingsSkillImport(profileId, workspaceId))}
+        />
       )}
       <SettingsGroup title="Manage">
         <SettingsRow
@@ -239,6 +160,149 @@ export function LocalSkillsScreen() {
       </SettingsGroup>
       {permissions.sheet}
     </SettingsSubpage>
+  );
+}
+
+function SkillListingSections({
+  listing,
+  workspaceId,
+  workspaceName,
+  renderRow,
+  onAddPersonal,
+}: {
+  listing: LocalSkillListing;
+  workspaceId: string | null;
+  workspaceName: string | undefined;
+  renderRow: (skill: LocalSkillListEntry) => ReactElement;
+  onAddPersonal: () => void;
+}) {
+  const projectSkills = listing.skills.filter((skill) => skill.source === 'project');
+  const personalSkills = listing.skills.filter((skill) => skill.source === 'personal');
+  const builtInSkills = listing.skills.filter((skill) => skill.source === 'builtin');
+  return (
+    <>
+      {workspaceId === null ? null : (
+        <SettingsGroup
+          title="Project"
+          footer={`Read from opencode.json skills paths and catalogs, then ${PROJECT_SKILL_ROOTS.join(', ')}, in that order.`}
+          separatorInset={ICON_ROW_SEPARATOR_INSET}
+        >
+          {projectSkills.map(renderRow)}
+          {projectSkills.length > 0 ? null : (
+            <SettingsCardNote>
+              <SettingsNoteText>
+                {`No project skills in ${workspaceName ?? 'this workspace'}. Add a folder with a SKILL.md file, such as .github/skills/<name>/SKILL.md.`}
+              </SettingsNoteText>
+            </SettingsCardNote>
+          )}
+        </SettingsGroup>
+      )}
+      <SettingsGroup
+        title="Personal"
+        footer="Personal skills are stored on this iPhone and work in every workspace, even before you add a workspace. A project skill with the same ID wins. Create one directly here or import from a workspace."
+        separatorInset={ICON_ROW_SEPARATOR_INSET}
+      >
+        {personalSkills.map(renderRow)}
+        <SettingsButtonRow
+          label="Add personal skill"
+          testID="settings-local-skill-add"
+          onPress={onAddPersonal}
+        />
+      </SettingsGroup>
+      {builtInSkills.length > 0 ? (
+        <SettingsGroup
+          title="Built-in"
+          footer="Shipped with DapperCode and available in every workspace. Built-in skills can’t be edited or removed, but you can change their permission."
+          separatorInset={ICON_ROW_SEPARATOR_INSET}
+        >
+          {builtInSkills.map(renderRow)}
+        </SettingsGroup>
+      ) : null}
+      <Diagnostics
+        title="Skipped"
+        footer="The agent can’t use these. Fix the SKILL.md or config, or rename a shadowed skill."
+        diagnostics={listing.diagnostics.filter((entry) => entry.severity === 'skipped')}
+        testID="settings-local-skill-diagnostic"
+      />
+      <Diagnostics
+        title="Warnings"
+        footer="These skills still load. Fix them to keep them portable to GitHub Copilot and OpenCode."
+        diagnostics={listing.diagnostics.filter((entry) => entry.severity === 'warning')}
+        testID="settings-local-skill-warning"
+      />
+    </>
+  );
+}
+
+const DIAGNOSTIC_SOURCE: Record<LocalSkillDiagnostic['source'], string> = {
+  project: 'Project',
+  personal: 'Personal',
+  builtin: 'Built-in',
+};
+
+function SkillRow({
+  skill,
+  savingPermission,
+  removing,
+  onPermission,
+  onDetails,
+  onRemove,
+}: {
+  skill: LocalSkillListEntry;
+  savingPermission: boolean;
+  removing: boolean;
+  onPermission: () => void;
+  onDetails: () => void;
+  onRemove: () => void;
+}) {
+  return (
+    <SettingsDetailRow
+      icon={skillIcon(skill)}
+      title={skill.displayName}
+      subtitle={skill.description}
+      status={skillSourceLine(skill)}
+      accessory={
+        <SkillPermissionButton skill={skill} busy={savingPermission} onPress={onPermission} />
+      }
+      testID={`settings-local-skill-row-${skill.id}`}
+    >
+      {skill.displayName === skill.id ? null : (
+        <SettingsRowNote>{`ID ${skill.id}`}</SettingsRowNote>
+      )}
+      <SettingsRowNote>{skillTraits(skill).join(' · ')}</SettingsRowNote>
+      <SettingsRowNote>{permissionLine(skill)}</SettingsRowNote>
+      {skill.allowedTools.length > 0 ? (
+        <SettingsRowNote tone="error">
+          {`Pre-approves ${skill.allowedTools.join(', ')}: they run without confirmation once the skill loads.`}
+        </SettingsRowNote>
+      ) : null}
+      <SettingsInlineActions
+        actions={[
+          {
+            key: 'details',
+            label: 'Details',
+            accessibilityLabel: `${skill.id} details`,
+            icon: 'information-circle-outline',
+            testID: `settings-local-skill-details-${skill.id}`,
+            onPress: onDetails,
+          },
+          ...(skill.sourceKind === 'personal'
+            ? [
+                {
+                  key: 'remove',
+                  label: 'Remove',
+                  accessibilityLabel: `Remove ${skill.id}`,
+                  icon: 'trash-outline' as const,
+                  tone: 'destructive' as const,
+                  busy: removing,
+                  testID: `settings-local-skill-remove-${skill.id}`,
+                  onPress: onRemove,
+                },
+              ]
+            : []),
+        ]}
+      />
+    </SettingsDetailRow>
   );
 }
 
@@ -264,7 +328,7 @@ function Diagnostics({
           icon="warning-outline"
           title={diagnostic.location}
           subtitle={diagnostic.message}
-          status={diagnostic.source === 'personal' ? 'Personal' : 'Project'}
+          status={DIAGNOSTIC_SOURCE[diagnostic.source]}
           testID={testID}
         />
       ))}
