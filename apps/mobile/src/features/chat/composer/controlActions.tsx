@@ -35,7 +35,7 @@ export type MainScreenComposerControlActionsContext = MainScreenModeConfiguratio
 export function useMainScreenComposerControlActions(
   context: MainScreenComposerControlActionsContext,
 ) {
-  const { modelLibrary } = useAtomValue(activeProfileFeaturesAtom);
+  const { attachments, modelLibrary } = useAtomValue(activeProfileFeaturesAtom);
   const {
     activeServiceTier,
     activeAgentId,
@@ -271,7 +271,7 @@ export function useMainScreenComposerControlActions(
 
   const attachmentMenuOptions = useMemo<SelectionSheetOption[]>(
     () => [
-      ...(hasFailedAttachmentUploads
+      ...(attachments && hasFailedAttachmentUploads
         ? [
             {
               key: 'retry-uploads',
@@ -296,38 +296,43 @@ export function useMainScreenComposerControlActions(
           attachmentController.requestMenuAction('workspace-path');
         },
       },
-      {
-        key: 'phone-file',
-        title: 'Pick file from device',
-        description: `Import a document or asset, up to ${ATTACHMENT_MAX_LABEL}.`,
-        icon: 'document-outline',
-        disabled: attachmentControlsDisabled,
-        onPress: () => {
-          attachmentController.requestMenuAction('phone-file');
-        },
-      },
-      {
-        key: 'phone-image',
-        title: 'Pick image from device',
-        description: `Resize and compress an image, up to ${ATTACHMENT_MAX_LABEL}.`,
-        icon: 'image-outline',
-        disabled: attachmentControlsDisabled,
-        onPress: () => {
-          attachmentController.requestMenuAction('phone-image');
-        },
-      },
-      {
-        key: 'phone-camera',
-        title: 'Take photo',
-        description: `Capture, resize, and compress a photo, up to ${ATTACHMENT_MAX_LABEL}.`,
-        icon: 'camera-outline',
-        disabled: attachmentControlsDisabled,
-        onPress: () => {
-          attachmentController.requestMenuAction('phone-camera');
-        },
-      },
+      ...(attachments
+        ? [
+            {
+              key: 'phone-file',
+              title: 'Pick file from device',
+              description: `Import a document or asset, up to ${ATTACHMENT_MAX_LABEL}.`,
+              icon: 'document-outline' as const,
+              disabled: attachmentControlsDisabled,
+              onPress: () => {
+                attachmentController.requestMenuAction('phone-file');
+              },
+            },
+            {
+              key: 'phone-image',
+              title: 'Pick image from device',
+              description: `Resize and compress an image, up to ${ATTACHMENT_MAX_LABEL}.`,
+              icon: 'image-outline' as const,
+              disabled: attachmentControlsDisabled,
+              onPress: () => {
+                attachmentController.requestMenuAction('phone-image');
+              },
+            },
+            {
+              key: 'phone-camera',
+              title: 'Take photo',
+              description: `Capture, resize, and compress a photo, up to ${ATTACHMENT_MAX_LABEL}.`,
+              icon: 'camera-outline' as const,
+              disabled: attachmentControlsDisabled,
+              onPress: () => {
+                attachmentController.requestMenuAction('phone-camera');
+              },
+            },
+          ]
+        : []),
     ],
     [
+      attachments,
       attachmentController,
       attachmentControlsDisabled,
       hasFailedAttachmentUploads,

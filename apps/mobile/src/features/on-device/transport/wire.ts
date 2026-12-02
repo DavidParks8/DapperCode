@@ -7,6 +7,7 @@ import type { LocalRunSnapshot } from '../runtime/agentLoop';
 import { hasLocalInterruptionNotice } from '../runtime/agentPolicy';
 import type { LocalChild, LocalMessage, LocalThread } from '../runtime/types';
 import type { LocalWorkspace } from '../workspaces/types';
+import type { LocalTurnInputBlock } from './params';
 import {
   describeLocalToolMessage,
   localToolCalls,
@@ -247,11 +248,19 @@ function preview(thread: LocalThread): string {
   return '';
 }
 
+export interface LocalLiveTurnInput {
+  threadId: string;
+  turnId: string;
+  input: LocalTurnInputBlock[];
+}
+
 export interface LocalThreadProjectionContext {
   workspaces: readonly LocalWorkspace[];
   models: readonly LocalModelDefinition[];
   /** The active run, so a turn that is still loading its model can be found and stopped. */
   run?: Pick<LocalRunSnapshot, 'phase' | 'threadId' | 'turnId'>;
+  /** Exact input blocks accepted for the live turn, so delivery checks match mention paths. */
+  liveTurnInput?: LocalLiveTurnInput | null;
   /** Cached skill slash commands for a workspace (or without one); see `LocalAgentPort.commands`. */
   commands: (workspaceId: string | null, refresh?: boolean) => Readonly<RawAcpSnapshot['commands']>;
 }
@@ -348,26 +357,36 @@ function failedTurn(thread: LocalThread): Pick<RawThread, 'turns'> | Record<stri
  * confirm an accepted message. History itself comes from the ACP snapshot. A send or retry that is
  * still loading its model has recorded nothing yet, but it is listed too so Stop can cancel the load.
  */
+function liveTurnContent(
+  thread: LocalThread,
+  lastUser: LocalMessage | undefined,
+  liveTurnInput?: LocalThreadProjectionContext['liveTurnInput'],
+): LocalTurnInputBlock[] | null {
+  if (!lastUser) {
+    return null;
+  }
+  const matches =
+    liveTurnInput?.threadId === thread.id &&
+    liveTurnInput.turnId === thread.activeTurnId &&
+    liveTurnInput.input.length > 0;
+  return matches ? liveTurnInput.input : [{ type: 'text', text: lastUser.content }];
+}
+
 function liveTurn(
   thread: LocalThread,
   run: LocalThreadProjectionContext['run'],
+  liveTurnInput?: LocalThreadProjectionContext['liveTurnInput'],
 ): Pick<RawThread, 'turns'> | null {
   if (thread.status === 'running' && thread.activeTurnId) {
     const lastUser = [...thread.messages].reverse().find((message) => message.role === 'user');
+    const content = liveTurnContent(thread, lastUser, liveTurnInput);
     return {
       turns: [
         {
           id: thread.activeTurnId,
           status: 'inProgress',
-          items: lastUser
-            ? [
-                {
-                  type: 'userMessage' as const,
-                  id: lastUser.id,
-                  content: [{ type: 'text', text: lastUser.content }],
-                },
-              ]
-            : [],
+          items:
+            lastUser && content ? [{ type: 'userMessage' as const, id: lastUser.id, content }] : [],
         },
       ],
     };
@@ -487,7 +506,7 @@ export function localThreadSnapshot(
   const turnId = thread.status === 'running' ? thread.activeTurnId : null;
   return {
     ...localThreadSummary(thread, context),
-    ...(liveTurn(thread, context.run) ?? failedTurn(thread)),
+    ...(liveTurn(thread, context.run, context.liveTurnInput) ?? failedTurn(thread)),
     acpSnapshot: {
       version: 2,
       timeline,

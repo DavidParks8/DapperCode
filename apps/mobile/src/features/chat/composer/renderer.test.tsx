@@ -11,6 +11,9 @@ import { READABLE_COLUMN_WIDTH, type WindowTraits } from '@shell/layout/windowLa
 import { sidebarHiddenAtom } from '@shell/state/appState/settings';
 import { windowTraitsAtom } from '@shell/state/layout/atoms';
 import { createTestStore, withAppStore } from '@shell/state/testing';
+import { createDefaultAppStateData } from '@shell/state/appState';
+import { localProfileAvailableAtom } from '@shell/state/bridge/atoms';
+import { LOCAL_PROFILE_ID } from '@shell/state/localProfile';
 import type { BridgeUiSurface } from '@bridge/types/types';
 import type { AppStore } from '@shell/state/types';
 import { keyboardVisibleAtom } from '../state/composer';
@@ -51,6 +54,7 @@ function baseContext(
     attachmentControlsDisabled: false,
     attachmentController: {
       pasteScopeKey: 'test-scope',
+      openPathModal: jest.fn(),
       pasteImage: jest.fn(),
       setPasteBusy: jest.fn(),
       pasteError: jest.fn(),
@@ -440,6 +444,43 @@ describe('mainScreenComposerRenderer suggestion surfaces', () => {
               true),
       ),
     ).toHaveLength(1);
+    act(() => tree.unmount());
+  });
+
+  it('enables the plus button for workspace paths on device while keeping image paste disabled', () => {
+    const data = createDefaultAppStateData();
+    data.bridgeProfiles = { activeProfileId: LOCAL_PROFILE_ID, profiles: [] };
+    const store = createTestStore({ data });
+    store.set(localProfileAvailableAtom, true);
+    const context = baseContext({ draft: 'Check this file' });
+    const tree = render(context, false, store);
+
+    const addButtons = root(tree).findAll(
+      (node) =>
+        node.props['accessibilityLabel'] === 'Add attachment' &&
+        typeof node.props['onPress'] === 'function',
+    );
+    expect(addButtons).toHaveLength(1);
+    const addButton = requireTestValue(addButtons[0], 'add attachment button');
+    expect(addButton.props['disabled']).toBe(false);
+    expect(addButton.props['accessibilityState']).toMatchObject({ disabled: false });
+
+    act(() => (addButton.props['onPress'] as () => void)());
+    expect(context.attachmentController.openPathModal).toHaveBeenCalledTimes(1);
+    expect(context.openAttachmentMenu).not.toHaveBeenCalled();
+
+    const paste = tree.root.findByType(ComposerPasteView)
+      .props as unknown as ComposerPasteViewProps;
+    expect(paste.enabled).toBe(false);
+    act(() =>
+      paste.onPasteImage?.({
+        nativeEvent: { scopeKey: 'test-scope', uri: 'file:///photo.png', width: 10, height: 10 },
+      }),
+    );
+    expect(context.attachmentController.pasteImage).toHaveBeenCalledWith(
+      { scopeKey: 'test-scope', uri: 'file:///photo.png', width: 10, height: 10 },
+      false,
+    );
     act(() => tree.unmount());
   });
 

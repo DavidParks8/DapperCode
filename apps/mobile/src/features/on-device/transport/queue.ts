@@ -12,6 +12,7 @@ import {
   busyOtherChatError,
   canAutoDispatchQueue,
   emptyQueueRuntime,
+  findDuplicateQueueSubmission,
   findOtherDispatchingThread,
   hasAnyQueueDispatchInFlight,
   invalidQueueParam,
@@ -28,7 +29,7 @@ import {
   type LocalQueuedEntry,
   type ThreadQueueRuntime,
 } from './queueHandlers';
-import { startLocalTurn } from './turnStart';
+import { localTurnInput, startLocalTurn } from './turnStart';
 
 /**
  * In-process message queue and mid-turn steering coordinator for the on-device transport.
@@ -48,6 +49,11 @@ export class LocalThreadQueue {
     ) => Promise<void>,
     private readonly publish: (notification: LocalNotification) => void,
     private readonly onQueuedDispatch?: (submissionId: string) => void,
+    private readonly onTurnStarted?: (
+      threadId: string,
+      turnId: string,
+      turnStart: RpcParams,
+    ) => void,
   ) {}
 
   read(threadId: string): BridgeThreadQueueState {
@@ -85,7 +91,9 @@ export class LocalThreadQueue {
       return state.dispatchingPromise;
     }
     const latest = this.port.thread(thread.id) ?? thread;
-    const duplicate = this.findDuplicateSubmission(latest, state, submissionId);
+    const duplicate = findDuplicateQueueSubmission(latest, state, submissionId, () =>
+      this.read(thread.id),
+    );
     if (duplicate) {
       return duplicate;
     }
@@ -136,7 +144,9 @@ export class LocalThreadQueue {
         this.port.thread(threadId) ?? latest,
         content,
         submissionId,
+        turnStart,
       );
+      this.onTurnStarted?.(threadId, turnId, turnStart);
       state.lastError = null;
       finished = true;
       this.finishDispatch(threadId, state, true);
@@ -312,29 +322,6 @@ export class LocalThreadQueue {
     }
   }
 
-  private findDuplicateSubmission(
-    thread: LocalThread,
-    state: ThreadQueueRuntime,
-    submissionId: string,
-  ): BridgeThreadQueueSendResponse | null {
-    const inQueue =
-      state.dispatchingSubmissionId === submissionId ||
-      state.items.some((entry) => entry.submissionId === submissionId) ||
-      state.pendingSteers.some((entry) => entry.submissionId === submissionId);
-    if (inQueue) {
-      return { submissionId, disposition: 'queued', turnId: null, queue: this.read(thread.id) };
-    }
-    if (thread.messages.some((message) => message.id === `user-${submissionId}`)) {
-      return {
-        submissionId,
-        disposition: 'sent',
-        turnId: thread.activeTurnId ?? `submission-${thread.lastSubmissionId ?? submissionId}`,
-        queue: this.read(thread.id),
-      };
-    }
-    return null;
-  }
-
   private enqueueItem(
     threadId: string,
     state: ThreadQueueRuntime,
@@ -472,7 +459,11 @@ export class LocalThreadQueue {
     this.broadcast(threadId);
     try {
       this.onQueuedDispatch?.(item.submissionId);
-      const delivered = await this.port.steer(threadId, item.content, item.submissionId);
+      const current = this.port.thread(threadId);
+      const steerInput = current
+        ? localTurnInput(this.port, current, item.content, item.turnStart)
+        : item.content;
+      const delivered = await this.port.steer(threadId, steerInput, item.submissionId);
       state.steeringInFlight = false;
       state.inFlightSteerId = null;
       if (!this.isCurrent(threadId, state)) {
@@ -543,7 +534,7 @@ export class LocalThreadQueue {
         return;
       }
       this.onQueuedDispatch?.(item.submissionId);
-      await startLocalTurn(this.port, latest, item.content, item.submissionId);
+      await startLocalTurn(this.port, latest, item.content, item.submissionId, item.turnStart);
       finished = true;
     } catch (error) {
       if (!this.isCurrent(threadId, state)) {

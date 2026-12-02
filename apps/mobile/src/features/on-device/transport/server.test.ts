@@ -1959,4 +1959,79 @@ describe('LocalBridgeServer workspace paths', () => {
       cwd: path(LOCAL_UNAVAILABLE_WORKSPACE),
     });
   });
+
+  it('forwards workspace file mentions on immediate, queued, edited, and steered sends', async () => {
+    const { server, port } = setup();
+    const threadId = await createChat(server, 'create-mentions');
+
+    // Immediate queue send strips the presented workspace root for local file tools and preserves
+    // the exact input blocks in liveTurn so HostBridgeApiClient confirms delivery immediately.
+    const immediateInput = [
+      { type: 'text', text: 'Explain this file', text_elements: [] },
+      { type: 'mention', name: 'app.ts', path: `${DEMO}/src/app.ts` },
+    ];
+    const started = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-mention-1',
+      content: 'Explain this file',
+      turnStart: { threadId, input: immediateInput },
+    })) as { disposition: string; turnId: string };
+    expect(started.disposition).toBe('sent');
+    expect(port.calls).toContain(`send:${threadId}:Explain this file\n[file: src/app.ts]`);
+
+    const live = (await server.request('thread/read', { threadId })) as {
+      thread: { turns?: { id: string; items: { type: string; content: unknown[] }[] }[] };
+    };
+    expect(live.thread.turns?.[0]).toMatchObject({
+      id: started.turnId,
+      items: [
+        expect.objectContaining({
+          type: 'userMessage',
+          content: [
+            { type: 'text', text: 'Explain this file' },
+            { type: 'mention', name: 'app.ts', path: `${DEMO}/src/app.ts` },
+          ],
+        }),
+      ],
+    });
+
+    // Queued message with a mention keeps the mention across edit + steer.
+    const queued = (await server.request('bridge/thread/queue/send', {
+      threadId,
+      submissionId: 'submit-mention-2',
+      content: 'Check this too',
+      turnStart: {
+        threadId,
+        input: [
+          { type: 'text', text: 'Check this too', text_elements: [] },
+          { type: 'mention', name: 'README.md', path: `${DEMO}/README.md` },
+        ],
+      },
+    })) as { disposition: string; queue: { items: { id: string; content: string }[] } };
+    expect(queued.disposition).toBe('queued');
+    expect(queued.queue.items[0]?.content).toBe('Check this too');
+    const itemId = queued.queue.items[0]!.id;
+
+    await server.request('bridge/thread/queue/edit/start', { threadId, itemId });
+    await server.request('bridge/thread/queue/edit/commit', {
+      threadId,
+      itemId,
+      content: 'Summarize exports',
+    });
+    await server.request('bridge/thread/queue/steer', { threadId, itemId });
+    await tick();
+    expect(port.calls).toContain(`steer:${threadId}:Summarize exports\n[file: README.md]`);
+
+    // Direct turn/start also includes workspace-relative mentions (including the workspace root).
+    port.settle(threadId, 'complete');
+    await server.request('turn/start', {
+      threadId,
+      submissionId: 'submit-mention-3',
+      input: [
+        { type: 'text', text: 'Inspect root', text_elements: [] },
+        { type: 'mention', name: 'Demo', path: DEMO },
+      ],
+    });
+    expect(port.calls).toContain(`send:${threadId}:Inspect root\n[file: .]`);
+  });
 });

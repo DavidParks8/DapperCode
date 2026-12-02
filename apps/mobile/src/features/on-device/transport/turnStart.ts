@@ -1,6 +1,26 @@
 import type { LocalThread } from '../runtime/types';
 import { failure, interruptedBeforeStart, LOCAL_RPC_ERROR, LocalRpcError } from './errors';
+import { formatLocalTurnInput, type RpcParams } from './params';
 import type { LocalAgentPort } from './port';
+import { localThreadPath } from './wire';
+
+export function settledThreadStatusType(thread: LocalThread): 'completed' | 'failed' | 'idle' {
+  if (thread.status === 'complete') {
+    return 'completed';
+  }
+  return thread.status === 'failed' ? 'failed' : 'idle';
+}
+
+export function localTurnInput(
+  port: LocalAgentPort,
+  thread: LocalThread,
+  content: string,
+  turnStart?: RpcParams,
+): string {
+  return turnStart
+    ? formatLocalTurnInput(content, turnStart, localThreadPath(thread, port.workspaces()))
+    : content;
+}
 
 /**
  * Starts a local turn and resolves with its turn id once the user message is part of the thread;
@@ -12,8 +32,10 @@ export function startLocalTurn(
   thread: LocalThread,
   content: string,
   submissionId: string,
+  turnStart?: RpcParams,
 ): Promise<string> {
-  if (!content.trim()) {
+  const formatted = localTurnInput(port, thread, content, turnStart);
+  if (!formatted.trim()) {
     return Promise.reject(
       new LocalRpcError(LOCAL_RPC_ERROR.invalidParams, 'Enter a message.', {
         error: 'on_device_failed',
@@ -46,7 +68,7 @@ export function startLocalTurn(
       const latest = port.thread(thread.id);
       resolve(latest?.activeTurnId ?? port.run().turnId ?? `submission-${submissionId}`);
     };
-    port.send(thread.id, content, submissionId, accept).then(
+    port.send(thread.id, formatted, submissionId, accept).then(
       () => {
         // A run stopped while its model loaded ends without recording the message.
         const recorded = port

@@ -178,10 +178,11 @@ export function useMainScreenComposerRenderer(context: MainScreenComposerRendere
     queueActionKind === 'editStart' ||
     queueActionKind === 'editCommit' ||
     queueActionKind === 'editCancel';
-  // Profiles without an attachment upload endpoint (the local profile) cannot attach or paste.
+  // Profiles without an attachment upload endpoint (the local profile) still support workspace
+  // file references via +, while device uploads and image paste stay disabled.
   const attachmentsSupported = useAtomValue(activeProfileFeaturesAtom).attachments;
-  const pasteDisabled =
-    !attachmentsSupported || editingQueuedMessage || queueActionKind === 'editStart';
+  const editingQueued = editingQueuedMessage || queueActionKind === 'editStart';
+  const pasteDisabled = !attachmentsSupported || editingQueued;
   const turnActive = isTurnLoading || isTurnLikelyRunning || stoppingTurn;
   const showStopButton = !isPendingChatId(selectedChat?.id) && turnActive;
   const failedTurnRetry = useFailedTurnRetry({
@@ -281,7 +282,9 @@ export function useMainScreenComposerRenderer(context: MainScreenComposerRendere
         onStop={() => handleStopTurn()}
         showStopButton={showStopButton}
         isStopping={stoppingTurn}
-        onAttachPress={openAttachmentMenu}
+        onAttachPress={
+          attachmentsSupported ? openAttachmentMenu : attachmentController.openPathModal
+        }
         pasteScopeKey={attachmentController.pasteScopeKey}
         onPasteImage={({ nativeEvent }) => {
           void attachmentController.pasteImage(nativeEvent, !pasteDisabled);
@@ -296,7 +299,8 @@ export function useMainScreenComposerRenderer(context: MainScreenComposerRendere
             attachmentController.pasteError(nativeEvent);
           }
         }}
-        attachDisabled={attachmentControlsDisabled || pasteDisabled}
+        attachDisabled={attachmentControlsDisabled || editingQueued}
+        pasteDisabled={pasteDisabled}
         attachments={composerAttachments}
         onRemoveAttachment={removeComposerAttachment}
         isLoading={isLoading}

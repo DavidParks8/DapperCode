@@ -10,6 +10,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { useCallback } from 'react';
 import { Platform, View } from 'react-native';
 import { SelectionSheet } from '@shared/ui/SelectionSheet';
+import { activeProfileFeaturesAtom } from '@shell/state/bridge/atoms';
 import { useSceneHorizontalInsets } from '@shell/layout/useShellLayout';
 import { ChatTranscriptView, type ChatTranscriptViewProps } from './ChatTranscriptView';
 import { ComposeView } from '../screen/Presentation';
@@ -185,13 +186,18 @@ function MainScreenSelectionSheets({
   setAgentThreadMenuVisible,
   setCollaborationModeMenuVisible,
 }: SelectionSheetsProps) {
+  const { attachments } = useAtomValue(activeProfileFeaturesAtom);
   return (
     <>
       <SelectionSheet
         visible={attachmentMenuVisible}
         eyebrow="Attachments"
         title="Add context"
-        subtitle="Bring in a workspace path, a file, a saved image, or a fresh photo."
+        subtitle={
+          attachments
+            ? 'Bring in a workspace path, a file, a saved image, or a fresh photo.'
+            : 'Reference a file or folder from the current workspace.'
+        }
         options={attachmentMenuOptions}
         presentation="expanded"
         onClose={attachmentController.closeMenu}
