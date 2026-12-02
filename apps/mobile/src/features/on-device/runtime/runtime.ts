@@ -288,6 +288,9 @@ export class OnDeviceRuntime {
     );
   }
 
+  steerMessage = (id: string, text: string, submissionId: string): Promise<boolean> =>
+    this.loop.steer(id, text, submissionId);
+
   retryTurn(id: string): Promise<LocalThread> {
     return this.runActivity.run(
       () => this.admitTurn(id, 'retrying'),

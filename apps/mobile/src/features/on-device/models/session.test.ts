@@ -292,6 +292,34 @@ test('stop remains stopping until the native worker settles and suppresses late 
   );
 });
 
+test('stop handles native stopCompletion returning undefined without crashing late token callbacks', async () => {
+  const h = harness();
+  await h.session.load(small.id);
+  const pending = deferred<LocalModelReply>();
+  const started = deferred<void>();
+  let emit: ((value: TokenData) => void) | undefined;
+  // Real llama.rn's llamaStopCompletion returns undefined synchronously rather than a Promise.
+  h.initial.stopCompletion.mockImplementation(
+    (() => undefined) as unknown as () => Promise<undefined>,
+  );
+  h.initial.completion.mockImplementation((_params, callback) => {
+    emit = callback;
+    started.resolve();
+    return pending.promise;
+  });
+  const update = jest.fn();
+  const operation = h.session.generate(messages, [], update);
+  const interrupted = operation.catch((error: unknown) => error);
+  await started.promise;
+  const stopped = h.session.stop();
+  expect(() => emit?.({ token: 'late', accumulated_text: 'late', content: 'late' })).not.toThrow();
+  expect(update).not.toHaveBeenCalled();
+  pending.resolve({ ...reply, interrupted: true });
+  await stopped;
+  expect(await interrupted).toBeInstanceOf(LocalModelInterrupted);
+  expect(h.session.snapshot().phase).toBe('ready');
+});
+
 test('disposal during loading waits for and releases the unpublished native context', async () => {
   const h = harness();
   const pending = deferred<LocalModelContext>();

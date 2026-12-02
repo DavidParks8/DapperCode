@@ -157,6 +157,12 @@ export type LocalToolExecutor = (
 ) => Promise<unknown>;
 export type LocalToolApprovalPolicy = (name: string, args?: unknown) => LocalToolPermission | null;
 
+export interface LocalSteerRequest {
+  text: string;
+  submissionId: string;
+  resolve: (delivered: boolean) => void;
+}
+
 /** In-process turn ownership; this state is never serialized into thread documents. */
 export interface LocalAgentRun {
   threadId: string;
@@ -164,9 +170,14 @@ export interface LocalAgentRun {
   modelId: string;
   turnId: string;
   submissionId: string | null;
+  started: boolean;
+  generating: boolean;
+  activeTools: number;
   stopped: boolean;
   /** Why the run was stopped when it was not the user's choice; shown with the interruption. */
   stopReason?: string;
+  steerInterrupt: boolean;
+  pendingSteers: LocalSteerRequest[];
   promise: Promise<LocalThread> | null;
   interrupt: Promise<never>;
   signalStop: () => void;

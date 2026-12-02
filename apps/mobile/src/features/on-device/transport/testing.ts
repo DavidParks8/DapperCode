@@ -8,6 +8,7 @@ import { IDLE_LOCAL_RUN as IDLE, type LocalMessage, type LocalThread } from '../
 import { OnDeviceNativeError } from '../native/services.errors';
 import type { LocalWorkspace, LocalWorkspaceSize } from '../workspaces/types';
 import type { LocalAgentPort, LocalFilesPort, LocalGitPort, LocalWorkspaceAdminPort } from './port';
+import { createFakeGitPort } from './testingGit';
 
 /** A typed native failure, as the native module reports it, for tests outside `on-device`. */
 export function fakeNativeError(
@@ -57,90 +58,7 @@ export class FakeAgentPort implements LocalAgentPort {
     reject: (error: Error) => void;
   } | null = null;
   readonly calls: string[] = [];
-  readonly git: LocalGitPort = {
-    status: async () => ({
-      branch: 'main',
-      clean: false,
-      raw: ' M README.md',
-      files: [
-        {
-          path: 'README.md',
-          indexStatus: ' ',
-          worktreeStatus: 'M',
-          staged: false,
-          unstaged: true,
-          untracked: false,
-        },
-      ],
-      truncated: false,
-      totalFiles: 1,
-      omittedFiles: 0,
-      maxFiles: 500,
-      maxBytes: 1_000_000,
-      stagedFiles: 0,
-      hasOrigin: false,
-      origin: null,
-      upstream: null,
-      ahead: null,
-      behind: null,
-      detached: false,
-      unborn: false,
-    }),
-    diff: async () => ({
-      diff: 'diff --git a/README.md b/README.md\n+hello\n',
-      truncated: false,
-      originalBytes: 40,
-      returnedBytes: 40,
-      maxBytes: 1_000_000,
-    }),
-    history: async () => ({
-      commits: [1, 2, 3].map((index) => ({
-        hash: `hash-${String(index)}`,
-        shortHash: `h${String(index)}`,
-        subject: `Commit ${String(index)}`,
-        authorName: 'Ada',
-        authoredAt: '2026-10-01T00:00:00.000Z',
-        refNames: [],
-        isHead: index === 1,
-      })),
-    }),
-    branches: async () => ({
-      branches: [{ name: 'main', remote: false, current: true }],
-    }),
-    stage: async (...args: unknown[]) => {
-      this.calls.push(`git.stage:${JSON.stringify(args)}`);
-    },
-    unstage: async (...args: unknown[]) => {
-      this.calls.push(`git.unstage:${JSON.stringify(args)}`);
-    },
-    commit: async (...args: unknown[]) => {
-      this.calls.push(`git.commit:${JSON.stringify(args)}`);
-    },
-    switchBranch: async (...args: unknown[]) => {
-      this.calls.push(`git.switchBranch:${JSON.stringify(args)}`);
-    },
-    push: async (...args: unknown[]) => {
-      this.calls.push(`git.push:${JSON.stringify(args)}`);
-    },
-    fetch: async (...args: unknown[]) => {
-      this.calls.push(`git.fetch:${JSON.stringify(args)}`);
-    },
-    pull: async (...args: unknown[]) => {
-      this.calls.push(`git.pull:${JSON.stringify(args)}`);
-      return { outcome: 'fast-forwarded', from: 'aaaaaaa', to: 'bbbbbbbbbb' };
-    },
-    init: async (id: string, ...args: unknown[]) => {
-      this.calls.push(`git.init:${JSON.stringify([id, ...args])}`);
-      const workspace = this.workspaceList.find((entry) => entry.id === id);
-      return { id, name: workspace?.name ?? id, isRepository: true };
-    },
-    discard: async (...args: unknown[]) => {
-      this.calls.push(`git.discard:${JSON.stringify(args)}`);
-    },
-    createBranch: async (...args: unknown[]) => {
-      this.calls.push(`git.createBranch:${JSON.stringify(args)}`);
-    },
-  };
+  readonly git: LocalGitPort = createFakeGitPort(this.calls, () => this.workspaceList);
   networkValue: 'online' | 'offline' | 'unknown' = 'online';
   /** Workspace files keyed by `${workspaceId}:${path}`; directories are implied by their files. */
   readonly fileMap = new Map<string, string>();
@@ -338,7 +256,14 @@ export class FakeAgentPort implements LocalAgentPort {
    * `failModelLoad`; otherwise it completes immediately after the `preparing` notification.
    */
   holdModelLoad = false;
+  holdSteer = false;
   private loading: { threadId: string; begin: () => void } | null = null;
+  private pendingSteer: {
+    id: string;
+    text: string;
+    submissionId: string;
+    resolve: (delivered: boolean) => void;
+  } | null = null;
 
   send = (id: string, text: string, submissionId: string, accepted: () => void) => {
     this.calls.push(`send:${id}:${text}`);
@@ -362,6 +287,45 @@ export class FakeAgentPort implements LocalAgentPort {
       accepted();
     });
   };
+
+  steer = (id: string, text: string, submissionId: string): Promise<boolean> => {
+    this.calls.push(`steer:${id}:${text}`);
+    if (this.runValue.threadId !== id || this.runValue.phase === 'idle') {
+      return Promise.resolve(false);
+    }
+    if (!this.holdSteer) {
+      this.appendSteerUser(id, text, submissionId);
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      this.pendingSteer = { id, text, submissionId, resolve };
+    });
+  };
+
+  finishSteer(delivered = true): void {
+    const steer = this.pendingSteer;
+    this.pendingSteer = null;
+    if (!steer) {
+      return;
+    }
+    const active =
+      delivered && this.runValue.threadId === steer.id && this.runValue.phase !== 'idle';
+    if (active) {
+      this.appendSteerUser(steer.id, steer.text, steer.submissionId);
+    }
+    steer.resolve(active);
+  }
+
+  private appendSteerUser(id: string, text: string, submissionId: string): void {
+    this.change(id, (thread) => ({
+      ...thread,
+      lastSubmissionId: submissionId,
+      messages: [
+        ...thread.messages,
+        { id: `user-${submissionId}`, role: 'user', content: text, createdAt: this.now() },
+      ],
+    }));
+  }
 
   stop = async () => {
     this.calls.push('stop');

@@ -32,14 +32,16 @@ import {
 } from './delegation';
 import { IDLE_LOCAL_RUN as IDLE } from './types';
 import {
-  abandonLocalRun,
-  awaitStoppedRun,
   clearLocalInterruptionNotice,
+  createLocalAgentRun,
+  enqueueLocalSteer,
+  ensureLocalRunModelReady,
   localConversationTitle,
-  localRunFailureSettlement,
+  localSteerBindings,
   interruptLocalRun,
   type LocalThreadSettlement,
   runLocalRounds,
+  settleLocalRunFailure,
   settledLocalThread,
 } from './agentPolicy';
 
@@ -205,9 +207,13 @@ export class LocalAgentLoop {
         return;
       }
     }
-    const pending = this.active?.approval;
-    if (!pending || pending.callId !== callId) {
+    const run = this.active;
+    const pending = run?.approval;
+    if (!run || !pending || pending.callId !== callId) {
       throw new Error('This approval request is no longer pending.');
+    }
+    if (!run.stopped) {
+      this.publish(run, approved ? 'tool' : 'preparing', approved ? this.value.toolName : null);
     }
     pending.resolve(approved);
   }
@@ -227,6 +233,12 @@ export class LocalAgentLoop {
     });
   }
 
+  /** Steers the active run on `id` with a new user message; resolves false if the run settled first. */
+  steer(id: string, input: string, submissionId: string): Promise<boolean> {
+    const args = [this.threads, this.active, Boolean(this.childAgent)] as const;
+    return enqueueLocalSteer(...args, () => this.model.stop(), id, input, submissionId);
+  }
+
   /** Stops the active run; `reason` replaces the default interruption message. */
   async stop(reason?: string): Promise<void> {
     const run = this.active;
@@ -237,7 +249,10 @@ export class LocalAgentLoop {
       run.stopReason = reason;
     }
     run.stopped = true;
-    this.publish(run, 'stopping');
+    run.steerInterrupt = false;
+    if (this.value.phase !== 'persisting') {
+      this.publish(run, 'stopping');
+    }
     run.controller.abort();
     run.signalStop();
     const children = [...this.children].map((child) => child.stop(run.stopReason));
@@ -245,64 +260,35 @@ export class LocalAgentLoop {
       await this.model.stop();
     }
     await Promise.allSettled(children);
-    await awaitStoppedRun(run.promise, run.stopReason);
+    if (run.promise) {
+      await Promise.allSettled([run.promise]);
+    }
   }
 
   private createRun(thread: LocalThread, submissionId: string | null, skills?: LocalSkillRun): Run {
-    let signalStop: () => void = () => undefined;
-    const interrupt = new Promise<never>((_resolve, reject) => {
-      signalStop = () => reject(new LocalModelInterrupted());
-    });
-    interrupt.catch(() => undefined);
-    const run: Run = {
-      threadId: thread.id,
-      workspaceId: thread.workspaceId,
-      modelId: thread.modelId,
-      turnId: randomUUID(),
-      submissionId,
-      stopped: false,
-      promise: null,
-      interrupt,
-      signalStop,
-      controller: new AbortController(),
-      approval: null,
-      guidance: { directories: new Set(['']), rules: '' },
-      childAdmissions: 0,
-      input: null,
-      skills: skills ?? { preApproved: new Set(), userSkills: new Set() },
-    };
-    this.active = run;
-    return run;
+    return (this.active = createLocalAgentRun(thread, submissionId, skills));
   }
 
   private async perform(run: Run, begin: () => Promise<void>): Promise<LocalThread> {
     let started = false;
     try {
       this.publish(run, 'preparing');
-      const model = this.model.snapshot();
-      if (this.childAgent && model.modelId !== run.modelId) {
-        throw new Error('The resident model changed; child work cannot switch models.');
-      }
-      if (!this.childAgent && (model.modelId !== run.modelId || model.phase !== 'ready')) {
-        await interruptLocalRun(run, this.model.load(run.modelId));
-      }
+      await ensureLocalRunModelReady(this.model, run, Boolean(this.childAgent));
       this.checkStopped(run);
       started = true;
       await begin();
+      run.started = true;
       this.checkStopped(run);
       await this.rounds(run);
       return await this.settle(run, { status: 'complete', error: null });
     } catch (error) {
-      if (!started) {
-        return abandonLocalRun(this.threads, run, error);
-      }
-      const outcome = localRunFailureSettlement(run, error);
-      const settled = await this.settle(run, outcome);
-      if (outcome.rethrow) {
-        throw error;
-      }
-      return settled;
+      return await settleLocalRunFailure(this.threads, run, started, error, (outcome) =>
+        this.settle(run, outcome),
+      );
     } finally {
+      for (const steer of run.pendingSteers.splice(0)) {
+        steer.resolve(false);
+      }
       if (this.active === run) {
         this.active = null;
         this.value = IDLE;
@@ -316,65 +302,96 @@ export class LocalAgentLoop {
       check: () => this.checkStopped(run),
       tool: (call, repeated) => this.tool(run, call, repeated),
       approval: this.skills.policy(this.approval, run),
+      steer: localSteerBindings(
+        this.threads,
+        run,
+        () => this.checkStopped(run),
+        this.childAgent
+          ? undefined
+          : (text) =>
+              this.skills.activate(this.threads, run, text, (call) => this.tool(run, call, false)),
+      ),
       generate: async (assistantId) => {
-        if (this.value.phase !== 'preparing') {
-          this.publish(run, 'preparing');
-        }
-        const contextTokens = this.contextTokens();
-        const web = localToolAdvertised('web_search', contextTokens);
-        const context = await interruptLocalRun(run, this.modelContext(run, assistantId, web));
-        const tools = advertisedLocalTools(
-          this.skills.tools(this.definitions, run.workspaceId),
-          contextTokens,
-        );
-        let announced = false;
-        const enterGenerating = () => {
-          if (!announced && this.active === run && !run.stopped) {
-            announced = true;
-            this.publish(run, 'generating');
+        run.generating = true;
+        try {
+          this.checkStopped(run, false);
+          if (this.value.phase !== 'preparing') {
+            this.publish(run, 'preparing');
           }
-        };
-        const reply = await this.scheduler.generate(
-          run.controller.signal,
-          context.messages,
-          tools,
-          ({ content, reasoning }) => {
-            if (this.active === run && !run.stopped) {
-              this.message(run.threadId, assistantId, (m) => ({ ...m, content, reasoning }));
+          await ensureLocalRunModelReady(this.model, run, Boolean(this.childAgent));
+          this.checkStopped(run, false);
+          const contextTokens = this.contextTokens();
+          const web = localToolAdvertised('web_search', contextTokens);
+          const context = await interruptLocalRun(run, this.modelContext(run, assistantId, web));
+          this.checkStopped(run, false);
+          const tools = advertisedLocalTools(
+            this.skills.tools(this.definitions, run.workspaceId),
+            contextTokens,
+          );
+          let announced = false;
+          const enterGenerating = () => {
+            this.checkStopped(run, false);
+            if (!announced) {
+              announced = true;
+              this.publish(run, 'generating');
             }
-          },
-          {
-            ...context.options,
-            ...(this.childAgent ? { outputTokens: CHILD_OUTPUT_TOKENS } : {}),
-            onStart: enterGenerating,
-          },
-        );
-        enterGenerating();
-        return reply;
+          };
+          const reply = await this.scheduler.generate(
+            run.controller.signal,
+            () => run.stopped || run.steerInterrupt || this.active !== run,
+            context.messages,
+            tools,
+            ({ content, reasoning }) => {
+              if (this.active === run && !run.stopped && !run.steerInterrupt) {
+                this.message(run.threadId, assistantId, (m) => ({ ...m, content, reasoning }));
+              }
+            },
+            {
+              ...context.options,
+              ...(this.childAgent ? { outputTokens: CHILD_OUTPUT_TOKENS } : {}),
+              onStart: enterGenerating,
+            },
+          );
+          if (!run.stopped && !run.steerInterrupt) {
+            enterGenerating();
+          }
+          return reply;
+        } finally {
+          run.generating = false;
+        }
       },
     });
   }
 
-  private tool(run: Run, call: LocalToolCall, repeated: boolean): Promise<void> {
-    return performLocalTool(this.threads, run, call, repeated, {
-      permission: this.skills.approval(this.approval, run, call.id),
-      allows: (kind, name) => this.automaticallyApproves(kind) || run.skills.preApproved.has(name),
-      approve: (id, permission) =>
-        awaitLocalApproval(this.threads, run, call, id, permission, {
-          automatic: () => this.automaticallyApproves(permission.kind),
-          publish: (approval) => this.publish(run, 'approval', call.function.name, approval),
-          check: () => this.checkStopped(run),
-        }),
-      validate: (name) => {
-        if (this.childAgent && !childAllowsTool(this.childAgent, name)) {
-          throw new Error('Not run: this child is read-only or requested recursive delegation.');
-        }
-      },
-      execute: (name, args, id) => this.executeTool(run, name, args, id, call.id),
-      started: () => this.publish(run, 'tool', call.function.name),
-      check: () => this.checkStopped(run),
-      outputLimit: this.childAgent ? 8192 : undefined,
-    });
+  private async tool(run: Run, call: LocalToolCall, repeated: boolean): Promise<void> {
+    run.activeTools += 1;
+    try {
+      await performLocalTool(this.threads, run, call, repeated, {
+        permission: this.skills.approval(this.approval, run, call.id),
+        allows: (kind, name) =>
+          this.automaticallyApproves(kind) || run.skills.preApproved.has(name),
+        approve: (id, permission) =>
+          awaitLocalApproval(this.threads, run, call, id, permission, {
+            automatic: () => this.automaticallyApproves(permission.kind),
+            publish: (approval) => this.publish(run, 'approval', call.function.name, approval),
+            check: () => this.checkStopped(run),
+          }),
+        validate: (name) => {
+          if (this.childAgent && !childAllowsTool(this.childAgent, name)) {
+            throw new Error('Not run: this child is read-only or requested recursive delegation.');
+          }
+        },
+        execute: (name, args, id) => this.executeTool(run, name, args, id, call.id),
+        started: () => this.publish(run, 'tool', call.function.name),
+        check: () => this.checkStopped(run),
+        outputLimit: this.childAgent ? 8192 : undefined,
+      });
+    } finally {
+      run.activeTools = Math.max(0, run.activeTools - 1);
+      if (run.activeTools === 0 && this.active === run && !run.stopped) {
+        this.publish(run, 'preparing');
+      }
+    }
   }
 
   private async executeTool(
@@ -497,8 +514,8 @@ export class LocalAgentLoop {
     return thread;
   }
 
-  private checkStopped(run: Run): void {
-    if (run.stopped || this.active !== run) {
+  private checkStopped(run: Run, allowSteer = true): void {
+    if (run.stopped || (!allowSteer && run.steerInterrupt) || this.active !== run) {
       throw new LocalModelInterrupted();
     }
   }

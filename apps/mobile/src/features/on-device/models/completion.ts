@@ -8,6 +8,13 @@ import type {
 import type { LocalSummaryCheckpoint } from './summary';
 import type { DeviceMemory, LocalModelDefinition, LocalModelFile } from './types';
 
+/** Native llamaStopCompletion returns undefined instead of a Promise; normalize here. */
+export function requestNativeStop(
+  context: Pick<LocalModelContext, 'stopCompletion'>,
+): Promise<void> {
+  return Promise.resolve().then(() => context.stopCompletion());
+}
+
 export interface LocalModelSessionSnapshot {
   phase: 'empty' | 'loading' | 'ready' | 'running' | 'stopping' | 'error';
   modelId: string | null;

@@ -1,12 +1,14 @@
-import type { BridgeThreadQueueState } from '@bridge/types/types';
 import type { LocalThread } from '../runtime/types';
 import { failure, LOCAL_RPC_ERROR, LocalRpcError } from './errors';
 import { MODEL_HOST_METHODS } from '@shared/hostModels';
-import { forwardLocalCloneProgress, LocalEventProjector, type LocalNotification } from './events';
+import { WORKSPACE_HOST_NOTIFICATIONS } from '../../workspace/api/protocol';
+import { LocalEventProjector, type LocalNotification } from './events';
 import { LocalApprovalRelay } from './approvals';
 import { LocalUserInputRelay } from './userInput';
 import { createLocalGitHandlers } from './gitHandlers';
 import { localModelListEntries } from './modelOptions';
+import { LocalThreadQueue } from './queue';
+import { createLocalQueueHandlers, LOCAL_QUEUE_METHODS } from './queueHandlers';
 import { LOCAL_TURN_RETRY_METHOD, startLocalRetry } from './retry';
 import { startLocalTurn } from './turnStart';
 import { createLocalWorkspaceHandlers, LOCAL_WORKSPACE_METHODS } from './workspaceHandlers';
@@ -70,8 +72,7 @@ export const LOCAL_IMPLEMENTED_METHODS = [
   'turn/start',
   'turn/interrupt',
   LOCAL_TURN_RETRY_METHOD,
-  'bridge/thread/queue/send',
-  'bridge/thread/queue/read',
+  ...LOCAL_QUEUE_METHODS,
   'bridge/thread/schedules/read',
   'model/list',
   'bridge/workspaces/list',
@@ -95,16 +96,14 @@ export const LOCAL_IMPLEMENTED_METHODS = [
   ...Object.values(MODEL_HOST_METHODS),
 ] as const;
 
-function emptyQueue(threadId: string): BridgeThreadQueueState {
-  return {
-    threadId,
-    items: [],
-    pendingSteers: [],
-    pendingSteerCount: 0,
-    waitingForToolCalls: false,
-    steeringInFlight: false,
-    lastError: null,
-  };
+function settledThreadStatusType(thread: LocalThread): 'completed' | 'failed' | 'idle' {
+  if (thread.status === 'complete') {
+    return 'completed';
+  }
+  if (thread.status === 'failed') {
+    return 'failed';
+  }
+  return 'idle';
 }
 
 /**
@@ -120,6 +119,7 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
   private unsubscribe: (() => void) | null = null;
   private readonly approvals: LocalApprovalRelay;
   private readonly userInput: LocalUserInputRelay;
+  private readonly queue: LocalThreadQueue;
   private flushing = false;
   private dirty = false;
 
@@ -131,6 +131,15 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
     );
     this.approvals = new LocalApprovalRelay(port);
     this.userInput = new LocalUserInputRelay(port);
+    this.queue = new LocalThreadQueue(
+      port,
+      async (thread, turnStart) => {
+        this.applyApprovalPolicy(turnStart);
+        await this.applyTurnModel(thread, turnStart);
+      },
+      (notification) => this.publish(notification),
+      (submissionId) => this.projector.markQueuedDispatch(submissionId),
+    );
     this.handlers = this.createHandlers();
   }
 
@@ -142,7 +151,9 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
     this.approvals.prime();
     this.userInput.prime();
     const stopThreads = this.port.subscribe(() => this.flush());
-    const stopProgress = forwardLocalCloneProgress(this.port, (event) => this.publish(event));
+    const stopProgress = this.port.workspaceAdmin.onCloneProgress((progress) => {
+      this.publish({ method: WORKSPACE_HOST_NOTIFICATIONS.cloneProgress, params: { ...progress } });
+    });
     this.unsubscribe = () => {
       stopThreads();
       stopProgress();
@@ -194,6 +205,9 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
     try {
       do {
         this.dirty = false;
+        // Reconcile queue state before publishing terminal run events so any client snapshot/queue
+        // read triggered by RUN_FINISHED or RUN_ERROR observes the updated queue, not stale items.
+        this.queue.onRuntimeChanged();
         for (const notification of this.projector.diff(withLocalChildren(this.port.threads()))) {
           this.publish(notification);
         }
@@ -464,6 +478,7 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
       },
       'thread/delete': async (params) => {
         const thread = this.requireThread(params);
+        this.queue.clear(thread.id);
         if (port.run().threadId === thread.id) {
           await port.stop();
         }
@@ -517,8 +532,28 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
       },
       'turn/interrupt': async (params) => {
         const thread = this.requireThread(params);
-        if (port.run().threadId === thread.id) {
+        const currentRun = port.run();
+        const activeHere = currentRun.threadId === thread.id;
+        const wasRunning = thread.status === 'running';
+        const wasPersisting = activeHere && currentRun.phase === 'persisting';
+        const preStartLoad = activeHere && !wasRunning && !wasPersisting;
+        this.queue.pauseAutoDispatch(thread.id);
+        if (activeHere) {
           await port.stop();
+        }
+        const latest = port.thread(thread.id);
+        // When no run was active (or a pre-start model load was abandoned without RUN_ERROR),
+        // announce the settled status so the chat shell never stays stuck stopping.
+        if (
+          latest &&
+          latest.status !== 'running' &&
+          (!activeHere || (!wasRunning && !wasPersisting))
+        ) {
+          const statusType = preStartLoad ? 'interrupted' : settledThreadStatusType(latest);
+          this.publish({
+            method: 'thread/status/changed',
+            params: { threadId: latest.id, status: { type: statusType } },
+          });
         }
         return { ok: true };
       },
@@ -526,29 +561,7 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
         const thread = this.requireThread(params);
         return { turn: { id: await startLocalRetry(port, thread) } };
       },
-      'bridge/thread/queue/send': async (params) => {
-        const thread = this.requireThread(params);
-        const submissionId =
-          readParam(params, 'submissionId') ?? `queue-${Date.now().toString(36)}`;
-        const turnStart = readRecord(params['turnStart']);
-        this.applyApprovalPolicy(turnStart);
-        await this.applyTurnModel(thread, turnStart);
-        const content =
-          typeof params['content'] === 'string' ? params['content'] : inputText(turnStart);
-        const turnId = await startLocalTurn(
-          this.port,
-          port.thread(thread.id) ?? thread,
-          content,
-          submissionId,
-        );
-        return {
-          submissionId,
-          disposition: 'sent',
-          turnId,
-          queue: emptyQueue(thread.id),
-        };
-      },
-      'bridge/thread/queue/read': (params) => emptyQueue(readParam(params, 'threadId') ?? ''),
+      ...createLocalQueueHandlers(this.queue, (params) => this.requireThread(params)),
       'bridge/thread/schedules/read': (params) => ({
         threadId: readParam(params, 'threadId') ?? '',
         schedules: [],

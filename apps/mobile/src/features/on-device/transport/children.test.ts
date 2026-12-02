@@ -317,6 +317,11 @@ describe('local task children as ACP sub-agent threads', () => {
     for (const [method, params] of [
       ['turn/start', { threadId: CHILD, input: [{ type: 'text', text: 'More' }] }],
       ['bridge/thread/queue/send', { threadId: CHILD, content: 'More' }],
+      ['bridge/thread/queue/steer', { threadId: CHILD, itemId: 'q-1' }],
+      ['bridge/thread/queue/cancel', { threadId: CHILD, itemId: 'q-1' }],
+      ['bridge/thread/queue/edit/start', { threadId: CHILD, itemId: 'q-1' }],
+      ['bridge/thread/queue/edit/commit', { threadId: CHILD, itemId: 'q-1', content: 'Edit' }],
+      ['bridge/thread/queue/edit/cancel', { threadId: CHILD, itemId: 'q-1' }],
       ['thread/resume', { threadId: CHILD, cwd: DEMO }],
       ['thread/name/update', { threadId: CHILD, title: 'Renamed' }],
       ['thread/delete', { threadId: CHILD }],

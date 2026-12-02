@@ -54,6 +54,11 @@ export interface LocalAgentPort {
    * returned promise settles when the whole run settles.
    */
   send(id: string, text: string, submissionId: string, accepted: () => void): Promise<LocalThread>;
+  /**
+   * Steers the active turn on `id` with a new user message. Resolves to `true` once injected into
+   * the running turn, or `false` if the turn settled first.
+   */
+  steer(id: string, text: string, submissionId: string): Promise<boolean>;
   stop(): Promise<void>;
   /**
    * Continues the last failed or interrupted turn of a settled thread without replaying any tool.
