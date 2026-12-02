@@ -48,6 +48,7 @@ interface ChatInputProps {
   onPasteBusy?: ComposerPasteViewProps['onPasteBusy'];
   onPasteError?: ComposerPasteViewProps['onPasteError'];
   attachDisabled?: boolean;
+  pasteDisabled?: boolean;
   attachments?: Array<{ id: string; label: string }>;
   onRemoveAttachment?: (id: string) => void;
   isLoading: boolean;
@@ -313,7 +314,7 @@ export function ChatInput(props: ChatInputProps) {
               </Pressable>
               <ComposerPasteView
                 style={styles.inputWrapper}
-                enabled={!attachDisabled && Boolean(props.onPasteImage)}
+                enabled={!attachDisabled && !props.pasteDisabled && Boolean(props.onPasteImage)}
                 scopeKey={props.pasteScopeKey ?? ''}
                 onPasteImage={props.onPasteImage}
                 onPasteBusy={props.onPasteBusy}

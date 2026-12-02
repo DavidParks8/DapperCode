@@ -2748,4 +2748,48 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
     expect(hasText(root, 'Needs a workspace')).toBe(true);
     act(() => tree.unmount());
   });
+
+  it('opens the workspace file sheet from the composer plus button and delivers the attached path', async () => {
+    const { tree, root, runtime } = await renderShell({
+      files: { 'ws-one:src/app.ts': 'export const ok = true;\n' },
+    });
+    mockLlama.reply({ content: 'It exports ok.' });
+
+    const addButton = labeled(root, 'Add attachment');
+    expect(addButton).toBeTruthy();
+    expect(addButton?.props['disabled']).toBe(false);
+
+    await press(root, 'Add attachment');
+    const pathInput = root.findAll(
+      (node) =>
+        node.props['accessibilityLabel'] === 'Workspace file path' &&
+        typeof node.props['onChangeText'] === 'function',
+    )[0];
+    expect(pathInput).toBeTruthy();
+    await act(async () => {
+      (pathInput!.props['onChangeText'] as (value: string) => void)('src/app.ts');
+      await flush();
+    });
+    await act(async () => {
+      (pathInput!.props['onSubmitEditing'] as () => void)();
+      await flush();
+    });
+
+    // The attached path appears as a removable composer chip and stays attached while typing.
+    expect(labeled(root, 'app.ts, remove attachment')).toBeTruthy();
+    await submit(root, 'Explain this file');
+
+    expect(labeled(root, 'app.ts, remove attachment')).toBeUndefined();
+    const [thread] = runtime.threads.list();
+    expect(thread?.status).toBe('complete');
+    expect(thread?.messages.filter((message) => message.role === 'user')).toEqual([
+      expect.objectContaining({ content: 'Explain this file\n[file: src/app.ts]' }),
+    ]);
+    expect(timeline(root)).toEqual([
+      'user: Explain this file\n[file: src/app.ts]',
+      'assistant: It exports ok.',
+    ]);
+    expectSettledControls(root);
+    act(() => tree.unmount());
+  });
 });

@@ -180,6 +180,30 @@ export function takeQueuedEntryById(state: ThreadQueueRuntime, itemId: string): 
   return item;
 }
 
+export function findDuplicateQueueSubmission(
+  thread: LocalThread,
+  state: ThreadQueueRuntime,
+  submissionId: string,
+  readQueue: () => BridgeThreadQueueSendResponse['queue'],
+): BridgeThreadQueueSendResponse | null {
+  const inQueue =
+    state.dispatchingSubmissionId === submissionId ||
+    state.items.some((entry) => entry.submissionId === submissionId) ||
+    state.pendingSteers.some((entry) => entry.submissionId === submissionId);
+  if (inQueue) {
+    return { submissionId, disposition: 'queued', turnId: null, queue: readQueue() };
+  }
+  if (thread.messages.some((message) => message.id === `user-${submissionId}`)) {
+    return {
+      submissionId,
+      disposition: 'sent',
+      turnId: thread.activeTurnId ?? `submission-${thread.lastSubmissionId ?? submissionId}`,
+      queue: readQueue(),
+    };
+  }
+  return null;
+}
+
 export const LOCAL_QUEUE_METHODS = [
   'bridge/thread/queue/send',
   'bridge/thread/queue/read',

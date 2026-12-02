@@ -346,7 +346,7 @@ describe('MainScreen on the local profile', () => {
         .some((node) => node.props['placeholder'] === 'Message On this iPhone...'),
     ).toBe(true);
     const attach = labeled(root, 'Add attachment');
-    expect(attach?.props['accessibilityState']).toMatchObject({ disabled: true });
+    expect(attach?.props['accessibilityState']).toMatchObject({ disabled: false });
 
     await submit(root, 'Explain the workspace');
 

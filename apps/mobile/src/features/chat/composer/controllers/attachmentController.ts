@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { Keyboard } from 'react-native';
 import { useKeyboardFocusBlocker } from '@shell/state/keyboard';
 
@@ -7,7 +7,6 @@ import type { Chat, LocalImageInput, MentionInput } from '@bridge/types/types';
 import {
   type AttachmentMenuAction,
   type ComposerAttachmentChip,
-  draftContainsMentionLabel,
   normalizeAttachmentPath,
   scheduleIdleTask,
   toMentionInput,
@@ -53,6 +52,7 @@ export interface AttachmentController {
   composerAttachments: ComposerAttachmentChip[];
   openMenu: () => void;
   closeMenu: () => void;
+  openPathModal: () => void;
   requestMenuAction: (action: Exclude<AttachmentMenuAction, null>) => void;
   closePathModal: () => void;
   submitPath: () => void;
@@ -73,13 +73,12 @@ export function useAttachmentController({
   api,
   chat,
   scopeKey = chat?.id ?? 'new',
-  draft,
   setError,
 }: {
   api: AttachmentApi;
   chat: Chat | null;
   scopeKey?: string;
-  draft: string;
+  draft?: string;
   setError: React.Dispatch<React.SetStateAction<string | null>>;
 }): AttachmentController {
   const [attachmentModalVisible, setAttachmentModalVisible] = useState(false);
@@ -88,8 +87,6 @@ export function useAttachmentController({
   const [pendingAction, setPendingAction] = useState<AttachmentMenuAction>(null);
   const [pendingMentionPaths, setPendingMentionPaths] = useState<string[]>([]);
   const [pendingLocalImagePaths, setPendingLocalImagePaths] = useState<string[]>([]);
-  const submissionPendingRef = useRef(false);
-  const skipNextDraftReconcileRef = useRef(false);
 
   const addMention = useCallback(
     (rawPath: string) => {
@@ -139,27 +136,13 @@ export function useAttachmentController({
   useKeyboardFocusBlocker(pickerBusy || pendingAction !== null);
 
   const openPathModal = useCallback(() => {
-    if (pickerInProgressRef.current) {
+    if (pickerInProgressRef.current || uploading) {
       return;
     }
     setAttachmentPathDraft('');
     setAttachmentModalVisible(true);
     setError(null);
-  }, [pickerInProgressRef, setError]);
-
-  useEffect(() => {
-    if (submissionPendingRef.current) {
-      return;
-    }
-    if (skipNextDraftReconcileRef.current) {
-      skipNextDraftReconcileRef.current = false;
-      return;
-    }
-    setPendingMentionPaths((current) => {
-      const next = current.filter((path) => draftContainsMentionLabel(draft, toPathBasename(path)));
-      return next.length === current.length ? current : next;
-    });
-  }, [draft]);
+  }, [pickerInProgressRef, setError, uploading]);
 
   useEffect(() => {
     if (attachmentMenuVisible || pendingAction === null) {
@@ -203,8 +186,6 @@ export function useAttachmentController({
   const clear = useCallback(() => {
     clearUploads();
     setPendingAction(null);
-    submissionPendingRef.current = false;
-    skipNextDraftReconcileRef.current = false;
     setAttachmentModalVisible(false);
     setAttachmentMenuVisible(false);
     setAttachmentPathDraft('');
@@ -218,7 +199,6 @@ export function useAttachmentController({
 
   const restorePending = useCallback(
     (attachments: { mentions: string[]; localImages: string[] }) => {
-      skipNextDraftReconcileRef.current = true;
       setPendingMentionPaths(attachments.mentions);
       setPendingLocalImagePaths(attachments.localImages);
     },
@@ -227,6 +207,10 @@ export function useAttachmentController({
 
   const composerAttachments = useMemo(
     () => [
+      ...pendingMentionPaths.map((path) => ({
+        id: `file:${path}`,
+        label: toPathBasename(path),
+      })),
       ...pendingLocalImagePaths.map((path) => ({
         id: `image:${path}`,
         label: `image · ${toPathBasename(path)}`,
@@ -236,7 +220,7 @@ export function useAttachmentController({
         label: `${attachment.status === 'failed' ? 'retry' : 'uploading'} · ${attachment.fileName ?? toPathBasename(attachment.uri)}`,
       })),
     ],
-    [pendingLocalImagePaths, preparedAttachments],
+    [pendingLocalImagePaths, pendingMentionPaths, preparedAttachments],
   );
 
   return {
@@ -262,6 +246,7 @@ export function useAttachmentController({
       }
     },
     closeMenu: () => setAttachmentMenuVisible(false),
+    openPathModal,
     requestMenuAction: (action) => {
       setAttachmentMenuVisible(false);
       setPendingAction(action);
@@ -293,12 +278,8 @@ export function useAttachmentController({
       setPendingLocalImagePaths([]);
     },
     restorePending,
-    beginSubmission: () => {
-      submissionPendingRef.current = true;
-    },
-    finishSubmission: (succeeded, restoringDraft = false) => {
-      submissionPendingRef.current = false;
-      skipNextDraftReconcileRef.current = restoringDraft;
+    beginSubmission: () => undefined,
+    finishSubmission: (succeeded) => {
       if (succeeded) {
         setPendingMentionPaths([]);
         setPendingLocalImagePaths([]);

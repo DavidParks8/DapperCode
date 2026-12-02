@@ -10,11 +10,12 @@ import { localModelListEntries } from './modelOptions';
 import { LocalThreadQueue } from './queue';
 import { createLocalQueueHandlers, LOCAL_QUEUE_METHODS } from './queueHandlers';
 import { LOCAL_TURN_RETRY_METHOD, startLocalRetry } from './retry';
-import { startLocalTurn } from './turnStart';
+import { settledThreadStatusType, startLocalTurn } from './turnStart';
 import { createLocalWorkspaceHandlers, LOCAL_WORKSPACE_METHODS } from './workspaceHandlers';
 import { localFilesystemList, localWorkspaceList } from './listings';
 import {
   readApprovalPolicy,
+  readInputBlocks,
   readParam,
   readRecord,
   readInputText as inputText,
@@ -31,6 +32,7 @@ import {
   localWorkspaceIdForPath,
   localThreadSnapshot,
   localThreadSummary,
+  type LocalLiveTurnInput,
   type LocalThreadProjectionContext,
 } from './wire';
 
@@ -96,16 +98,6 @@ export const LOCAL_IMPLEMENTED_METHODS = [
   ...Object.values(MODEL_HOST_METHODS),
 ] as const;
 
-function settledThreadStatusType(thread: LocalThread): 'completed' | 'failed' | 'idle' {
-  if (thread.status === 'complete') {
-    return 'completed';
-  }
-  if (thread.status === 'failed') {
-    return 'failed';
-  }
-  return 'idle';
-}
-
 /**
  * In-process implementation of the subset of the bridge JSON-RPC protocol that the chat shell
  * uses, backed by the on-device agent. It returns the same wire shapes as the Rust bridge so the
@@ -120,6 +112,7 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
   private readonly approvals: LocalApprovalRelay;
   private readonly userInput: LocalUserInputRelay;
   private readonly queue: LocalThreadQueue;
+  private liveTurnInput: LocalLiveTurnInput | null = null;
   private flushing = false;
   private dirty = false;
 
@@ -139,6 +132,7 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
       },
       (notification) => this.publish(notification),
       (submissionId) => this.projector.markQueuedDispatch(submissionId),
+      (threadId, turnId, turnStart) => this.rememberLiveTurnInput(threadId, turnId, turnStart),
     );
     this.handlers = this.createHandlers();
   }
@@ -192,8 +186,14 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
     return {
       workspaces: this.port.workspaces(),
       models: this.port.availableModels(),
+      liveTurnInput: this.liveTurnInput,
       commands: (workspaceId, refresh) => this.port.commands?.(workspaceId, refresh) ?? [],
     };
+  }
+
+  private rememberLiveTurnInput(threadId: string, turnId: string, params: Params): void {
+    const input = readInputBlocks(params);
+    this.liveTurnInput = input.length > 0 ? { threadId, turnId, input } : null;
   }
 
   private flush(): void {
@@ -527,7 +527,9 @@ export class LocalBridgeServer implements LocalRpcEndpoint {
           port.thread(thread.id) ?? thread,
           inputText(params),
           submissionId,
+          params,
         );
+        this.rememberLiveTurnInput(thread.id, turnId, params);
         return { turn: { id: turnId } };
       },
       'turn/interrupt': async (params) => {

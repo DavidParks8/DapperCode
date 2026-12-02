@@ -759,7 +759,10 @@ describe('attachmentController', () => {
     });
     await runAction(harness.current, 'phone-file');
     expect(harness.current.hasFailedUploads).toBe(true);
-    expect(harness.current.composerAttachments[0]?.label).toContain('retry');
+    expect(harness.current.composerAttachments).toEqual([
+      { id: 'file:/repo/uploaded.txt', label: 'uploaded.txt' },
+      { id: 'prepared:file:file:///retry.pdf', label: 'retry · retry.pdf' },
+    ]);
     harness.api.uploadAttachment.mockResolvedValueOnce({ kind: 'file', path: '/repo/retried.pdf' });
     act(() => harness.current.retryFailedUploads());
     await act(async () => {
@@ -925,23 +928,29 @@ describe('attachmentController', () => {
     harness.unmount();
   });
 
-  it('handles image preparation failures and submission reconciliation', async () => {
-    const harness = makeHarness('/repo', '@a.ts');
+  it('preserves attached file chips across draft edits and clears them on submission', async () => {
+    const harness = makeHarness('/repo', '');
     await harness.mount();
+    act(() => harness.current.openPathModal());
+    expect(harness.current.attachmentModalVisible).toBe(true);
     act(() => harness.current.setAttachmentPathDraft('/repo/a.ts'));
     act(() => harness.current.submitPath());
+    expect(harness.current.attachmentModalVisible).toBe(false);
+    expect(harness.current.composerAttachments).toEqual([{ id: 'file:/repo/a.ts', label: 'a.ts' }]);
+
+    await harness.update({ workspace: '/repo', draft: 'Explain this file' });
+    expect(harness.current.pendingMentionPaths).toEqual(['/repo/a.ts']);
+    expect(harness.current.composerAttachments).toEqual([{ id: 'file:/repo/a.ts', label: 'a.ts' }]);
+
     act(() => harness.current.beginSubmission());
     await harness.update({ workspace: '/repo', draft: '' });
     expect(harness.current.pendingMentionPaths).toEqual(['/repo/a.ts']);
     act(() => harness.current.finishSubmission(false, true));
     await harness.update({ workspace: '/repo', draft: 'restored' });
     expect(harness.current.pendingMentionPaths).toEqual(['/repo/a.ts']);
-    await harness.update({ workspace: '/repo', draft: 'changed' });
-    expect(harness.current.pendingMentionPaths).toEqual([]);
-    act(() => harness.current.setAttachmentPathDraft('/repo/a.ts'));
-    act(() => harness.current.submitPath());
     act(() => harness.current.finishSubmission(true));
     expect(harness.current.pendingMentionPaths).toEqual([]);
+    expect(harness.current.composerAttachments).toEqual([]);
 
     launchLibrary.mockResolvedValueOnce({
       canceled: false,
