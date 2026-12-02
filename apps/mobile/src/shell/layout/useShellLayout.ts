@@ -1,17 +1,20 @@
 import { useAtomValue } from 'jotai';
 import { useContext } from 'react';
-import { useWindowDimensions } from 'react-native';
+import { I18nManager, useWindowDimensions } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
 import {
+  MIN_FOLD_PANE_WIDTH,
   resolveHeaderInsets,
   resolveReadableColumnInset,
   resolveSheetMargins,
   resolveShellLayout,
+  resolveTopBarFrame,
   resolveVerticalBarFrame,
   traitsMatchWindowSize,
   type LayoutRect,
   type ShellLayout,
+  type TopBarFrame,
 } from '@shell/layout/windowLayout';
 import { sidebarHiddenAtom } from '@shell/state/appState/settings';
 import { windowTraitsAtom } from '@shell/state/layout/atoms';
@@ -63,6 +66,46 @@ export function useHeaderInsets() {
 }
 
 /**
+ * Physical left and right window coordinates of the drawer scene's content area after accounting
+ * for a docked sidebar (which React Navigation docks on the leading edge: left in LTR, right in
+ * RTL) and horizontal scene insets.
+ */
+export function resolveSceneHorizontalBounds(
+  windowWidth: number,
+  layout: Pick<ShellLayout, 'sidebarMode' | 'sidebarWidth'>,
+  sceneInsets: SceneHorizontalInsets,
+): { readonly left: number; readonly right: number } {
+  const dockedWidth = layout.sidebarMode === 'docked' ? layout.sidebarWidth : 0;
+  const dockedLeft = I18nManager.isRTL ? 0 : dockedWidth;
+  const dockedRight = I18nManager.isRTL ? dockedWidth : 0;
+  return {
+    left: dockedLeft + sceneInsets.paddingLeft,
+    right: windowWidth - dockedRight - sceneInsets.paddingRight,
+  };
+}
+
+/**
+ * Top-edge bar region inside the top safe area when a corner occlusion leaves an unobstructed
+ * horizontal span beside it (as on the open iPhone Duo in portrait), or `null` when the header
+ * stays below the top safe area.
+ */
+export function useTopBarFrame(): TopBarFrame | null {
+  const { width, height } = useWindowDimensions();
+  const traits = useAtomValue(windowTraitsAtom);
+  const insets = useContext(SafeAreaInsetsContext) ?? NO_INSETS;
+  const layout = useShellLayout();
+  const sceneInsets = useSceneHorizontalInsets();
+  const frame = resolveTopBarFrame({ width, height }, traits, insets);
+  if (!frame) {
+    return null;
+  }
+  const sceneBounds = resolveSceneHorizontalBounds(width, layout, sceneInsets);
+  const clippedLeft = Math.max(frame.x, sceneBounds.left);
+  const clippedRight = Math.min(frame.x + frame.width, sceneBounds.right);
+  return clippedRight - clippedLeft >= MIN_FOLD_PANE_WIDTH ? frame : null;
+}
+
+/**
  * Side padding beyond the safe area that keeps content clear of a vertical toolbar the system did
  * not reserve a column for, as when the device is folded like a laptop. Safe-area insets are
  * additive on `SafeAreaView`, so this can be added to one directly.
@@ -86,6 +129,20 @@ export interface SceneHorizontalInsets {
 }
 
 /**
+ * Converts physical left/right window padding into React Native style props so physical
+ * occlusions and hardware rails stay on the same side when RTL swaps `paddingLeft`/`paddingRight`.
+ */
+export function toPhysicalHorizontalPadding(
+  physicalLeft: number,
+  physicalRight: number,
+): SceneHorizontalInsets {
+  const swapsInRTL = I18nManager.isRTL && I18nManager.doLeftAndRightSwapInRTL !== false;
+  return swapsInRTL
+    ? { paddingLeft: physicalRight, paddingRight: physicalLeft }
+    : { paddingLeft: physicalLeft, paddingRight: physicalRight };
+}
+
+/**
  * Horizontal padding for content in the drawer scene. Side insets appear wherever the system
  * places its status bar, camera, or vertical bar beside the content, as foldables do, and wherever
  * the app adds its own rail. A docked sidebar already owns the leading edge, so the scene only pads
@@ -95,9 +152,11 @@ export function useSceneHorizontalInsets(): SceneHorizontalInsets {
   const insets = useContext(SafeAreaInsetsContext);
   const { sidebarMode } = useShellLayout();
   const rail = useRailClearance();
+  const dockedLeft = sidebarMode === 'docked' && !I18nManager.isRTL;
+  const dockedRight = sidebarMode === 'docked' && I18nManager.isRTL;
   return {
-    paddingLeft: sidebarMode === 'docked' ? 0 : (insets?.left ?? 0) + rail.paddingLeft,
-    paddingRight: (insets?.right ?? 0) + rail.paddingRight,
+    paddingLeft: dockedLeft ? 0 : (insets?.left ?? 0) + rail.paddingLeft,
+    paddingRight: dockedRight ? 0 : (insets?.right ?? 0) + rail.paddingRight,
   };
 }
 

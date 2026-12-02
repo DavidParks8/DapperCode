@@ -5,12 +5,14 @@ import {
   MIN_FOLD_PANE_WIDTH,
   READABLE_COLUMN_WIDTH,
   SHEET_MAX_WIDTH,
+  TOP_BAR_HEIGHT,
   VERTICAL_BAR_SYSTEM_GAP,
   parseWindowTraits,
   resolveHeaderInsets,
   resolveReadableColumnInset,
   resolveSheetMargins,
   resolveShellLayout,
+  resolveTopBarFrame,
   resolveVerticalBarFrame,
   type LayoutRect,
   type WindowTraits,
@@ -284,6 +286,178 @@ describe('resolveVerticalBarFrame', () => {
   });
 });
 
+describe('resolveTopBarFrame', () => {
+  // Measured on the iOS 27.1 iPhone Duo simulator held open in portrait.
+  const DUO_INNER_PORTRAIT = { width: 669, height: 951 };
+  const PORTRAIT_INSETS = { top: 82, left: 0, right: 0, bottom: 34 };
+  const TOP_RIGHT_OCCLUSION: LayoutRect = { x: 525, y: 0, width: 144, height: 82 };
+  const NATIVE_TOP_BAR: LayoutRect = { x: 16, y: 24, width: 509, height: TOP_BAR_HEIGHT };
+  const portraitTraits: WindowTraits = {
+    ...traits('regular'),
+    verticalBarEdge: 'unspecified',
+    occlusions: [TOP_RIGHT_OCCLUSION],
+    statusBar: { x: 0, y: 0, width: 669, height: 2 },
+    topBarLayout: NATIVE_TOP_BAR,
+  };
+
+  it('uses UIKit topBarLayout inside the top safe area, including before occlusions populate', () => {
+    expect(resolveTopBarFrame(DUO_INNER_PORTRAIT, portraitTraits, PORTRAIT_INSETS)).toEqual({
+      ...NATIVE_TOP_BAR,
+      leftOccluded: false,
+      rightOccluded: true,
+    });
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        { ...portraitTraits, occlusions: [] },
+        PORTRAIT_INSETS,
+      ),
+    ).toEqual({
+      ...NATIVE_TOP_BAR,
+      leftOccluded: false,
+      rightOccluded: true,
+    });
+  });
+
+  it('falls back to top-edge occlusions when topBarLayout is absent or stale', () => {
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        { ...portraitTraits, topBarLayout: undefined },
+        PORTRAIT_INSETS,
+      ),
+    ).toEqual({
+      x: 16,
+      y: 24,
+      width: 509,
+      height: TOP_BAR_HEIGHT,
+      leftOccluded: false,
+      rightOccluded: true,
+    });
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        { ...portraitTraits, topBarLayout: { x: 16, y: 24, width: 851, height: TOP_BAR_HEIGHT } },
+        PORTRAIT_INSETS,
+      ),
+    ).toEqual({
+      x: 16,
+      y: 24,
+      width: 509,
+      height: TOP_BAR_HEIGHT,
+      leftOccluded: false,
+      rightOccluded: true,
+    });
+  });
+
+  it('mirrors cleanly when the top occlusion sits on the leading edge', () => {
+    const leadingOcclusion: LayoutRect = { x: 0, y: 0, width: 144, height: 82 };
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        { ...portraitTraits, occlusions: [leadingOcclusion], topBarLayout: undefined },
+        PORTRAIT_INSETS,
+      ),
+    ).toEqual({
+      x: 144,
+      y: 24,
+      width: 509,
+      height: TOP_BAR_HEIGHT,
+      leftOccluded: true,
+      rightOccluded: false,
+    });
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        {
+          ...portraitTraits,
+          occlusions: [leadingOcclusion],
+          topBarLayout: { x: 144, y: 24, width: 509, height: TOP_BAR_HEIGHT },
+        },
+        PORTRAIT_INSETS,
+      ),
+    ).toEqual({
+      x: 144,
+      y: 24,
+      width: 509,
+      height: TOP_BAR_HEIGHT,
+      leftOccluded: true,
+      rightOccluded: false,
+    });
+  });
+
+  it('returns null when native topBarLayout sits below the top safe area or overlaps an occlusion', () => {
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        { ...portraitTraits, topBarLayout: { x: 16, y: 82, width: 637, height: TOP_BAR_HEIGHT } },
+        PORTRAIT_INSETS,
+      ),
+    ).toBeNull();
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        { ...portraitTraits, topBarLayout: { x: 16, y: 24, width: 540, height: TOP_BAR_HEIGHT } },
+        PORTRAIT_INSETS,
+      ),
+    ).toBeNull();
+  });
+
+  it('returns null on standard phones, iPads, vertical-bar poses, or narrow center-occluded bars', () => {
+    // Standard Dynamic Island iPhone: status bar occupies the top safe area.
+    expect(
+      resolveTopBarFrame(
+        { width: 393, height: 852 },
+        {
+          ...traits('compact'),
+          occlusions: [{ x: 134, y: 11, width: 125, height: 37 }],
+          statusBar: { x: 0, y: 0, width: 393, height: 54 },
+        },
+        { top: 59, left: 0, right: 0, bottom: 34 },
+      ),
+    ).toBeNull();
+    // Center occlusion leaving spans narrower than MIN_FOLD_PANE_WIDTH even without status bar.
+    expect(
+      resolveTopBarFrame(
+        { width: 393, height: 852 },
+        {
+          ...traits('compact'),
+          occlusions: [{ x: 134, y: 0, width: 125, height: 82 }],
+          statusBar: { x: 0, y: 0, width: 393, height: 2 },
+        },
+        PORTRAIT_INSETS,
+      ),
+    ).toBeNull();
+    // Vertical-bar pose or zero top inset.
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        { ...portraitTraits, verticalBarEdge: 'trailing' },
+        PORTRAIT_INSETS,
+      ),
+    ).toBeNull();
+    expect(
+      resolveTopBarFrame(DUO_INNER_PORTRAIT, portraitTraits, { ...PORTRAIT_INSETS, top: 0 }),
+    ).toBeNull();
+    // No top occlusion and no topBarLayout.
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        { ...portraitTraits, occlusions: [], topBarLayout: undefined },
+        PORTRAIT_INSETS,
+      ),
+    ).toBeNull();
+    // Stale cross-display traits whose reported windowSize does not match the current window.
+    expect(
+      resolveTopBarFrame(
+        DUO_INNER_PORTRAIT,
+        { ...portraitTraits, windowSize: DUO_OUTER },
+        PORTRAIT_INSETS,
+      ),
+    ).toBeNull();
+  });
+});
+
 describe('content and sheet geometry', () => {
   it('adds only horizontal corner clearance beyond the safe area and ignores stale regions', () => {
     const window = { width: 951, height: 669 };
@@ -330,6 +504,19 @@ describe('parseWindowTraits', () => {
       expect(
         parseWindowTraits({ ...traits('regular'), headerLayout: { ...headerLayout, width } })
           ?.headerLayout,
+      ).toBeUndefined();
+    }
+  });
+
+  it('retains the native topBarLayout and ignores malformed values', () => {
+    const topBarLayout = { x: 16, y: 24, width: 509, height: 48 };
+    expect(parseWindowTraits({ ...traits('regular'), topBarLayout })?.topBarLayout).toEqual(
+      topBarLayout,
+    );
+    for (const y of [Number.NaN, Number.POSITIVE_INFINITY, '24', null]) {
+      expect(
+        parseWindowTraits({ ...traits('regular'), topBarLayout: { ...topBarLayout, y } })
+          ?.topBarLayout,
       ).toBeUndefined();
     }
   });

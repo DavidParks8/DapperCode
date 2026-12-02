@@ -2,8 +2,9 @@ import { useMainScreenStyles } from '../styles/useStyles';
 import { creatingAtom, sendingAtom, stoppingTurnAtom } from '../state/turn';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { Ionicons } from '@expo/vector-icons';
-import { type ComponentProps, useCallback, useMemo, useState } from 'react';
+import { type ComponentProps, type ReactNode, useCallback, useMemo, useState } from 'react';
 import {
+  I18nManager,
   Pressable,
   ScrollView,
   Text,
@@ -13,11 +14,15 @@ import {
   type TextStyle,
   type ViewStyle,
 } from 'react-native';
-import { ChatHeader } from './ChatHeader';
+import { ChatHeader, ChatHeaderActions } from './ChatHeader';
 import { decorativeAccessibilityProps } from '@shared/accessibility';
 import { feedback } from '@shared/feedback';
 import { computeHitSlop } from '@shared/ui/touchTarget';
-import { useSceneHorizontalInsets } from '@shell/layout/useShellLayout';
+import {
+  toPhysicalHorizontalPadding,
+  useSceneHorizontalInsets,
+  useTopBarFrame,
+} from '@shell/layout/useShellLayout';
 import { useInlineToolbar } from '@shell/layout/SceneToolbar';
 import { resolveInlineHeaderButtons } from './chatToolbar';
 import { GlassSurface } from '@shared/ui/glass/GlassSurface';
@@ -155,9 +160,9 @@ function SessionMetaRow(props: {
   hitSlop: { top: number; bottom: number; left: number; right: number };
   tokenTotals: SessionTokenTotals | null;
   onOpenTokenSheet: () => void;
+  containerStyle: StyleProp<ViewStyle>;
 }) {
-  const { context, styles, theme, hitSlop, tokenTotals, onOpenTokenSheet } = props;
-  const sceneInsets = useSceneHorizontalInsets();
+  const { context, styles, theme, hitSlop, tokenTotals, onOpenTokenSheet, containerStyle } = props;
   const { modelLibrary } = useAtomValue(activeProfileFeaturesAtom);
   const {
     selectedChat,
@@ -187,7 +192,7 @@ function SessionMetaRow(props: {
   const showAgentChip = !selectedChat && readyAgents.length > 1;
 
   return (
-    <View style={[styles.sessionMetaRow, sceneInsets]} testID="session-meta-row">
+    <View style={containerStyle} testID="session-meta-row">
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
@@ -387,6 +392,53 @@ function SessionTokenSheet(props: {
   );
 }
 
+function TopBarHeaderChrome({
+  title,
+  agent,
+  styles,
+  theme,
+  inlineHeaderButtons,
+  sessionMetaRow,
+  sceneInsets,
+}: {
+  title: string;
+  agent: Context['activeAgent'];
+  styles: MainScreenStyles;
+  theme: MainScreenTheme;
+  inlineHeaderButtons: ReturnType<typeof resolveInlineHeaderButtons>;
+  sessionMetaRow: ReactNode;
+  sceneInsets: ReturnType<typeof useSceneHorizontalInsets>;
+}) {
+  const { onOpenDrawer, ...headerActions } = inlineHeaderButtons;
+  const hasHeaderActions = Boolean(
+    headerActions.onRenameTitle || headerActions.rightIconName || headerActions.onNewChat,
+  );
+  const actionsEdgeGutter = hasHeaderActions ? theme.spacing.xs : 0;
+  const secondaryHorizontalPadding = toPhysicalHorizontalPadding(
+    sceneInsets.paddingLeft + (I18nManager.isRTL ? actionsEdgeGutter : 0),
+    sceneInsets.paddingRight + (I18nManager.isRTL ? 0 : actionsEdgeGutter),
+  );
+
+  return (
+    <>
+      <ChatHeader onOpenDrawer={onOpenDrawer} title={title} agent={agent} embeddedInGlass />
+      {sessionMetaRow || hasHeaderActions ? (
+        <View
+          style={[
+            styles.topBarSecondaryRow,
+            secondaryHorizontalPadding,
+            !hasHeaderActions && styles.topBarSecondaryRowCompact,
+          ]}
+          testID="chat-header-secondary-row"
+        >
+          {sessionMetaRow ?? <View style={styles.topBarSecondarySpacer} />}
+          {hasHeaderActions ? <ChatHeaderActions {...headerActions} /> : null}
+        </View>
+      ) : null}
+    </>
+  );
+}
+
 export function MainScreenHeaderAndWorkflow({ context }: { context: Context }) {
   const {
     onOpenDrawer,
@@ -400,6 +452,8 @@ export function MainScreenHeaderAndWorkflow({ context }: { context: Context }) {
   } = context;
   const { theme, styles } = useMainScreenStyles();
   const inlineToolbar = useInlineToolbar();
+  const topBarFrame = useTopBarFrame();
+  const sceneInsets = useSceneHorizontalInsets();
   const startNewChat = useSetAtom(startNewChatAtom);
   const sending = useAtomValue(sendingAtom);
   const creating = useAtomValue(creatingAtom);
@@ -416,9 +470,28 @@ export function MainScreenHeaderAndWorkflow({ context }: { context: Context }) {
   );
   // The compose screen carries the same session controls, so the chip row is the one place they
   // live in both states. Only the opening placeholder has nothing to configure.
-  const showSessionMetaRow = !isOpeningChat;
   const tokenTotals =
     context.selectedThreadRuntimeSnapshot?.tokenTotals ?? selectedChat?.tokenTotals ?? null;
+  const inlineHeaderButtons = resolveInlineHeaderButtons(inlineToolbar, {
+    onOpenDrawer,
+    hasChat: selectedChat !== null && selectedChat !== undefined,
+    openTitleEditor,
+    handleOpenGit,
+    startNewChat: () => startNewChat(),
+  });
+  const sessionMetaRow = isOpeningChat ? null : (
+    <SessionMetaRow
+      context={context}
+      styles={styles}
+      theme={theme}
+      hitSlop={sessionMetaChipHitSlop}
+      tokenTotals={tokenTotals}
+      onOpenTokenSheet={() => setTokenSheetVisible(true)}
+      containerStyle={
+        topBarFrame ? styles.sessionMetaRowInline : [styles.sessionMetaRow, sceneInsets]
+      }
+    />
+  );
 
   return (
     <>
@@ -428,28 +501,27 @@ export function MainScreenHeaderAndWorkflow({ context }: { context: Context }) {
         style={styles.topChromeGlass}
         testID="chat-top-chrome-glass-surface"
       >
-        <ChatHeader
-          {...resolveInlineHeaderButtons(inlineToolbar, {
-            onOpenDrawer,
-            hasChat: selectedChat !== null && selectedChat !== undefined,
-            openTitleEditor,
-            handleOpenGit,
-            startNewChat: () => startNewChat(),
-          })}
-          title={headerTitle}
-          agent={activeAgent}
-          embeddedInGlass
-        />
-        {showSessionMetaRow ? (
-          <SessionMetaRow
-            context={context}
+        {topBarFrame ? (
+          <TopBarHeaderChrome
+            title={headerTitle}
+            agent={activeAgent}
             styles={styles}
             theme={theme}
-            hitSlop={sessionMetaChipHitSlop}
-            tokenTotals={tokenTotals}
-            onOpenTokenSheet={() => setTokenSheetVisible(true)}
+            inlineHeaderButtons={inlineHeaderButtons}
+            sessionMetaRow={sessionMetaRow}
+            sceneInsets={sceneInsets}
           />
-        ) : null}
+        ) : (
+          <>
+            <ChatHeader
+              {...inlineHeaderButtons}
+              title={headerTitle}
+              agent={activeAgent}
+              embeddedInGlass
+            />
+            {sessionMetaRow}
+          </>
+        )}
       </GlassSurface>
       {tokenTotals ? (
         <SessionTokenSheet

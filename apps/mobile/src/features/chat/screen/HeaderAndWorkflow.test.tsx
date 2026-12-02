@@ -1,7 +1,7 @@
 import React from 'react';
 import { Menu } from '@expo/ui/swift-ui';
 import { Provider, createStore } from 'jotai';
-import { Dimensions, ScrollView, StyleSheet } from 'react-native';
+import { Dimensions, I18nManager, ScrollView, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import renderer, { act, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 
@@ -289,6 +289,308 @@ describe('MainScreenHeaderAndWorkflow in laptop pose', () => {
     expect(buttonsIn('chat-header-row')).toEqual([]);
     expect(buttonsIn('scene-vertical-toolbar')).toEqual(['Open navigation drawer', 'More']);
     act(() => tree.unmount());
+  });
+
+  it('moves title and hamburger into the top safe-area band and model picker onto the action row in iPhone Duo open portrait', () => {
+    act(() => {
+      Dimensions.set({
+        window: { width: 669, height: 951, scale: 3, fontScale: 1 },
+        screen: { width: 669, height: 951, scale: 3, fontScale: 1 },
+      });
+    });
+    const duoPortrait = {
+      horizontalSizeClass: 'regular' as const,
+      verticalSizeClass: 'regular' as const,
+      verticalBarEdge: 'unspecified' as const,
+      divisions: [],
+      occlusions: [{ x: 525, y: 0, width: 144, height: 82 }],
+      statusBar: { x: 0, y: 0, width: 669, height: 2 },
+      topBarLayout: { x: 16, y: 24, width: 509, height: 48 },
+    };
+    const store = createStore();
+    store.set(windowTraitsAtom, duoPortrait);
+    const renderWithContext = (ctx: Context) => (
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 669, height: 951 },
+          insets: { top: 82, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <Provider store={store}>
+          <AppThemeProvider theme={theme}>
+            <MainScreenHeaderAndWorkflow context={ctx} />
+            <ChatSceneToolbar context={ctx} />
+          </AppThemeProvider>
+        </Provider>
+      </SafeAreaProvider>
+    );
+    let tree!: ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(renderWithContext(baseContext()));
+    });
+    const root = queryRoot(tree);
+    const findNode = (testID: string) =>
+      root.findAll((node) => node.props['testID'] === testID && typeof node.type !== 'string')[0];
+    const buttonsIn = (testID: string) =>
+      findNode(testID)
+        ?.findAll((node) => node.type === CircularToolbarButton)
+        .map((button) => button.props['accessibilityLabel']) ?? [];
+
+    // Row 1 holds only the hamburger button and title, positioned beside the top-right occlusion,
+    // and consumes the remaining 10pt top safe-area gap (24 + 48 + 10 = 82).
+    expect(StyleSheet.flatten(findNode('chat-header-top-bar')?.props['style'])).toMatchObject({
+      paddingTop: 24,
+      paddingBottom: 10,
+    });
+    expect(StyleSheet.flatten(findNode('chat-header-row')?.props['style'])).toMatchObject({
+      minHeight: 48,
+      paddingLeft: 4,
+      paddingRight: 144,
+    });
+    expect(buttonsIn('chat-header-row')).toEqual(['Open navigation drawer']);
+
+    // Row 2 sits immediately below the 82pt top band with the model picker on the left and
+    // chat header actions on the right.
+    const secondaryRow = findNode('chat-header-secondary-row');
+    expect(secondaryRow).toBeDefined();
+    expect(StyleSheet.flatten(secondaryRow?.props['style'])).toMatchObject({
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingLeft: 0,
+      paddingRight: theme.spacing.xs,
+    });
+    const metaRowStyle = StyleSheet.flatten(findNode('session-meta-row')?.props['style']) as {
+      flex?: number;
+      marginTop?: number;
+    };
+    expect(metaRowStyle.flex).toBe(1);
+    expect(metaRowStyle.marginTop).toBeUndefined();
+    expect(findPressableByLabelPrefix(secondaryRow!, 'Model,')).toBeTruthy();
+    expect(buttonsIn('chat-header-secondary-row')).toEqual([
+      'Edit session title',
+      'Open Git',
+      'New chat',
+    ]);
+
+    // Compose screen (no chat yet): Row 2 keeps the model picker with compact bottom spacing.
+    act(() => {
+      tree.update(renderWithContext(baseContext({ selectedChat: null, readyAgents: [] })));
+    });
+    expect(buttonsIn('chat-header-secondary-row')).toEqual([]);
+    expect(StyleSheet.flatten(findNode('chat-header-secondary-row')?.props['style'])).toMatchObject(
+      {
+        marginBottom: theme.spacing.xs,
+      },
+    );
+
+    // Opening a chat without selectors or actions still keeps the full 82pt top safe-area band.
+    act(() => {
+      tree.update(
+        renderWithContext(
+          baseContext({ selectedChat: null, readyAgents: [], isOpeningChat: true }),
+        ),
+      );
+    });
+    expect(findNode('chat-header-secondary-row')).toBeUndefined();
+    expect(StyleSheet.flatten(findNode('chat-header-top-bar')?.props['style'])).toMatchObject({
+      paddingTop: 24,
+      paddingBottom: 10,
+    });
+
+    // Laptop pose with the same top-right occlusion keeps title in Row 1 and selectors in Row 2
+    // padded clear of the trailing laptop rail.
+    act(() => {
+      store.set(windowTraitsAtom, {
+        ...duoPortrait,
+        divisions: [{ x: 0, y: 455.5, width: 669, height: 40 }],
+      });
+      tree.update(renderWithContext(baseContext()));
+    });
+    expect(buttonsIn('chat-header-row')).toEqual([]);
+    expect(StyleSheet.flatten(findNode('chat-header-top-bar')?.props['style'])).toMatchObject({
+      paddingTop: 24,
+      paddingBottom: 10,
+      paddingRight: LAPTOP_RAIL_WIDTH,
+    });
+    expect(StyleSheet.flatten(findNode('chat-header-row')?.props['style'])).toMatchObject({
+      paddingLeft: 16,
+      paddingRight: 144 - LAPTOP_RAIL_WIDTH,
+    });
+    expect(StyleSheet.flatten(findNode('chat-header-secondary-row')?.props['style'])).toMatchObject(
+      {
+        paddingLeft: 0,
+        paddingRight: LAPTOP_RAIL_WIDTH,
+      },
+    );
+    expect(buttonsIn('scene-vertical-toolbar')).toEqual([
+      'Open navigation drawer',
+      'Edit session title',
+      'Open Git',
+      'New chat',
+    ]);
+
+    // Returning to a standard portrait phone restores the two-row SafeAreaView header.
+    act(() => {
+      Dimensions.set({
+        window: { width: 390, height: 844, scale: 3, fontScale: 1 },
+        screen: { width: 390, height: 844, scale: 3, fontScale: 1 },
+      });
+      store.set(windowTraitsAtom, {
+        horizontalSizeClass: 'compact',
+        verticalSizeClass: 'regular',
+        verticalBarEdge: 'unspecified',
+        divisions: [],
+        occlusions: [],
+        statusBar: { x: 0, y: 0, width: 390, height: 47 },
+      });
+    });
+    expect(findNode('chat-header-secondary-row')).toBeUndefined();
+    expect(buttonsIn('chat-header-row')).toEqual([
+      'Open navigation drawer',
+      'Edit session title',
+      'Open Git',
+      'New chat',
+    ]);
+    expect(StyleSheet.flatten(findNode('session-meta-row')?.props['style'])).toMatchObject({
+      marginTop: -theme.spacing.sm,
+    });
+
+    act(() => tree.unmount());
+  });
+
+  it('preserves physical occlusion and laptop-rail clearance when RTL swaps horizontal padding', () => {
+    const previousIsRTL = I18nManager.isRTL;
+    const previousSwap = I18nManager.doLeftAndRightSwapInRTL;
+    Object.defineProperty(I18nManager, 'isRTL', { configurable: true, value: true });
+    Object.defineProperty(I18nManager, 'doLeftAndRightSwapInRTL', {
+      configurable: true,
+      value: true,
+    });
+    act(() => {
+      Dimensions.set({
+        window: { width: 669, height: 951, scale: 3, fontScale: 1 },
+        screen: { width: 669, height: 951, scale: 3, fontScale: 1 },
+      });
+    });
+    const duoPortrait = {
+      horizontalSizeClass: 'regular' as const,
+      verticalSizeClass: 'regular' as const,
+      verticalBarEdge: 'unspecified' as const,
+      divisions: [],
+      occlusions: [{ x: 525, y: 0, width: 144, height: 82 }],
+      statusBar: { x: 0, y: 0, width: 669, height: 2 },
+      topBarLayout: { x: 16, y: 24, width: 509, height: 48 },
+    };
+    const store = createStore();
+    store.set(windowTraitsAtom, duoPortrait);
+    let tree!: ReactTestRenderer;
+    try {
+      const ctx = baseContext();
+      act(() => {
+        tree = renderer.create(
+          <SafeAreaProvider
+            initialMetrics={{
+              frame: { x: 0, y: 0, width: 669, height: 951 },
+              insets: { top: 82, left: 0, right: 0, bottom: 34 },
+            }}
+          >
+            <Provider store={store}>
+              <AppThemeProvider theme={theme}>
+                <MainScreenHeaderAndWorkflow context={ctx} />
+              </AppThemeProvider>
+            </Provider>
+          </SafeAreaProvider>,
+        );
+      });
+      const root = queryRoot(tree);
+      const findNode = (testID: string) =>
+        root.findAll((node) => node.props['testID'] === testID && typeof node.type !== 'string')[0];
+
+      // In RTL with left/right swap, `paddingLeft` applies to physical RIGHT (where the hamburger
+      // and the 144pt top-right occlusion sit) and `paddingRight` applies to physical LEFT (16pt).
+      expect(StyleSheet.flatten(findNode('chat-header-row')?.props['style'])).toMatchObject({
+        paddingLeft: 144,
+        paddingRight: 16,
+      });
+      // Row 2 puts actions at logical end (physical LEFT -> `paddingRight` under RTL swap).
+      expect(
+        StyleSheet.flatten(findNode('chat-header-secondary-row')?.props['style']),
+      ).toMatchObject({
+        paddingLeft: 0,
+        paddingRight: theme.spacing.xs,
+      });
+
+      // Laptop pose: physical right 64pt rail maps to `paddingLeft: 64` in RTL, leaving 80pt on
+      // Row 1 (`paddingLeft: 80`, total 144pt physical right) and 16pt physical left (`paddingRight`).
+      act(() => {
+        store.set(windowTraitsAtom, {
+          ...duoPortrait,
+          divisions: [{ x: 0, y: 455.5, width: 669, height: 40 }],
+        });
+      });
+      expect(StyleSheet.flatten(findNode('chat-header-top-bar')?.props['style'])).toMatchObject({
+        paddingLeft: LAPTOP_RAIL_WIDTH,
+        paddingRight: 0,
+      });
+      expect(StyleSheet.flatten(findNode('chat-header-row')?.props['style'])).toMatchObject({
+        paddingLeft: 144 - LAPTOP_RAIL_WIDTH,
+        paddingRight: 16,
+      });
+      expect(
+        StyleSheet.flatten(findNode('chat-header-secondary-row')?.props['style']),
+      ).toMatchObject({
+        paddingLeft: LAPTOP_RAIL_WIDTH,
+        paddingRight: 0,
+      });
+
+      // When RTL disables left/right swapping, physical right stays on `paddingRight` and physical
+      // left stays on `paddingLeft` in both open portrait and laptop pose.
+      Object.defineProperty(I18nManager, 'doLeftAndRightSwapInRTL', {
+        configurable: true,
+        value: false,
+      });
+      act(() => {
+        store.set(windowTraitsAtom, duoPortrait);
+      });
+      expect(StyleSheet.flatten(findNode('chat-header-row')?.props['style'])).toMatchObject({
+        paddingLeft: 16,
+        paddingRight: 144,
+      });
+      expect(
+        StyleSheet.flatten(findNode('chat-header-secondary-row')?.props['style']),
+      ).toMatchObject({
+        paddingLeft: theme.spacing.xs,
+        paddingRight: 0,
+      });
+
+      act(() => {
+        store.set(windowTraitsAtom, {
+          ...duoPortrait,
+          divisions: [{ x: 0, y: 455.5, width: 669, height: 40 }],
+        });
+      });
+      expect(StyleSheet.flatten(findNode('chat-header-top-bar')?.props['style'])).toMatchObject({
+        paddingLeft: 0,
+        paddingRight: LAPTOP_RAIL_WIDTH,
+      });
+      expect(StyleSheet.flatten(findNode('chat-header-row')?.props['style'])).toMatchObject({
+        paddingLeft: 16,
+        paddingRight: 144 - LAPTOP_RAIL_WIDTH,
+      });
+      expect(
+        StyleSheet.flatten(findNode('chat-header-secondary-row')?.props['style']),
+      ).toMatchObject({
+        paddingLeft: 0,
+        paddingRight: LAPTOP_RAIL_WIDTH,
+      });
+      act(() => tree.unmount());
+    } finally {
+      Object.defineProperty(I18nManager, 'isRTL', { configurable: true, value: previousIsRTL });
+      Object.defineProperty(I18nManager, 'doLeftAndRightSwapInRTL', {
+        configurable: true,
+        value: previousSwap,
+      });
+    }
   });
 });
 

@@ -220,6 +220,10 @@ To check iPhone Duo layouts, create a simulator with
   button sits on that bar, centered in the column and bottom-aligned with the composer's input box;
   the bar's other buttons fold into More rather than overlapping it, including while the keyboard
   is up.
+- **Open portrait:** the window is portrait (`669×951`pt) with the status bar and camera occluded in
+  the top-right corner. The hamburger button and title lift into the top band beside that occlusion,
+  and the model/session selector row moves up to the row below, sharing it with the trailing header
+  actions (rename, Git, and **New chat**).
 - **Book:** the chat keeps the full width, the session list stays behind the menu, and the
   composer and sheets sit on the right page, off the hinge.
 - **Laptop:** the window is portrait. The chat's title and chips stay at the top of the upper half,

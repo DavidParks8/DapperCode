@@ -1,5 +1,5 @@
 import { Provider, createStore } from 'jotai';
-import { Dimensions, StyleSheet, type StyleProp, type ViewStyle } from 'react-native';
+import { Dimensions, I18nManager, StyleSheet, type StyleProp, type ViewStyle } from 'react-native';
 import {
   SafeAreaInsetsContext,
   SafeAreaProvider,
@@ -77,6 +77,15 @@ const DUO_OPEN = {
   statusBar: { x: 0, y: 0, width: 951, height: 2 },
   verticalBarLayout: { x: 879, y: 124, width: 48, height: 511 },
   headerLayout: { x: 16, y: 0, width: 851, height: 635 },
+};
+const DUO_OPEN_PORTRAIT = {
+  horizontalSizeClass: 'regular',
+  verticalSizeClass: 'regular',
+  verticalBarEdge: 'unspecified',
+  divisions: [],
+  occlusions: [{ x: 525, y: 0, width: 144, height: 82 }],
+  statusBar: { x: 0, y: 0, width: 669, height: 2 },
+  topBarLayout: { x: 16, y: 24, width: 509, height: 48 },
 };
 const BOOK_FOLD = { x: 455, y: 0, width: 41, height: 669 };
 
@@ -345,6 +354,173 @@ describe('iPhone Duo window layout', () => {
     expect(headerStyle()).toMatchObject({ paddingLeft: 32 });
 
     act(() => tree.unmount());
+  });
+
+  it('recesses ChatHeader into the open portrait top bar and clears the top-right occlusion', () => {
+    const store = createTestStore();
+    setWindowSize(669, 951);
+    const content = (top = 82, respectsTopSafeArea = true, includeActions = true) => (
+      <SafeAreaInsetsContext.Provider value={{ top, left: 0, right: 0, bottom: 34 }}>
+        <Provider store={store}>
+          <AppThemeProvider theme={createAppTheme('dark')}>
+            <WindowLayoutObserver />
+            <ChatHeader
+              onOpenDrawer={jest.fn()}
+              onRenameTitle={includeActions ? jest.fn() : undefined}
+              onNewChat={includeActions ? jest.fn() : undefined}
+              title="Create a deep research skill"
+              respectsTopSafeArea={respectsTopSafeArea}
+            />
+          </AppThemeProvider>
+        </Provider>
+      </SafeAreaInsetsContext.Provider>
+    );
+    let tree!: ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(content());
+    });
+
+    emitNativeTraits(tree, DUO_OPEN_PORTRAIT);
+    const topBarStyle = StyleSheet.flatten(
+      tree.root.findByProps({ testID: 'chat-header-top-bar' }).props['style'],
+    );
+    const rowStyle = StyleSheet.flatten(
+      tree.root.findByProps({ testID: 'chat-header-row' }).props['style'],
+    );
+    const standaloneActionsStyle = StyleSheet.flatten(
+      tree.root.findByProps({ testID: 'chat-header-standalone-actions-row' }).props['style'],
+    );
+    expect(topBarStyle).toMatchObject({ paddingTop: 24, paddingBottom: 0 });
+    expect(rowStyle).toMatchObject({ minHeight: 48, paddingLeft: 4, paddingRight: 144 });
+    expect(standaloneActionsStyle).toMatchObject({ marginTop: 10 });
+
+    // Standalone ChatHeader without actions still consumes the full top safe area (24 + 48 + 10 = 82)
+    // so following content starts below the top-right occlusion.
+    act(() => tree.update(content(82, true, false)));
+    expect(
+      StyleSheet.flatten(tree.root.findByProps({ testID: 'chat-header-top-bar' }).props['style']),
+    ).toMatchObject({ paddingTop: 24, paddingBottom: 10 });
+    expect(
+      (tree.root as Queryable).findAll(
+        (node) => node.props['testID'] === 'chat-header-standalone-actions-row',
+      ),
+    ).toHaveLength(0);
+
+    // Lowered headers opt out of top safe-area recessing.
+    act(() => tree.update(content(82, false, true)));
+    expect(
+      (tree.root as Queryable).findAll((node) => node.props['testID'] === 'chat-header-top-bar'),
+    ).toHaveLength(0);
+    expect(tree.root.findByType(SafeAreaView).props['edges']).toEqual([]);
+
+    // Leaving portrait top-bar mode restores the standard SafeAreaView layout.
+    act(() => tree.update(content(47, true, true)));
+    setWindowSize(390, 844);
+    emitNativeTraits(tree, {
+      horizontalSizeClass: 'compact',
+      verticalSizeClass: 'regular',
+      verticalBarEdge: 'unspecified',
+      divisions: [],
+      occlusions: [],
+      statusBar: { x: 0, y: 0, width: 390, height: 47 },
+    });
+    expect(
+      (tree.root as Queryable).findAll((node) => node.props['testID'] === 'chat-header-top-bar'),
+    ).toHaveLength(0);
+    expect(tree.root.findByType(SafeAreaView).props['edges']).toEqual(['top']);
+
+    act(() => tree.unmount());
+  });
+
+  it('aligns top-bar ChatHeader against RTL docked sidebars and standalone actions', () => {
+    const previousIsRTL = I18nManager.isRTL;
+    const previousSwap = I18nManager.doLeftAndRightSwapInRTL;
+    Object.defineProperty(I18nManager, 'isRTL', { configurable: true, value: true });
+    Object.defineProperty(I18nManager, 'doLeftAndRightSwapInRTL', {
+      configurable: true,
+      value: true,
+    });
+    const store = createTestStore();
+    let tree!: ReactTestRenderer;
+    try {
+      // Open portrait with standalone actions in RTL: hamburger starts on physical right, clear
+      // of the 144pt top-right occlusion, and standalone actions sit below insets.top.
+      setWindowSize(669, 951);
+      act(() => {
+        tree = renderer.create(
+          <SafeAreaInsetsContext.Provider value={{ top: 82, left: 0, right: 0, bottom: 34 }}>
+            <Provider store={store}>
+              <AppThemeProvider theme={createAppTheme('dark')}>
+                <WindowLayoutObserver />
+                <ChatHeader
+                  onOpenDrawer={jest.fn()}
+                  onRenameTitle={jest.fn()}
+                  onNewChat={jest.fn()}
+                  title="RTL standalone"
+                />
+              </AppThemeProvider>
+            </Provider>
+          </SafeAreaInsetsContext.Provider>,
+        );
+      });
+      emitNativeTraits(tree, DUO_OPEN_PORTRAIT);
+      expect(
+        StyleSheet.flatten(tree.root.findByProps({ testID: 'chat-header-top-bar' }).props['style']),
+      ).toMatchObject({ paddingTop: 24, paddingBottom: 0 });
+      expect(
+        StyleSheet.flatten(tree.root.findByProps({ testID: 'chat-header-row' }).props['style']),
+      ).toMatchObject({ paddingLeft: 144, paddingRight: 16 });
+      expect(
+        StyleSheet.flatten(
+          tree.root.findByProps({ testID: 'chat-header-standalone-actions-row' }).props['style'],
+        ),
+      ).toMatchObject({ marginTop: 10 });
+
+      // Wide RTL window with docked sidebar on physical right (320pt) and a nonzero right safe-area
+      // inset: the docked sidebar owns the right edge (suppressing `insets.right` and covering the
+      // 144pt top-right occlusion), so the chat scene neither double-pads nor adds extra clearance.
+      setWindowSize(951, 800);
+      act(() => {
+        tree.update(
+          <SafeAreaInsetsContext.Provider value={{ top: 82, left: 0, right: 24, bottom: 34 }}>
+            <Provider store={store}>
+              <AppThemeProvider theme={createAppTheme('dark')}>
+                <WindowLayoutObserver />
+                <ChatHeader
+                  onOpenDrawer={jest.fn()}
+                  onRenameTitle={jest.fn()}
+                  onNewChat={jest.fn()}
+                  title="RTL docked"
+                />
+              </AppThemeProvider>
+            </Provider>
+          </SafeAreaInsetsContext.Provider>,
+        );
+      });
+      emitNativeTraits(tree, {
+        horizontalSizeClass: 'regular',
+        verticalSizeClass: 'regular',
+        verticalBarEdge: 'unspecified',
+        divisions: [],
+        occlusions: [{ x: 807, y: 0, width: 144, height: 82 }],
+        statusBar: { x: 0, y: 0, width: 951, height: 2 },
+        topBarLayout: { x: 16, y: 24, width: 791, height: 48 },
+      });
+      expect(
+        StyleSheet.flatten(tree.root.findByProps({ testID: 'chat-header-top-bar' }).props['style']),
+      ).toMatchObject({ paddingLeft: 0, paddingRight: 0 });
+      expect(
+        StyleSheet.flatten(tree.root.findByProps({ testID: 'chat-header-row' }).props['style']),
+      ).toMatchObject({ paddingLeft: 4, paddingRight: 16 });
+
+      act(() => tree.unmount());
+    } finally {
+      Object.defineProperty(I18nManager, 'isRTL', { configurable: true, value: previousIsRTL });
+      Object.defineProperty(I18nManager, 'doLeftAndRightSwapInRTL', {
+        configurable: true,
+        value: previousSwap,
+      });
+    }
   });
 
   it('falls back to the width breakpoint when the native payload is unusable', () => {

@@ -65,6 +65,21 @@ export const createMainScreenShellStyles = (theme: AppTheme) =>
       // settled edge instead of ending on the chip text.
       marginBottom: theme.spacing.xs,
     },
+    sessionMetaRowInline: {
+      flex: 1,
+      minWidth: 0,
+      minHeight: SESSION_META_CHIP_HEIGHT,
+    },
+    topBarSecondaryRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+    },
+    topBarSecondaryRowCompact: {
+      marginBottom: theme.spacing.xs,
+    },
+    topBarSecondarySpacer: {
+      flex: 1,
+    },
     sessionMetaRowContent: {
       flexDirection: 'row',
       alignItems: 'center',

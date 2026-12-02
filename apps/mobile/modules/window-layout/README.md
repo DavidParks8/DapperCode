@@ -10,15 +10,17 @@ design guidance without branching on the device.
   - **iOS** reports the size classes, the edge where the system lays bars out vertically
     (`UITraitCollection.verticalBarEdge`), the `.division` reserved regions such as a fold, and the
     `.occlusion` regions such as the camera and the vertical status column. It also reports the
-    `.bar(onEdge:extent:)` layout region for 48pt controls, aligning them with the system icons
-    rather than the center of the wider safe-area inset, the view's own `windowSize` so stale
-    cross-display trait snapshots are ignored while `Dimensions` catches up, and (on iOS 17+)
-    `keyboardOverlap` from `UIView.keyboardLayoutGuide` (with `usesBottomSafeArea = false`) so the
-    composer never uses cross-display keyboard frames or misses a keyboard resize when unfolding.
-    UIKit tracks what `layoutSubviews` reads, so opening, closing, folding, and rotating trigger a
-    new report without polling. These vertical-bar and reserved-region APIs ship in the iOS 27.1
-    SDK; a `canImport(UIKit, _version:)` guard lets older Xcode versions compile the module, with
-    every bar horizontal.
+    `.bar(onEdge:extent:)` layout region for 48pt controls on both vertical edges (aligning them
+    with the system icons rather than the center of the wider safe-area inset) and on the top edge
+    when bars are horizontal (so open portrait poses can place the menu button and title beside the
+    top-right status occlusion), the view's own `windowSize` so stale cross-display trait snapshots
+    are ignored while `Dimensions` catches up, and (on iOS 17+) `keyboardOverlap` from
+    `UIView.keyboardLayoutGuide` (with `usesBottomSafeArea = false`) so the composer never uses
+    cross-display keyboard frames or misses a keyboard resize when unfolding. UIKit tracks what
+    `layoutSubviews` reads, so opening, closing, folding, and rotating trigger a new report without
+    polling. These vertical-bar and reserved-region APIs ship in the iOS 27.1 SDK; a
+    `canImport(UIKit, _version:)` guard lets older Xcode versions compile the module, with every
+    bar horizontal.
   - **Android** reports Jetpack WindowManager `FoldingFeature`s that currently separate the window,
     such as a half-open Pixel Fold. It reports no size classes and no vertical bars.
 - `shell/state/layout/atoms.ts` stores the latest report. `resolveShellLayout` turns it into the
@@ -57,6 +59,13 @@ The full-window session menu uses the same rail for Close, Select sessions, New 
 Selection mode replaces those actions with Cancel while keeping the bulk-selection controls below
 the list. Docked and book-pose sidebars keep their controls inline because they do not reach the
 window's vertical-bar column.
+
+When bars are horizontal and a corner occlusion leaves an unobstructed top-edge span inside the top
+safe area (as on the open iPhone Duo inner screen in portrait and laptop poses), `resolveTopBarFrame`
+uses `.bar(onEdge: .top, extent: 48)` (falling back to top-edge occlusions on older native binaries)
+to lift the navigation button and title into that top band, clear of the top-right status column,
+while moving the session model/selector chips up onto the row below beside the trailing header
+actions.
 
 When bars move to the side, `.safeArea(cornerAdaptation: .horizontal)` supplies horizontal corner
 clearance for the chat title and session menu. It supplements the existing rectangular safe area

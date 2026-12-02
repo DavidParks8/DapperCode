@@ -28,6 +28,8 @@ export interface WindowTraits {
   readonly statusBar?: LayoutRect | null;
   /** UIKit's bar layout region, which need not be centered in the side safe-area inset. */
   readonly verticalBarLayout?: LayoutRect;
+  /** UIKit's top-edge bar layout region when bars are horizontal. */
+  readonly topBarLayout?: LayoutRect;
   /** Corner-aware horizontal content region while toolbar buttons occupy a side rail. */
   readonly headerLayout?: LayoutRect;
   /** Window size in points when this trait snapshot was measured natively. */
@@ -237,6 +239,165 @@ function fitsWindow(rect: LayoutRect, window: WindowSize): boolean {
   );
 }
 
+export interface TopBarFrame extends LayoutRect {
+  /** True when a system occlusion sits on the physical left edge beside the bar. */
+  readonly leftOccluded: boolean;
+  /** True when a system occlusion sits on the physical right edge beside the bar. */
+  readonly rightOccluded: boolean;
+}
+
+/** Standard height of a top header bar and its circular toolbar buttons. */
+export const TOP_BAR_HEIGHT = 48;
+
+/** Clearance kept below a top bar recessed into the top safe area, matching UIKit's top bar. */
+const TOP_BAR_BOTTOM_GAP = 10;
+
+/** Horizontal corner clearance when the native top bar region is unavailable. */
+const TOP_BAR_CORNER_INSET = 16;
+
+/**
+ * A horizontal bar frame inside the top safe area when a corner occlusion leaves an unobstructed
+ * span beside it (as on the open iPhone Duo in portrait), or `null` when the header belongs below
+ * the top safe area. Prefers UIKit's `.bar(onEdge: .top, extent: 48)` region and falls back to
+ * top-edge occlusions for older native binaries.
+ */
+export function resolveTopBarFrame(
+  window: WindowSize,
+  traits: WindowTraits | null,
+  insets: EdgeInsets,
+): TopBarFrame | null {
+  if (
+    !traits ||
+    insets.top <= 0 ||
+    !traitsMatchWindowSize(traits, window) ||
+    isVerticalBarEdge(traits.verticalBarEdge)
+  ) {
+    return null;
+  }
+  const statusBarBottom = resolveTopStatusBarBottom(traits.statusBar, insets.top);
+  const topOcclusions = (traits.occlusions ?? []).filter(
+    (item) =>
+      item.width > 0 &&
+      item.height > 0 &&
+      item.y < insets.top &&
+      item.y + item.height > statusBarBottom,
+  );
+
+  const nativeRegion = traits.topBarLayout;
+  if (nativeRegion && fitsWindow(nativeRegion, window)) {
+    return resolveNativeTopBarFrame(window, nativeRegion, insets, statusBarBottom, topOcclusions);
+  }
+  return resolveFallbackTopBarFrame(window, insets, statusBarBottom, topOcclusions);
+}
+
+function isVerticalBarEdge(edge: VerticalBarEdge | undefined): boolean {
+  return edge === 'leading' || edge === 'trailing';
+}
+
+function resolveTopStatusBarBottom(
+  statusBar: LayoutRect | null | undefined,
+  topInset: number,
+): number {
+  if (!statusBar || statusBar.y >= topInset) {
+    return 0;
+  }
+  return Math.max(0, statusBar.y + statusBar.height);
+}
+
+function resolveNativeTopBarFrame(
+  window: WindowSize,
+  region: LayoutRect,
+  insets: EdgeInsets,
+  statusBarBottom: number,
+  topOcclusions: readonly LayoutRect[],
+): TopBarFrame | null {
+  const fitsTopBand =
+    region.y >= statusBarBottom &&
+    region.y + region.height <= insets.top &&
+    region.height >= TOP_BAR_HEIGHT &&
+    region.width >= MIN_FOLD_PANE_WIDTH;
+  if (!fitsTopBand || topOcclusions.some((occlusion) => rectsOverlap(region, occlusion))) {
+    return null;
+  }
+  const leftOccluded =
+    region.x > insets.left + TOP_BAR_CORNER_INSET ||
+    topOcclusions.some((occlusion) => occlusion.x + occlusion.width <= region.x);
+  const rightOccluded =
+    region.x + region.width < window.width - insets.right - TOP_BAR_CORNER_INSET ||
+    topOcclusions.some((occlusion) => occlusion.x >= region.x + region.width);
+  return { ...region, leftOccluded, rightOccluded };
+}
+
+function resolveFallbackTopBarFrame(
+  window: WindowSize,
+  insets: EdgeInsets,
+  statusBarBottom: number,
+  topOcclusions: readonly LayoutRect[],
+): TopBarFrame | null {
+  const availableHeight = insets.top - statusBarBottom;
+  if (topOcclusions.length === 0 || availableHeight < TOP_BAR_HEIGHT) {
+    return null;
+  }
+  const span = widestUnobstructedSpan(insets.left, window.width - insets.right, topOcclusions);
+  if (!span) {
+    return null;
+  }
+  const leftOccluded = topOcclusions.some(
+    (occlusion) =>
+      occlusion.x + occlusion.width <= span.start && occlusion.x + occlusion.width > insets.left,
+  );
+  const rightOccluded = topOcclusions.some(
+    (occlusion) => occlusion.x >= span.end && occlusion.x < window.width - insets.right,
+  );
+  const x =
+    span.start === 0 && insets.left === 0 && !leftOccluded ? TOP_BAR_CORNER_INSET : span.start;
+  const end =
+    span.end === window.width && insets.right === 0 && !rightOccluded
+      ? window.width - TOP_BAR_CORNER_INSET
+      : span.end;
+  const width = end - x;
+  if (width < MIN_FOLD_PANE_WIDTH) {
+    return null;
+  }
+  const y =
+    availableHeight >= TOP_BAR_HEIGHT + TOP_BAR_BOTTOM_GAP
+      ? insets.top - TOP_BAR_HEIGHT - TOP_BAR_BOTTOM_GAP
+      : statusBarBottom + Math.floor((availableHeight - TOP_BAR_HEIGHT) / 2);
+  return { x, y, width, height: TOP_BAR_HEIGHT, leftOccluded, rightOccluded };
+}
+
+function rectsOverlap(a: LayoutRect, b: LayoutRect): boolean {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
+function widestUnobstructedSpan(
+  start: number,
+  end: number,
+  occlusions: readonly LayoutRect[],
+): { readonly start: number; readonly end: number } | null {
+  if (end <= start) {
+    return null;
+  }
+  const sorted = [...occlusions].sort((a, b) => a.x - b.x);
+  let cursor = start;
+  let best: { readonly start: number; readonly end: number } | null = null;
+  for (const occlusion of sorted) {
+    const occStart = Math.max(start, occlusion.x);
+    const occEnd = Math.min(end, occlusion.x + occlusion.width);
+    if (occEnd <= occStart) {
+      continue;
+    }
+    if (occStart > cursor && (!best || occStart - cursor > best.end - best.start)) {
+      best = { start: cursor, end: occStart };
+    }
+    cursor = Math.max(cursor, occEnd);
+  }
+  if (end > cursor && (!best || end - cursor > best.end - best.start)) {
+    best = { start: cursor, end };
+  }
+  return best;
+}
+
 export function resolveHeaderInsets(
   window: WindowSize,
   traits: WindowTraits | null,
@@ -275,6 +436,7 @@ export function parseWindowTraits(value: unknown): WindowTraits | null {
     verticalBarLayout: isLayoutRect(value['verticalBarLayout'])
       ? value['verticalBarLayout']
       : undefined,
+    topBarLayout: isLayoutRect(value['topBarLayout']) ? value['topBarLayout'] : undefined,
     headerLayout: isLayoutRect(value['headerLayout']) ? value['headerLayout'] : undefined,
     windowSize: isWindowSize(value['windowSize']) ? value['windowSize'] : undefined,
     keyboardOverlap: isNonNegativeNumber(value['keyboardOverlap'])
