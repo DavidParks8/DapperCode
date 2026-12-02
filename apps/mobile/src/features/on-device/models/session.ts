@@ -1,40 +1,35 @@
-import type {
-  CompletionParams,
-  FormattedChatResult,
-  JinjaFormattedChatResult,
-  TokenData,
-} from 'llama.rn';
+import type { CompletionParams, TokenData } from 'llama.rn';
 import type { OnDeviceNativeServices } from '../native/services.types';
 import { localModelDefinition, requireLocalModelRuntime } from './catalog';
-import {
-  generationTokenBudget,
-  iteratePromptCandidates,
-  LocalContextFull,
-  promptFits,
-} from './contextWindow';
+import { generationTokenBudget, LocalContextFull } from './contextWindow';
 import type {
   LocalContextLoader,
   LocalInferenceBackend,
-  LocalModelContext,
   LocalModelMessage,
   LocalModelReply,
 } from './engine';
 import {
   awaitStartedCompletion,
+  checkActiveGeneration,
   completionParams,
   decodeFailed,
   EMPTY_MODEL_SESSION as EMPTY,
+  formatGenerationPrompt,
   loadContextWithFallback,
   LocalModelInterrupted,
   normalizePromptProgress,
+  prepareGenerationPrompt,
   readyModelSession,
   requestNativeStop,
   roundPredictBudget,
   roundThinks,
+  type ActiveGeneration as Generation,
+  type LoadedModel,
   type LocalGenerationOptions,
   type LocalModelPlacement,
   type LocalModelSessionSnapshot,
   type LocalModelUpdate,
+  type PreparedPrompt,
 } from './completion';
 import {
   modelContextTokens,
@@ -43,8 +38,8 @@ import {
   requireModelMemory,
   type ResidentModel,
 } from './memory';
-import type { LocalModelDefinition, LocalModelFile } from './types';
-import { compactEarlierTurns, type LocalSummaryCheckpoint } from './summary';
+import type { LocalModelDefinition } from './types';
+import type { LocalSummaryCheckpoint } from './summary';
 
 export { LocalContextFull, LocalModelInterrupted };
 export type {
@@ -56,32 +51,6 @@ export type {
 
 /** Context recreations allowed for one completion before its turn fails. */
 const DECODE_RECOVERIES = 2;
-
-interface LoadedModel {
-  definition: LocalModelDefinition;
-  file: LocalModelFile;
-  context: LocalModelContext;
-  contextTokens: number;
-  backend: LocalInferenceBackend;
-  /** A native decode failed; ggml-metal fails every later decode until the context is recreated. */
-  failed: boolean;
-}
-
-interface Generation {
-  /** Replaced when the context is recreated on another backend mid-generation. */
-  model: LoadedModel;
-  /** The context is being recreated, so there is no native completion to stop. */
-  relocating: boolean;
-  interrupted: boolean;
-  lateStopRequested: boolean;
-  stopFailure: Error | null;
-  promise: Promise<LocalModelReply> | null;
-}
-
-interface PreparedPrompt {
-  formatted: FormattedChatResult | JinjaFormattedChatResult;
-  tokens: number;
-}
 
 const ready = ({ definition, contextTokens }: LoadedModel) =>
   readyModelSession(definition.id, contextTokens);
@@ -123,9 +92,12 @@ export class LocalModelSession {
   /**
    * Records whether the app is in the foreground. The next completion recreates the context on
    * the backend that placement allows: GPU work submitted from the background fails natively.
+   * Returning to the foreground while a CPU completion is already in flight interrupts it so the
+   * active completion moves back to the GPU right away instead of finishing slowly on the CPU.
    */
   setPlacement(placement: LocalModelPlacement): void {
     this.placement = placement;
+    this.requestForegroundUpgrade();
   }
 
   load(id: string): Promise<void> {
@@ -173,6 +145,8 @@ export class LocalModelSession {
     const generation: Generation = {
       model: this.current,
       relocating: false,
+      completing: false,
+      relocateRequested: false,
       interrupted: false,
       lateStopRequested: false,
       stopFailure: null,
@@ -351,12 +325,23 @@ export class LocalModelSession {
         generationTokenBudget(prompt.tokens, generation.model.contextTokens),
         options?.outputTokens,
       );
+      let streamed = false;
       return await this.complete(
         generation,
         completionParams(prompt.formatted, budget, thinking),
-        (value) => this.partial(generation, value, update),
+        (value) => {
+          if (this.partial(generation, value, update)) {
+            streamed = true;
+          }
+        },
         (percent) => this.promptProgress(generation, percent),
         options?.onStart,
+        () => {
+          if (streamed) {
+            streamed = false;
+            update({ content: '', reasoning: '' });
+          }
+        },
       );
     } finally {
       if (this.generation === generation) {
@@ -376,92 +361,29 @@ export class LocalModelSession {
     }
   }
 
-  /**
-   * Formats with the real chat template and tokenizer, compacting earlier context only when the
-   * prompt would not leave room to generate. The chosen formatted prompt is passed straight to
-   * completion so the template is rendered once per attempt. Stored history is never modified.
-   */
-  private async preparePrompt(
+  private preparePrompt(
     generation: Generation,
     messages: LocalModelMessage[],
     tools: object[],
     thinking: boolean,
     checkpoint?: LocalSummaryCheckpoint,
   ): Promise<PreparedPrompt> {
-    const { contextTokens } = generation.model;
-    const original = await this.formatPrompt(generation, messages, tools, thinking);
-    // Two free generation reserves always leave room for the next tool round. A summary that
-    // failed for this earlier history is not retried; elision runs instead.
-    if (
-      checkpoint &&
-      checkpoint.key !== this.failedCheckpoint &&
-      !promptFits(original.tokens, contextTokens, 2)
-    ) {
-      const compacted = await compactEarlierTurns(messages, original, contextTokens, checkpoint, {
-        format: (chat, withTools) =>
-          // Summary prompts (no tools) never think; their output cap holds only memory.
-          this.formatPrompt(generation, chat, withTools ? tools : [], withTools && thinking),
-        complete: (prompt, outputTokens) => this.summaryReply(generation, prompt, outputTokens),
-        failed: (error) => {
-          this.checkGeneration(generation);
-          if (error instanceof LocalModelInterrupted) {
-            throw error;
-          }
-          requireExecutionMemory(this.native.getMemoryInfo());
-          this.failedCheckpoint = checkpoint.key;
-        },
-      });
-      if (compacted) {
-        return compacted;
-      }
-    }
-    let fallback: PreparedPrompt | null = null;
-    // A history candidate that fits is preferred to eliding the current turn's own output.
-    for (const candidate of iteratePromptCandidates(messages, () => fallback !== null)) {
-      const prepared =
-        candidate.scope === 'original'
-          ? original
-          : await this.formatPrompt(generation, candidate.messages, tools, thinking);
-      if (!promptFits(prepared.tokens, contextTokens)) {
-        continue;
-      }
-      // Once compaction is needed, free extra room so the next rounds keep a stable prefix.
-      if (candidate.scope !== 'history' || promptFits(prepared.tokens, contextTokens, 2)) {
-        return prepared;
-      }
-      fallback ??= prepared;
-    }
-    if (fallback) {
-      return fallback;
-    }
-    throw new LocalContextFull();
-  }
-
-  private checkGeneration(generation: Generation): void {
-    if (generation.interrupted) {
-      throw new LocalModelInterrupted();
-    }
-    if (generation.stopFailure) {
-      throw generation.stopFailure;
-    }
-  }
-
-  private async formatPrompt(
-    generation: Generation,
-    messages: LocalModelMessage[],
-    tools: object[],
-    thinking: boolean,
-  ): Promise<PreparedPrompt> {
-    this.checkGeneration(generation);
-    const formatted = await generation.model.context.getFormattedChat(messages, null, {
-      tools,
-      tool_choice: tools.length ? 'auto' : 'none',
-      enable_thinking: thinking,
-      reasoning_format: 'auto',
+    return prepareGenerationPrompt(messages, tools, thinking, generation.model.contextTokens, {
+      checkpoint,
+      failedCheckpoint: this.failedCheckpoint,
+      format: (chat, chatTools, chatThinking) =>
+        formatGenerationPrompt(generation, chat, chatTools, chatThinking),
+      completeSummary: (prompt, outputTokens) =>
+        this.summaryReply(generation, prompt, outputTokens),
+      onSummaryFailed: (error, checkpointKey) => {
+        checkActiveGeneration(generation);
+        if (error instanceof LocalModelInterrupted) {
+          throw error;
+        }
+        requireExecutionMemory(this.native.getMemoryInfo());
+        this.failedCheckpoint = checkpointKey;
+      },
     });
-    const tokens = (await generation.model.context.tokenize(formatted.prompt)).tokens.length;
-    this.checkGeneration(generation);
-    return { formatted, tokens };
   }
 
   private async summaryReply(
@@ -470,14 +392,15 @@ export class LocalModelSession {
     outputTokens: number,
   ): Promise<LocalModelReply> {
     requireExecutionMemory(this.native.getMemoryInfo());
-    this.checkGeneration(generation);
+    checkActiveGeneration(generation);
     return this.complete(generation, completionParams(prompt.formatted, outputTokens));
   }
 
   /**
    * Completes the formatted prompt on the backend the app placement allows. A failed native
    * decode, such as Metal refusing background work, recreates the context and evaluates the prompt
-   * again, so the reply never carries the partial output of a failed evaluation.
+   * again, so the reply never carries the partial output of a failed evaluation. Returning to the
+   * foreground while a CPU completion is running interrupts it and relocates back to the GPU.
    */
   private async complete(
     generation: Generation,
@@ -485,38 +408,88 @@ export class LocalModelSession {
     callback?: (value: TokenData) => void,
     onPromptProgress: (percent: number) => void = () => undefined,
     onStart?: () => void,
+    onReset?: () => void,
   ): Promise<LocalModelReply> {
-    for (let recoveries = 0; ; recoveries += 1) {
-      if (generation.model.failed || generation.model.backend !== this.backend()) {
+    for (let decodeRecoveries = 0; ;) {
+      while (generation.model.failed || generation.model.backend !== this.backend()) {
         await this.relocate(generation);
       }
-      const pending = generation.model.context.completion(params, callback, onPromptProgress);
-      const reply = await awaitStartedCompletion(pending, onStart, generation, () =>
-        requestNativeStop(generation.model.context),
-      );
-      if (this.generation === generation) {
-        this.setPromptProgress(null);
+      generation.relocateRequested = false;
+      generation.lateStopRequested = false;
+      generation.completing = true;
+      let reply: LocalModelReply;
+      try {
+        const pending = generation.model.context.completion(params, callback, onPromptProgress);
+        reply = await awaitStartedCompletion(pending, onStart, generation, () =>
+          generation.interrupted
+            ? requestNativeStop(generation.model.context)
+            : this.requestRelocationStop(generation),
+        );
+      } finally {
+        generation.completing = false;
+        if (this.generation === generation) {
+          this.setPromptProgress(null);
+        }
       }
+      const relocateRequested = generation.relocateRequested;
+      generation.relocateRequested = false;
+      generation.lateStopRequested = false;
       if (generation.stopFailure) {
         throw generation.stopFailure;
       }
-      if (generation.interrupted || reply.interrupted) {
+      if (generation.interrupted) {
+        throw new LocalModelInterrupted();
+      }
+      if (reply.interrupted) {
+        if (relocateRequested) {
+          onReset?.();
+          continue;
+        }
         throw new LocalModelInterrupted();
       }
       if (!decodeFailed(reply)) {
         return reply;
       }
       generation.model.failed = true;
-      if (recoveries === DECODE_RECOVERIES) {
+      if (decodeRecoveries === DECODE_RECOVERIES) {
         throw new Error('The local model could not evaluate the prompt. Try again.');
       }
+      decodeRecoveries += 1;
+      onReset?.();
     }
+  }
+
+  private requestForegroundUpgrade(): void {
+    const generation = this.generation;
+    if (
+      !generation ||
+      generation.interrupted ||
+      generation.relocating ||
+      !generation.completing ||
+      generation.relocateRequested ||
+      generation.model.backend !== 'cpu' ||
+      this.backend() !== 'gpu'
+    ) {
+      return;
+    }
+    generation.relocateRequested = true;
+    this.setPromptProgress(null);
+    void this.requestRelocationStop(generation);
+  }
+
+  private requestRelocationStop(generation: Generation): Promise<void> {
+    return requestNativeStop(generation.model.context).catch((error: unknown) => {
+      generation.stopFailure = this.error(error);
+      if (this.generation === generation && !this.disposed) {
+        this.publish({ phase: 'error', error: generation.stopFailure.message });
+      }
+    });
   }
 
   /** Recreates the generation's context, with the same window, on the preferred backend. */
   private async relocate(generation: Generation): Promise<void> {
     const previous = generation.model;
-    this.checkGeneration(generation);
+    checkActiveGeneration(generation);
     if (this.current !== previous) {
       throw new LocalModelInterrupted();
     }
@@ -524,7 +497,7 @@ export class LocalModelSession {
     generation.relocating = true;
     try {
       await this.releaseCurrent();
-      this.checkGeneration(generation);
+      checkActiveGeneration(generation);
       const memory = this.native.getMemoryInfo();
       requireContextMemory(previous.definition, previous.contextTokens, memory);
       const backend = this.backend();
@@ -537,7 +510,7 @@ export class LocalModelSession {
       const relocated: LoadedModel = { ...previous, context, backend, failed: false };
       this.current = relocated;
       generation.model = relocated;
-      this.checkGeneration(generation);
+      checkActiveGeneration(generation);
     } catch (error) {
       // The released model is gone; settle the session so the next turn loads it again.
       if (!this.current && !this.loading && !this.unloading && !this.disposed) {
@@ -565,7 +538,11 @@ export class LocalModelSession {
   }
 
   private promptProgress(generation: Generation, value: number): void {
-    const active = this.generation === generation && !this.disposed && !generation.interrupted;
+    const active =
+      this.generation === generation &&
+      !this.disposed &&
+      !generation.interrupted &&
+      !generation.relocateRequested;
     if (active && Number.isFinite(value)) {
       this.setPromptProgress(normalizePromptProgress(value));
     }
@@ -575,26 +552,23 @@ export class LocalModelSession {
     generation: Generation,
     value: TokenData,
     update: (value: LocalModelUpdate) => void,
-  ): void {
+  ): boolean {
     if (this.generation !== generation || this.disposed) {
-      return;
+      return false;
     }
-    if (generation.interrupted) {
+    if (generation.interrupted || generation.relocateRequested) {
       if (!generation.lateStopRequested) {
         generation.lateStopRequested = true;
-        void requestNativeStop(generation.model.context).catch((error: unknown) => {
-          generation.stopFailure = this.error(error);
-          if (this.generation === generation && !this.disposed) {
-            this.publish({ phase: 'error', error: generation.stopFailure.message });
-          }
-        });
+        void this.requestRelocationStop(generation);
       }
-      return;
+      return false;
     }
     this.setPromptProgress(null);
     if (value.accumulated_text !== undefined) {
       update({ content: value.content ?? '', reasoning: value.reasoning_content ?? '' });
+      return true;
     }
+    return false;
   }
 
   private async releaseCurrent(): Promise<void> {

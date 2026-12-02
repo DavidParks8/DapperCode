@@ -2050,6 +2050,50 @@ describe('On this iPhone through the real runtime, transport, and shell', () => 
     act(() => tree.unmount());
   });
 
+  it('recovers onto the GPU and resumes live streaming after locking and immediately unlocking mid-stream', async () => {
+    const { tree, root, runtime } = await renderShell({ localRunActivity: 'continued' });
+    mockLlama.holdCompletions = true;
+    mockLlama.reply({ content: 'Slow CPU attempt.' }, { content: 'Recovered cleanly on GPU.' });
+    await submit(root, 'Summarize decentralized exploration');
+    await drive(() => mockLlama.stream('Agents could solve solve'));
+    expect(transcript(root)).toContain('Agents could solve solve');
+    expect(drawerStatus(root)).toBe('Generating on this iPhone');
+
+    // Lock while streaming: Metal fails, CPU reloads and starts prompt processing at 4%.
+    await changeAppState('inactive');
+    await changeAppState('background');
+    mockLlama.refuseGpu = true;
+    await drive(() => mockLlama.finishCompletion());
+    expect(mockLlama.loads.map((load) => load.backend)).toEqual(['gpu', 'cpu']);
+    // Stale partial text from the failed GPU decode is cleared immediately on retry.
+    expect(transcript(root)).not.toContain('Agents could solve solve');
+    await drive(() => mockLlama.promptProgress(4));
+    expect(drawerStatus(root)).toBe('Processing prompt · 4%');
+    expect(hasText(root, 'Processing prompt · 4%')).toBe(true);
+
+    // Immediately unlock: CPU prompt processing is interrupted right away and resumed on GPU.
+    mockLlama.refuseGpu = false;
+    await changeAppState('active');
+    expect(mockLlama.stops).toBe(1);
+    expect(mockLlama.loads.map((load) => load.backend)).toEqual(['gpu', 'cpu', 'gpu']);
+    // Recovered GPU attempt streams live without appending onto the discarded draft.
+    await drive(() => mockLlama.stream('Recovered cleanly'));
+    expect(transcript(root)).toContain('Recovered cleanly');
+    expect(transcript(root)).not.toContain('Agents could solve solve');
+    expect(drawerStatus(root)).toBe('Generating on this iPhone');
+
+    mockLlama.holdCompletions = false;
+    await drive(() => mockLlama.finishCompletion());
+    const [thread] = runtime.threads.list();
+    expect(thread).toMatchObject({ status: 'complete', lastError: null });
+    expect(transcript(root)).toContain('Recovered cleanly on GPU.');
+    expect(transcript(root)).not.toContain('Agents could solve solve');
+    expect(mockLlama.resident.size).toBe(1);
+    expect(runtime.models.snapshot()).toMatchObject({ phase: 'ready', promptProgress: null });
+    expectSettledControls(root);
+    act(() => tree.unmount());
+  });
+
   it('labels stopping and load errors in the transcript, composer, and drawer', async () => {
     const { tree, root, runtime } = await renderShell();
     mockLlama.holdCompletions = true;

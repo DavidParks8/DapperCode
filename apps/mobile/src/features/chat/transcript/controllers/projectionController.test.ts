@@ -521,6 +521,74 @@ describe('transcriptProjectionController', () => {
     ]);
   });
 
+  it('follows chained replacement ids back to the persisted message slot', () => {
+    const persisted = {
+      ...chat,
+      parentThreadId: undefined,
+      messages: [
+        { id: 'u1', role: 'user' as const, content: 'Explain', createdAt: 't0' },
+        { id: 'a1', role: 'assistant' as const, content: 'Final answer', createdAt: 't1' },
+        { id: 'u2', role: 'user' as const, content: 'Next', createdAt: 't2' },
+      ],
+    };
+    const projection = projectTranscript({
+      chat: persisted,
+      parentChat: null,
+      showToolCalls: true,
+      threadStatuses: new Map(),
+      liveMessageState: liveState(
+        [
+          { id: 'a1', role: 'assistant', content: 'Draft 1', createdAt: 't1' },
+          { id: 'a1:retry-1', role: 'assistant', content: 'Draft 2', createdAt: 't1' },
+          { id: 'a1:retry-2', role: 'assistant', content: 'Final answer', createdAt: 't1' },
+        ],
+        { replacements: { 'a1:retry-1': 'a1', 'a1:retry-2': 'a1:retry-1' } },
+      ),
+    });
+
+    expect(projection.messages.map((message) => [message.id, message.content])).toEqual([
+      ['u1', 'Explain'],
+      ['a1:retry-2', 'Final answer'],
+      ['u2', 'Next'],
+    ]);
+  });
+
+  it('anchors reasoning ahead of a chained replacement when a persisted snapshot holds the superseded draft', () => {
+    const persisted = {
+      ...chat,
+      parentThreadId: undefined,
+      messages: [
+        { id: 'u1', role: 'user' as const, content: 'Explain', createdAt: 't0' },
+        { id: 'a1', role: 'assistant' as const, content: 'Pre-reset draft', createdAt: 't1' },
+        { id: 'u2', role: 'user' as const, content: 'Next', createdAt: 't2' },
+      ],
+    };
+    const projection = projectTranscript({
+      chat: persisted,
+      parentChat: null,
+      showToolCalls: true,
+      threadStatuses: new Map(),
+      liveMessageState: liveState(
+        [
+          { id: 'a1', role: 'assistant', content: 'Pre-reset draft', createdAt: 't1' },
+          { id: 'a1:retry-1', role: 'assistant', content: '', createdAt: 't1' },
+          { id: 'a1::reasoning', role: 'reasoning', content: 'Clean thought', createdAt: 't1' },
+          { id: 'a1:retry-2', role: 'assistant', content: 'Clean answer', createdAt: 't1' },
+        ],
+        { replacements: { 'a1:retry-1': 'a1', 'a1:retry-2': 'a1:retry-1' } },
+      ),
+    });
+
+    expect(
+      projection.messages.map((message) => [message.role, message.id, message.content]),
+    ).toEqual([
+      ['user', 'u1', 'Explain'],
+      ['reasoning', 'a1::reasoning', 'Clean thought'],
+      ['assistant', 'a1:retry-2', 'Clean answer'],
+      ['user', 'u2', 'Next'],
+    ]);
+  });
+
   it('carries a live assistant completion time through matching persisted text', () => {
     const persistedAssistant = {
       id: 'answer',

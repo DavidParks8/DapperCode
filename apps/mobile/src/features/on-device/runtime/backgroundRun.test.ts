@@ -189,6 +189,7 @@ test('returning mid-turn moves generation back to the GPU and keeps the model af
   const h = await harness('continued');
   h.llama.holdCompletions = true;
   h.llama.reply(
+    { content: 'Interrupted on CPU.' },
     { toolCalls: [{ name: 'read_file', arguments: { path: 'a.txt' } }] },
     { content: 'The file says alpha.' },
   );
@@ -200,11 +201,12 @@ test('returning mid-turn moves generation back to the GPU and keeps the model af
   await until(() => h.llama.completionPending && h.backends().length === 2);
   expect(h.backends()).toEqual(['gpu', 'cpu']);
 
+  // Returning to the foreground immediately interrupts the in-flight CPU completion and moves
+  // the current round back to the GPU without waiting for CPU completion to finish.
   h.llama.refuseGpu = false;
   h.llama.holdCompletions = false;
   await h.runtime.foreground();
-  expect(h.runtime.loop.snapshot().phase).toBe('generating');
-  h.llama.finishCompletion();
+  expect(h.llama.stops).toBe(1);
   await expect(running).resolves.toMatchObject({ status: 'complete' });
   expect(h.answer()).toBe('The file says alpha.');
   expect(h.backends()).toEqual(['gpu', 'cpu', 'gpu']);
@@ -214,6 +216,47 @@ test('returning mid-turn moves generation back to the GPU and keeps the model af
   expect(h.activity()?.subtitles).toContain('Running read_file');
   expect(h.residentAtEnd).toEqual([1]);
   expect(h.controls()).toMatchObject(settled);
+  await h.runtime.dispose();
+});
+
+test('locking while streaming and immediately unlocking aborts CPU prompt processing, clears stale text, and finishes on GPU', async () => {
+  const h = await harness('continued');
+  h.llama.holdCompletions = true;
+  h.llama.reply({ content: 'Slow CPU attempt.' }, { content: 'Clean recovered GPU answer.' });
+  const running = h.send('Summarize exploration');
+  await until(() => h.llama.completionPending);
+  h.llama.stream('Agents could solve solve');
+  expect(h.answer()).toBe('Agents could solve solve');
+
+  // Lock while streaming: Metal refuses GPU, CPU reloads and begins prompt processing at 4%.
+  await h.runtime.background();
+  h.llama.refuseGpu = true;
+  h.llama.finishCompletion();
+  await until(() => h.llama.completionPending && h.backends().length === 2);
+  expect(h.answer()).toBe('');
+  h.llama.promptProgress(4);
+  expect(h.controls()).toMatchObject({
+    isLoading: true,
+    isStopping: false,
+    showStopButton: true,
+    status: 'Processing prompt · 4%',
+  });
+
+  // Immediately unlock: CPU prompt processing is interrupted right away and resumed on GPU.
+  h.llama.refuseGpu = false;
+  h.llama.holdCompletions = false;
+  await h.runtime.foreground();
+  expect(h.llama.stops).toBe(1);
+  await expect(running).resolves.toMatchObject({ status: 'complete', lastError: null });
+  expect(h.answer()).toBe('Clean recovered GPU answer.');
+  expect(h.backends()).toEqual(['gpu', 'cpu', 'gpu']);
+  expect(h.llama.resident.size).toBe(1);
+  expect(h.runtime.models.snapshot()).toMatchObject({
+    phase: 'ready',
+    modelId,
+    promptProgress: null,
+  });
+  expect(h.controls()).toMatchObject({ ...settled, status: expect.stringContaining('Qwen3') });
   await h.runtime.dispose();
 });
 

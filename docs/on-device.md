@@ -949,12 +949,13 @@ Each send or retry asks iOS for background time before the turn is admitted
 
 While the app is in the background, Metal refuses GPU work, so the next completion (or one whose
 native decode failed) reloads the same model with the same context size on the CPU and continues.
-Generation is slower there. After a return, the next completion moves back to the GPU. A decode
-that keeps failing after two reloads fails the turn with **The local model could not evaluate the
-prompt. Try again.** A turn that settles while the app is in the background unloads its model and
-flushes state before it gives the time back; the model warms again on return. So does a turn
-refused at admission after the phone locked. Reloading JavaScript ends every activity the previous
-runtime held.
+Generation is slower there. Returning to the foreground interrupts any in-flight CPU completion
+(or superseded CPU reload) and moves it back to the GPU right away, resetting any partial draft so
+the recovered reply streams cleanly. A decode that keeps failing after two reloads fails the turn
+with **The local model could not evaluate the prompt. Try again.** A turn that settles while the app
+is in the background unloads its model and flushes state before it gives the time back; the model
+warms again on return. So does a turn refused at admission after the phone locked. Reloading
+JavaScript ends every activity the previous runtime held.
 
 If iOS ends the time first, or you cancel the task from the system UI, the turn stops with **iOS
 ended background time for this turn. Completed edits are preserved; retry to continue.**

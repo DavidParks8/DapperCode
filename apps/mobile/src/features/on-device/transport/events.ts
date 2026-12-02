@@ -10,6 +10,11 @@ import type { LocalRunSnapshot } from '../runtime/agentLoop';
 import type { LocalMessage, LocalThread, LocalToolCall } from '../runtime/types';
 import type { LocalSkillCommand } from '../runtime/skills';
 import {
+  closeOpenMessages as closeOpenStreamMessages,
+  projectTextStream,
+  type StreamState,
+} from './textStream';
+import {
   describeLocalToolMessage,
   localReasoningId,
   localRunId,
@@ -27,11 +32,9 @@ export interface LocalNotification {
   params: Record<string, unknown>;
 }
 
-interface RunTrack {
+interface RunTrack extends StreamState {
   turnId: string;
   runId: string;
-  openText: Set<string>;
-  openReasoning: Set<string>;
   endedTools: Set<string>;
   /** The last activity sent, as `title|detail`, so unchanged phases are not re-sent. */
   activity: string | null;
@@ -48,9 +51,9 @@ function sameContent(left: object, right: object): boolean {
  * consumes: thread lifecycle notifications for the drawer and AG-UI run events for the transcript.
  *
  * The runtime publishes state, not events, so the projector diffs each thread against the last
- * state it emitted for. Text that is not an append of what was streamed (for example a final reply
- * that differs from the streamed draft) is not re-sent; the run's terminal event makes the shell
- * reload the authoritative snapshot.
+ * state it emitted for. When an in-flight draft is reset or replaced (for example after a failed
+ * Metal decode or CPU-to-GPU relocation), the projector closes the superseded wire message and
+ * starts a replacement message via `replacesMessageId` so streaming resumes cleanly.
  */
 export class LocalEventProjector {
   private readonly seen = new Map<string, LocalThread>();
@@ -213,6 +216,7 @@ export class LocalEventProjector {
       runId: localRunId(threadId, turnId),
       openText: new Set(),
       openReasoning: new Set(),
+      streams: new Map(),
       endedTools: new Set(),
       activity: null,
     };
@@ -547,46 +551,18 @@ export class LocalEventProjector {
     after: string,
     kind: 'text' | 'reasoning',
   ): void {
-    if (after.length <= before.length || !after.startsWith(before)) {
-      return;
-    }
-    const open = kind === 'text' ? run.openText : run.openReasoning;
-    if (!open.has(messageId)) {
-      if (kind === 'text') {
-        for (const reasoning of run.openReasoning) {
-          this.emit(out, threadId, run, {
-            type: EventType.REASONING_MESSAGE_END,
-            messageId: reasoning,
-          });
-        }
-        run.openReasoning.clear();
-      }
-      open.add(messageId);
-      this.emit(
-        out,
-        threadId,
-        run,
-        kind === 'text'
-          ? { type: EventType.TEXT_MESSAGE_START, messageId, role: 'assistant' }
-          : { type: EventType.REASONING_MESSAGE_START, messageId, role: 'reasoning' },
-      );
-    }
-    this.emit(out, threadId, run, {
-      type: kind === 'text' ? EventType.TEXT_MESSAGE_CONTENT : EventType.REASONING_MESSAGE_CONTENT,
+    projectTextStream(
+      run,
+      (event) => this.emit(out, threadId, run, event),
       messageId,
-      delta: after.slice(before.length),
-    });
+      before,
+      after,
+      kind,
+    );
   }
 
   private closeOpenMessages(threadId: string, run: RunTrack, out: LocalNotification[]): void {
-    for (const messageId of run.openReasoning) {
-      this.emit(out, threadId, run, { type: EventType.REASONING_MESSAGE_END, messageId });
-    }
-    for (const messageId of run.openText) {
-      this.emit(out, threadId, run, { type: EventType.TEXT_MESSAGE_END, messageId });
-    }
-    run.openReasoning.clear();
-    run.openText.clear();
+    closeOpenStreamMessages(run, (event) => this.emit(out, threadId, run, event));
   }
 
   private finish(thread: LocalThread, run: RunTrack, out: LocalNotification[]): void {

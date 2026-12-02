@@ -84,6 +84,25 @@ describe('AG-UI bridge notifications', () => {
       role: 'assistant',
     });
     expect(state['thread']?.replacesMessageIdByMessageId).toEqual({ replacement: 'draft' });
+
+    const parsedReasoning = parseAgUiEventNotification({
+      method: 'bridge/agui.event',
+      params: {
+        threadId: 'thread',
+        runId: 'run',
+        event: {
+          type: EventType.REASONING_MESSAGE_START,
+          messageId: 'reasoning-replacement',
+          role: 'reasoning',
+          replacesMessageId: 'reasoning-draft',
+        },
+      },
+    });
+    expect(parsedReasoning).not.toBeNull();
+    const reasoningState = updateAgUiLiveAssistantMessages({}, parsedReasoning!);
+    expect(reasoningState['thread']?.replacesMessageIdByMessageId).toEqual({
+      'reasoning-replacement': 'reasoning-draft',
+    });
   });
 
   it('projects AG-UI multipart tool text without changing existing string tool output', () => {

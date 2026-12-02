@@ -1,7 +1,13 @@
 import { EventType } from '@ag-ui/core';
 
+import {
+  parseAgUiEventNotification,
+  updateAgUiLiveAssistantMessages,
+  type AgUiLiveAssistantMessages,
+} from '@bridge/agui/agUi';
 import { TOOL_META_EVENT_NAME } from '@bridge/toolMeta';
 import { mapChat, toRawThread } from '@bridge/mapping/chatMapping';
+import { projectTranscript } from '../../chat/transcript/controllers/projectionController';
 import type { LocalChild, LocalMessage, LocalThread, LocalToolCall } from '../runtime/types';
 import { LocalEventProjector, type LocalNotification } from './events';
 import { localThreadSnapshot, type LocalThreadProjectionContext } from './wire';
@@ -133,8 +139,14 @@ class Turn {
     );
   }
 
-  stream(content: string): void {
-    const answer: LocalMessage = { id: 'answer', role: 'assistant', content, createdAt: at(2) };
+  stream(content: string, reasoning?: string): void {
+    const answer: LocalMessage = {
+      id: 'answer',
+      role: 'assistant',
+      content,
+      ...(reasoning !== undefined ? { reasoning } : {}),
+      createdAt: at(2),
+    };
     const exists = this.messages.some((message) => message.id === 'answer');
     this.messages = exists
       ? this.messages.map((message) => (message.id === 'answer' ? answer : message))
@@ -358,6 +370,188 @@ describe('LocalEventProjector', () => {
       'META call-1 failed Run sub-agents',
       `${EventType.TOOL_CALL_END} call-1`,
       `${EventType.TOOL_CALL_RESULT} call-1`,
+    ]);
+  });
+
+  it('replaces superseded streamed text and reasoning cleanly when a retry resets an in-flight draft', () => {
+    const projector = new LocalEventProjector(context);
+    projector.prime([]);
+    const turn = new Turn('turn-1');
+    const all: LocalNotification[] = [...projector.diff([turn.thread()])];
+
+    turn.stream('', 'Thinking first');
+    all.push(...projector.diff([turn.thread()]));
+    turn.stream('Agents could solve solve', 'Thinking first');
+    all.push(...projector.diff([turn.thread()]));
+
+    // Retry resets the partial draft before prompt processing; stale text and reasoning are replaced.
+    turn.stream('', '');
+    const resetEvents = eventsOf(projector.diff([turn.thread()]));
+    expect(resetEvents).toEqual([
+      expect.objectContaining({
+        type: EventType.REASONING_MESSAGE_START,
+        messageId: 'answer::reasoning:retry-1',
+        replacesMessageId: 'answer::reasoning',
+      }),
+      expect.objectContaining({ type: EventType.TEXT_MESSAGE_END, messageId: 'answer' }),
+      expect.objectContaining({
+        type: EventType.TEXT_MESSAGE_START,
+        messageId: 'answer:retry-1',
+        replacesMessageId: 'answer',
+      }),
+    ]);
+
+    // Retried reasoning streams into the replacement reasoning id, then retried text closes it.
+    turn.stream('', 'Thinking cleanly');
+    const retryReasoning = eventsOf(projector.diff([turn.thread()]));
+    expect(retryReasoning).toEqual([
+      expect.objectContaining({
+        type: EventType.REASONING_MESSAGE_CONTENT,
+        messageId: 'answer::reasoning:retry-1',
+        delta: 'Thinking cleanly',
+      }),
+    ]);
+
+    turn.stream('Clean', 'Thinking cleanly');
+    const firstRetryText = eventsOf(projector.diff([turn.thread()]));
+    expect(firstRetryText).toEqual([
+      expect.objectContaining({
+        type: EventType.REASONING_MESSAGE_END,
+        messageId: 'answer::reasoning:retry-1',
+      }),
+      expect.objectContaining({
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: 'answer:retry-1',
+        delta: 'Clean',
+      }),
+    ]);
+
+    turn.stream('Clean answer.', 'Thinking cleanly');
+    const secondRetryText = eventsOf(projector.diff([turn.thread()]));
+    expect(secondRetryText).toEqual([
+      expect.objectContaining({
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: 'answer:retry-1',
+        delta: ' answer.',
+      }),
+    ]);
+
+    turn.settle();
+    const settled = eventsOf(projector.diff([turn.thread()]));
+    expect(settled).toEqual([
+      expect.objectContaining({ type: EventType.TEXT_MESSAGE_END, messageId: 'answer:retry-1' }),
+      expect.objectContaining({ type: EventType.RUN_FINISHED }),
+    ]);
+  });
+
+  it('keeps reasoning ahead of the answer across a second reset after CPU reasoning starts', () => {
+    const projector = new LocalEventProjector(context);
+    projector.prime([]);
+    const turn = new Turn('turn-1');
+    let live: AgUiLiveAssistantMessages = {};
+    const apply = (notifications: LocalNotification[]) => {
+      for (const notification of notifications) {
+        const parsed = parseAgUiEventNotification(notification);
+        if (parsed) {
+          live = updateAgUiLiveAssistantMessages(live, parsed);
+        }
+      }
+    };
+    const visibleOrder = () =>
+      projectTranscript({
+        chat: mapChat(toRawThread(localThreadSnapshot(turn.thread(), context()))),
+        parentChat: null,
+        showToolCalls: true,
+        threadStatuses: new Map(),
+        liveMessageState: live['thread-1'],
+      }).messages.map((message) => [message.role, message.content]);
+
+    apply(projector.diff([turn.thread()]));
+    // Attempt 1 (GPU): streams reasoning + partial answer.
+    turn.stream('', 'GPU thought 1');
+    apply(projector.diff([turn.thread()]));
+    turn.stream('GPU partial', 'GPU thought 1');
+    apply(projector.diff([turn.thread()]));
+
+    // Lock -> GPU decode fails -> reset #1 clears both reasoning and answer.
+    turn.stream('', '');
+    apply(projector.diff([turn.thread()]));
+    expect(visibleOrder()).toEqual([['user', 'Write the files']]);
+
+    // Attempt 2 (CPU): starts streaming reasoning while answer text is still empty.
+    turn.stream('', 'CPU thought');
+    apply(projector.diff([turn.thread()]));
+
+    // Unlock -> CPU interrupted -> reset #2 supersedes the earlier empty text placeholder.
+    turn.stream('', '');
+    apply(projector.diff([turn.thread()]));
+    expect(visibleOrder()).toEqual([['user', 'Write the files']]);
+
+    // Attempt 3 (GPU): streams reasoning then answer; reasoning must stay ahead of the answer.
+    turn.stream('', 'Clean GPU thought');
+    apply(projector.diff([turn.thread()]));
+    turn.stream('Clean GPU answer.', 'Clean GPU thought');
+    apply(projector.diff([turn.thread()]));
+    expect(visibleOrder()).toEqual([
+      ['user', 'Write the files'],
+      ['reasoning', 'Clean GPU thought'],
+      ['assistant', 'Clean GPU answer.'],
+    ]);
+  });
+
+  it('starts a replacement wire ID instead of reopening an already-ended reasoning stream', () => {
+    const projector = new LocalEventProjector(context);
+    projector.prime([]);
+    const turn = new Turn('turn-1');
+    projector.diff([turn.thread()]);
+
+    // Attempt 1 streams reasoning then text (ending answer::reasoning).
+    turn.stream('', 'Let me check');
+    projector.diff([turn.thread()]);
+    turn.stream('Partial', 'Let me check');
+    projector.diff([turn.thread()]);
+
+    // Reset #1 opens empty retry-1 placeholders; Attempt 2 streams text only (closing retry-1 reasoning).
+    turn.stream('', '');
+    projector.diff([turn.thread()]);
+    turn.stream('CPU partial', '');
+    projector.diff([turn.thread()]);
+
+    // Reset #2 clears text; Attempt 3 streams reasoning and must mint retry-2 rather than reopen retry-1.
+    turn.stream('', '');
+    projector.diff([turn.thread()]);
+    turn.stream('', 'GPU clean thought');
+    const retryReasoning = eventsOf(projector.diff([turn.thread()]));
+    expect(retryReasoning).toEqual([
+      expect.objectContaining({ type: EventType.TEXT_MESSAGE_END, messageId: 'answer:retry-2' }),
+      expect.objectContaining({
+        type: EventType.REASONING_MESSAGE_START,
+        messageId: 'answer::reasoning:retry-2',
+        replacesMessageId: 'answer::reasoning:retry-1',
+      }),
+      expect.objectContaining({
+        type: EventType.REASONING_MESSAGE_CONTENT,
+        messageId: 'answer::reasoning:retry-2',
+        delta: 'GPU clean thought',
+      }),
+    ]);
+
+    // A coalesced prefix extension after reasoning has already ended also starts a fresh wire ID.
+    turn.stream('Done', 'GPU clean thought');
+    projector.diff([turn.thread()]);
+    turn.stream('Done', 'GPU clean thought extended');
+    const coalesced = eventsOf(projector.diff([turn.thread()]));
+    expect(coalesced).toEqual([
+      expect.objectContaining({
+        type: EventType.REASONING_MESSAGE_START,
+        messageId: 'answer::reasoning:retry-3',
+        replacesMessageId: 'answer::reasoning:retry-2',
+      }),
+      expect.objectContaining({
+        type: EventType.REASONING_MESSAGE_CONTENT,
+        messageId: 'answer::reasoning:retry-3',
+        delta: 'GPU clean thought extended',
+      }),
     ]);
   });
 });

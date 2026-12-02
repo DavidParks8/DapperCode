@@ -56,6 +56,23 @@ describe('agUiThreadEventReducer.reduceThreadState', () => {
     expect(withReplacement.replacesMessageIdByMessageId).toEqual({ m1: 'draft-1' });
   });
 
+  it('records replacement metadata on reasoning start events', () => {
+    const state = reduceThreadState(
+      createAgUiThreadMessageState(),
+      envelope({
+        type: EventType.REASONING_MESSAGE_START,
+        messageId: 'r1:retry-1',
+        role: 'reasoning',
+        replacesMessageId: 'r1',
+      }),
+    );
+
+    expect(state.messages).toEqual([
+      expect.objectContaining({ id: 'r1:retry-1', role: 'reasoning', pending: true }),
+    ]);
+    expect(state.replacesMessageIdByMessageId).toEqual({ 'r1:retry-1': 'r1' });
+  });
+
   it('records when an assistant response finishes printing', () => {
     let state = reduceThreadState(
       createAgUiThreadMessageState(),

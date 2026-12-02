@@ -878,8 +878,252 @@ test('a GPU decode refused after backgrounding mid-completion is evaluated again
     expect.any(Function),
     expect.any(Function),
   );
+  expect(update.mock.calls).toEqual([
+    [{ content: 'G', reasoning: '' }],
+    [{ content: '', reasoning: '' }],
+  ]);
   // The model stays running while its context moves; nothing reports it unloaded or loading.
   expect(h.events.slice(settled).map((state) => state.phase)).toEqual(['ready']);
+});
+
+test('returning to foreground while CPU prompt processing is in flight interrupts it and relocates back to GPU', async () => {
+  const h = await deviceHarness();
+  const gpuFirst = deferred<LocalModelReply>();
+  const gpuFirstStarted = deferred<void>();
+  h.initial.completion.mockImplementationOnce((_params, callback) => {
+    callback?.({ token: 'Partial', accumulated_text: 'Partial', content: 'Partial' });
+    gpuFirstStarted.resolve();
+    return gpuFirst.promise;
+  });
+
+  const cpuPending = deferred<LocalModelReply>();
+  const cpuStarted = deferred<void>();
+  let cpuPromptProgress: ((percent: number) => void) | undefined;
+  let cpuTokenCallback: ((value: TokenData) => void) | undefined;
+  let cpuContext: ReturnType<typeof context> | null = null;
+  let gpuRecoveredContext: ReturnType<typeof context> | null = null;
+
+  h.loader.mockImplementation(async (_model, _file, options) => {
+    const next = context();
+    if (options.backend === 'cpu') {
+      cpuContext = next;
+      next.completion.mockImplementationOnce((_params, onToken, onPromptProgress) => {
+        cpuTokenCallback = onToken;
+        cpuPromptProgress = onPromptProgress;
+        cpuStarted.resolve();
+        return cpuPending.promise;
+      });
+      next.stopCompletion.mockImplementationOnce(async () => {
+        cpuPending.resolve({ ...reply, interrupted: true });
+      });
+    } else {
+      gpuRecoveredContext = next;
+      next.completion.mockImplementationOnce(async (_params, onToken, onPromptProgress) => {
+        onPromptProgress?.(100);
+        onToken?.({ token: 'Recovered', accumulated_text: 'Recovered', content: 'Recovered' });
+        return { ...reply, content: 'Recovered' };
+      });
+    }
+    h.contexts.push(next);
+    return next;
+  });
+
+  const update = jest.fn();
+  const operation = h.session.generate(messages, [], update);
+  await gpuFirstStarted.promise;
+
+  // Lock phone: GPU decode fails, relocates to CPU, and CPU starts prompt processing at 4%.
+  h.session.setPlacement('background');
+  gpuFirst.resolve(decodeFailure);
+  await cpuStarted.promise;
+  expect(update.mock.calls).toEqual([
+    [{ content: 'Partial', reasoning: '' }],
+    [{ content: '', reasoning: '' }],
+  ]);
+  cpuPromptProgress?.(4);
+  expect(h.session.snapshot()).toMatchObject({ phase: 'running', promptProgress: 4 });
+
+  // Immediately unlock: CPU is stopped right away, late CPU callbacks are suppressed, and GPU runs.
+  h.session.setPlacement('foreground');
+  expect(h.session.snapshot().promptProgress).toBeNull();
+  cpuPromptProgress?.(5);
+  expect(h.session.snapshot().promptProgress).toBeNull();
+  cpuTokenCallback?.({ token: 'stale', accumulated_text: 'stale', content: 'stale' });
+  cpuTokenCallback?.({ token: 'stale2', accumulated_text: 'stale2', content: 'stale2' });
+
+  await expect(operation).resolves.toMatchObject({ content: 'Recovered' });
+  // One stop from foreground placement plus one bounded late-token reissue.
+  expect(cpuContext!.stopCompletion).toHaveBeenCalledTimes(2);
+  expect(h.backends()).toEqual(['gpu', 'cpu', 'gpu']);
+  expect(cpuContext!.release).toHaveBeenCalledTimes(1);
+  expect(gpuRecoveredContext!.completion).toHaveBeenCalledTimes(1);
+  expect(update.mock.calls).toEqual([
+    [{ content: 'Partial', reasoning: '' }],
+    [{ content: '', reasoning: '' }],
+    [{ content: 'Recovered', reasoning: '' }],
+  ]);
+  expect(h.session.snapshot()).toMatchObject({ phase: 'ready', promptProgress: null });
+});
+
+test('returning to foreground while relocating to CPU switches to GPU before starting completion', async () => {
+  const h = await deviceHarness();
+  const gpuFirst = deferred<LocalModelReply>();
+  const gpuFirstStarted = deferred<void>();
+  h.initial.completion.mockImplementationOnce(() => {
+    gpuFirstStarted.resolve();
+    return gpuFirst.promise;
+  });
+
+  const cpuLoad = deferred<LocalModelContext>();
+  const cpuLoadStarted = deferred<void>();
+  const cpuContext = context();
+  const gpuContext = context();
+  h.loader
+    .mockImplementationOnce(() => {
+      cpuLoadStarted.resolve();
+      return cpuLoad.promise;
+    })
+    .mockImplementationOnce(async () => gpuContext);
+
+  const operation = h.session.generate(messages, [], jest.fn());
+  await gpuFirstStarted.promise;
+  h.session.setPlacement('background');
+  gpuFirst.resolve(decodeFailure);
+  await cpuLoadStarted.promise;
+
+  // Unlock before the CPU context finishes loading.
+  h.session.setPlacement('foreground');
+  cpuLoad.resolve(cpuContext);
+
+  await expect(operation).resolves.toMatchObject({ content: 'Hello' });
+  expect(h.backends()).toEqual(['gpu', 'cpu', 'gpu']);
+  expect(cpuContext.completion).not.toHaveBeenCalled();
+  expect(cpuContext.release).toHaveBeenCalledTimes(1);
+  expect(gpuContext.completion).toHaveBeenCalledTimes(1);
+});
+
+test('returning to foreground synchronously from 0% CPU prompt progress reissues native stop and relocates to GPU', async () => {
+  const h = await deviceHarness();
+  const cpuContext = context();
+  const gpuContext = context();
+  const cpuPending = deferred<LocalModelReply>();
+  let cpuStopCalls = 0;
+  cpuContext.stopCompletion.mockImplementation(async () => {
+    cpuStopCalls += 1;
+    // Mirror rewind() clearing the first stop that fired synchronously inside 0% progress.
+    if (cpuStopCalls >= 2) {
+      cpuPending.resolve({ ...reply, interrupted: true });
+    }
+  });
+  cpuContext.completion.mockImplementationOnce((_params, _onToken, onPromptProgress) => {
+    onPromptProgress?.(0);
+    h.session.setPlacement('foreground');
+    return cpuPending.promise;
+  });
+  h.loader
+    .mockImplementationOnce(async () => cpuContext)
+    .mockImplementationOnce(async () => gpuContext);
+
+  h.session.setPlacement('background');
+  await expect(h.session.generate(messages, [], jest.fn())).resolves.toMatchObject({
+    content: 'Hello',
+  });
+  expect(cpuStopCalls).toBe(2);
+  expect(h.backends()).toEqual(['gpu', 'cpu', 'gpu']);
+  expect(gpuContext.completion).toHaveBeenCalledTimes(1);
+});
+
+test('returning to foreground right as CPU finishes returns the completed reply without discarding it', async () => {
+  const h = await deviceHarness();
+  const cpuContext = context();
+  const gpuContext = context();
+  const cpuPending = deferred<LocalModelReply>();
+  const cpuStarted = deferred<void>();
+  cpuContext.completion.mockImplementationOnce(() => {
+    cpuStarted.resolve();
+    return cpuPending.promise;
+  });
+  h.loader
+    .mockImplementationOnce(async () => cpuContext)
+    .mockImplementationOnce(async () => gpuContext);
+
+  h.session.setPlacement('background');
+  const operation = h.session.generate(messages, [], jest.fn());
+  await cpuStarted.promise;
+
+  h.session.setPlacement('foreground');
+  await Promise.resolve();
+  expect(cpuContext.stopCompletion).toHaveBeenCalledTimes(1);
+  cpuPending.resolve({ ...reply, content: 'Already finished on CPU' });
+  await expect(operation).resolves.toMatchObject({ content: 'Already finished on CPU' });
+  expect(h.backends()).toEqual(['gpu', 'cpu']);
+
+  // The next completion moves back to GPU.
+  await expect(h.session.generate(messages, [], jest.fn())).resolves.toMatchObject({
+    content: 'Hello',
+  });
+  expect(h.backends()).toEqual(['gpu', 'cpu', 'gpu']);
+});
+
+test('user stop wins over an in-flight foreground relocation', async () => {
+  const h = await deviceHarness();
+  const cpuContext = context();
+  const cpuPending = deferred<LocalModelReply>();
+  const cpuStarted = deferred<void>();
+  cpuContext.completion.mockImplementationOnce(() => {
+    cpuStarted.resolve();
+    return cpuPending.promise;
+  });
+  h.loader.mockImplementationOnce(async () => cpuContext);
+
+  h.session.setPlacement('background');
+  const operation = h.session.generate(messages, [], jest.fn()).catch((error: unknown) => error);
+  await cpuStarted.promise;
+
+  h.session.setPlacement('foreground');
+  const stopping = h.session.stop();
+  cpuPending.resolve({ ...reply, interrupted: true });
+  await stopping;
+  expect(await operation).toBeInstanceOf(LocalModelInterrupted);
+  expect(h.backends()).toEqual(['gpu', 'cpu']);
+  expect(h.session.snapshot()).toMatchObject({ phase: 'ready', promptProgress: null });
+});
+
+test('repeated foreground CPU relocations do not consume decode failure recoveries', async () => {
+  const h = await deviceHarness();
+  const cpuContext = context();
+  const gpuContext = context();
+  let cpuAttempts = 0;
+  cpuContext.completion.mockImplementation(() => {
+    cpuAttempts += 1;
+    const pending = deferred<LocalModelReply>();
+    cpuContext.stopCompletion.mockImplementationOnce(async () => {
+      pending.resolve({ ...reply, interrupted: true });
+    });
+    if (cpuAttempts < 3) {
+      // Unlock triggers relocation stop, then lock again before relocation so CPU is kept.
+      queueMicrotask(() => {
+        h.session.setPlacement('foreground');
+        h.session.setPlacement('background');
+      });
+    } else {
+      // Final unlock stays in foreground and moves to GPU.
+      queueMicrotask(() => {
+        h.session.setPlacement('foreground');
+      });
+    }
+    return pending.promise;
+  });
+  h.loader
+    .mockImplementationOnce(async () => cpuContext)
+    .mockImplementationOnce(async () => gpuContext);
+
+  h.session.setPlacement('background');
+  await expect(h.session.generate(messages, [], jest.fn())).resolves.toMatchObject({
+    content: 'Hello',
+  });
+  expect(cpuAttempts).toBe(3);
+  expect(h.backends()).toEqual(['gpu', 'cpu', 'gpu']);
 });
 
 test('a foreground decode failure recreates the GPU context so the latched Metal error clears', async () => {

@@ -1,12 +1,71 @@
 import type { CompletionParams, FormattedChatResult, JinjaFormattedChatResult } from 'llama.rn';
+import { iteratePromptCandidates, LocalContextFull, promptFits } from './contextWindow';
 import type {
   LocalContextLoader,
   LocalInferenceBackend,
   LocalModelContext,
+  LocalModelMessage,
   LocalModelReply,
 } from './engine';
-import type { LocalSummaryCheckpoint } from './summary';
+import { compactEarlierTurns, type LocalSummaryCheckpoint } from './summary';
 import type { DeviceMemory, LocalModelDefinition, LocalModelFile } from './types';
+
+export interface PreparedPrompt {
+  formatted: FormattedChatResult | JinjaFormattedChatResult;
+  tokens: number;
+}
+
+export interface LoadedModel {
+  definition: LocalModelDefinition;
+  file: LocalModelFile;
+  context: LocalModelContext;
+  contextTokens: number;
+  backend: LocalInferenceBackend;
+  /** A native decode failed; ggml-metal fails every later decode until the context is recreated. */
+  failed: boolean;
+}
+
+export interface ActiveGeneration {
+  /** Replaced when the context is recreated on another backend mid-generation. */
+  model: LoadedModel;
+  /** The context is being recreated, so there is no native completion to stop. */
+  relocating: boolean;
+  /** A native `completion()` call is in flight on `model.context`. */
+  completing: boolean;
+  /** Returning to the foreground asked to stop an in-flight CPU completion and move to GPU. */
+  relocateRequested: boolean;
+  interrupted: boolean;
+  lateStopRequested: boolean;
+  stopFailure: Error | null;
+  promise: Promise<LocalModelReply> | null;
+}
+
+export function checkActiveGeneration(generation: ActiveGeneration): void {
+  if (generation.interrupted) {
+    throw new LocalModelInterrupted();
+  }
+  if (generation.stopFailure) {
+    throw generation.stopFailure;
+  }
+}
+
+export async function formatGenerationPrompt(
+  generation: ActiveGeneration,
+  messages: LocalModelMessage[],
+  tools: object[],
+  thinking: boolean,
+): Promise<PreparedPrompt> {
+  checkActiveGeneration(generation);
+  const formatted = await generation.model.context.getFormattedChat(messages, null, {
+    tools,
+    tool_choice: tools.length ? 'auto' : 'none',
+    enable_thinking: thinking,
+    reasoning_format: 'auto',
+  });
+  const tokens = (await generation.model.context.tokenize(formatted.prompt)).tokens.length;
+  checkActiveGeneration(generation);
+  return { formatted, tokens };
+}
 
 /** Native llamaStopCompletion returns undefined instead of a Promise; normalize here. */
 export function requestNativeStop(
@@ -94,19 +153,21 @@ export function roundPredictBudget(
 
 /**
  * Runs `onStart` after launching native completion, reissuing `stopCompletion` if the generation
- * was interrupted synchronously during launch (before native `rewind()`) or if `onStart` throws.
+ * was interrupted or asked to relocate synchronously during launch (before native `rewind()`) or
+ * if `onStart` throws.
  */
 export async function awaitStartedCompletion(
   pending: Promise<LocalModelReply>,
   onStart: (() => void) | undefined,
-  generation: { interrupted: boolean },
+  generation: { interrupted: boolean; relocateRequested?: boolean },
   stopCompletion: () => Promise<void>,
 ): Promise<LocalModelReply> {
+  const stop = () => Promise.resolve().then(stopCompletion);
   const abort = () => {
     generation.interrupted = true;
-    return Promise.resolve().then(stopCompletion);
+    return stop();
   };
-  if (!generation.interrupted) {
+  if (!generation.interrupted && !generation.relocateRequested) {
     try {
       onStart?.();
     } catch (error) {
@@ -116,6 +177,8 @@ export async function awaitStartedCompletion(
   }
   if (generation.interrupted) {
     await Promise.allSettled([abort(), pending]);
+  } else if (generation.relocateRequested) {
+    await Promise.allSettled([stop(), pending]);
   }
   return pending;
 }
@@ -178,6 +241,70 @@ export function completionParams(
     temperature: 0.2,
     n_predict: nPredict,
   };
+}
+
+/**
+ * Formats with the real chat template and tokenizer, compacting earlier context only when the
+ * prompt would not leave room to generate. The chosen formatted prompt is passed straight to
+ * completion so the template is rendered once per attempt. Stored history is never modified.
+ */
+export async function prepareGenerationPrompt(
+  messages: LocalModelMessage[],
+  tools: object[],
+  thinking: boolean,
+  contextTokens: number,
+  options: {
+    checkpoint?: LocalSummaryCheckpoint;
+    failedCheckpoint: string | null;
+    format: (
+      chat: LocalModelMessage[],
+      tools: object[],
+      thinking: boolean,
+    ) => Promise<PreparedPrompt>;
+    completeSummary: (prompt: PreparedPrompt, outputTokens: number) => Promise<LocalModelReply>;
+    onSummaryFailed: (error: unknown, checkpointKey: string) => void;
+  },
+): Promise<PreparedPrompt> {
+  const original = await options.format(messages, tools, thinking);
+  // Two free generation reserves always leave room for the next tool round. A summary that
+  // failed for this earlier history is not retried; elision runs instead.
+  if (
+    options.checkpoint &&
+    options.checkpoint.key !== options.failedCheckpoint &&
+    !promptFits(original.tokens, contextTokens, 2)
+  ) {
+    const checkpoint = options.checkpoint;
+    const compacted = await compactEarlierTurns(messages, original, contextTokens, checkpoint, {
+      format: (chat, withTools) =>
+        // Summary prompts (no tools) never think; their output cap holds only memory.
+        options.format(chat, withTools ? tools : [], withTools && thinking),
+      complete: (prompt, outputTokens) => options.completeSummary(prompt, outputTokens),
+      failed: (error) => options.onSummaryFailed(error, checkpoint.key),
+    });
+    if (compacted) {
+      return compacted;
+    }
+  }
+  let fallback: PreparedPrompt | null = null;
+  // A history candidate that fits is preferred to eliding the current turn's own output.
+  for (const candidate of iteratePromptCandidates(messages, () => fallback !== null)) {
+    const prepared =
+      candidate.scope === 'original'
+        ? original
+        : await options.format(candidate.messages, tools, thinking);
+    if (!promptFits(prepared.tokens, contextTokens)) {
+      continue;
+    }
+    // Once compaction is needed, free extra room so the next rounds keep a stable prefix.
+    if (candidate.scope !== 'history' || promptFits(prepared.tokens, contextTokens, 2)) {
+      return prepared;
+    }
+    fallback ??= prepared;
+  }
+  if (fallback) {
+    return fallback;
+  }
+  throw new LocalContextFull();
 }
 
 /** Native llama.rn/llama.cpp load failures that can recover by stepping down the context window. */

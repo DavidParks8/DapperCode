@@ -24,10 +24,10 @@ index 635965abe25c74bff097bd2e93a6a34ee8f86fd4..7d7a135e518c5870f2e21ced2497081e
          res["stopped_word"] = c.stopped_word;
          res["stopped_limit"] = c.stopped_limit;
 diff --git a/cpp/jsi/RNLlamaJSI.cpp b/cpp/jsi/RNLlamaJSI.cpp
-index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f7b0c9d0d 100644
+index 4699569ed018d8439551b33dd3686f9145c405ab..f5a0bc95748ced2b553a8320d85061780f47a9e5 100644
 --- a/cpp/jsi/RNLlamaJSI.cpp
 +++ b/cpp/jsi/RNLlamaJSI.cpp
-@@ -181,6 +181,17 @@ namespace rnllama_jsi {
+@@ -181,6 +181,41 @@ namespace rnllama_jsi {
          return ctx->slot_manager && ctx->slot_manager->has_pending_work();
      }
  
@@ -42,10 +42,34 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f
 +            __atomic_load_n(&completion->is_interrupted, __ATOMIC_ACQUIRE);
 +    }
 +
++    static bool completionAbortCallback(void* data) {
++        return isCompletionInterrupted(
++            static_cast<const rnllama::llama_rn_context_completion*>(data));
++    }
++
++    // Registers an abort callback for the duration of one completion so llama_decode()
++    // exits promptly when llamaStopCompletion sets is_interrupted mid-ubatch (e.g. when
++    // interrupting slow CPU prompt processing to relocate back to the GPU).
++    struct CompletionAbortGuard {
++        llama_context* ctx;
++        CompletionAbortGuard(llama_context* c, rnllama::llama_rn_context_completion* completion) : ctx(c) {
++            if (ctx != nullptr && completion != nullptr) {
++                llama_set_abort_callback(ctx, completionAbortCallback, completion);
++            }
++        }
++        ~CompletionAbortGuard() {
++            if (ctx != nullptr) {
++                llama_set_abort_callback(ctx, nullptr, nullptr);
++            }
++        }
++        CompletionAbortGuard(const CompletionAbortGuard&) = delete;
++        CompletionAbortGuard& operator=(const CompletionAbortGuard&) = delete;
++    };
++
      // Exclusive claim on a context for the duration of one JSI op. Taking it is
      // atomic, so of two overlapping ops on the same context one fails with
      // "Context is busy" instead of both racing on the sampler, params and KV
-@@ -1103,7 +1114,7 @@ namespace rnllama_jsi {
+@@ -1103,7 +1138,7 @@ namespace rnllama_jsi {
  
          auto completion = jsi::Function::createFromHostFunction(runtime,
              jsi::PropNameID::forAscii(runtime, "llamaCompletion"),
@@ -54,7 +78,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f
              [callInvoker](jsi::Runtime& runtime, const jsi::Value& thisValue, const jsi::Value* arguments, size_t count) -> jsi::Value {
                  int contextId = (int)arguments[0].asNumber();
                  // Convert the params object once; every lookup below and the parser
-@@ -1117,10 +1128,14 @@ namespace rnllama_jsi {
+@@ -1117,10 +1152,14 @@ namespace rnllama_jsi {
                  const bool hasLogitBiasTable = readFloat32Array(
                      runtime, arguments[1].asObject(runtime).getProperty(runtime, "logit_bias"), logitBiasTable);
                  std::shared_ptr<jsi::Function> onToken;
@@ -69,7 +93,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f
  
                  bool emitPartial = getPropertyAsBool(params, "emit_partial_completion", false);
  
-@@ -1157,7 +1172,19 @@ namespace rnllama_jsi {
+@@ -1157,7 +1196,19 @@ namespace rnllama_jsi {
                  std::string chat_parser = getPropertyAsString(params, "chat_parser");
                  std::string prefill_text = getPropertyAsString(params, "prefill_text");
  
@@ -90,7 +114,15 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f
                      auto ctx = getContextOrThrow(contextId);
                      auto claim = ContextClaim::adopt(ctx);
  
-@@ -1192,9 +1219,158 @@ namespace rnllama_jsi {
+@@ -1181,6 +1232,7 @@ namespace rnllama_jsi {
+ 
+                     ctx->completion->prefill_text = rnllama::utf8_sanitize(prefill_text);
+                     ctx->completion->beginCompletion(chat_format, reasoning_format, generation_prompt, chat_parser);
++                    CompletionAbortGuard abortGuard(ctx->ctx, ctx->completion);
+ 
+                     try {
+                         if (!mediaPaths.empty() && !ctx->isMultimodalEnabled()) {
+@@ -1192,9 +1244,158 @@ namespace rnllama_jsi {
                              throw std::runtime_error("Context is full");
                          }
  
@@ -250,7 +282,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f
                              const rnllama::completion_token_output token_with_probs = ctx->completion->doCompletion();
                              if (token_with_probs.tok == -1 || ctx->completion->incomplete) {
                                  continue;
-@@ -1278,6 +1454,14 @@ namespace rnllama_jsi {
+@@ -1278,6 +1479,14 @@ namespace rnllama_jsi {
                      };
                  }, contextId);
                  claim.detach();
@@ -265,7 +297,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f
                  return promise;
              }
          );
-@@ -1289,9 +1473,7 @@ namespace rnllama_jsi {
+@@ -1289,9 +1498,7 @@ namespace rnllama_jsi {
              [callInvoker](jsi::Runtime& runtime, const jsi::Value& thisValue, const jsi::Value* arguments, size_t count) -> jsi::Value {
                  int contextId = (int)arguments[0].asNumber();
                  auto ctx = getContextOrThrow(contextId);
@@ -276,7 +308,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f
                  return jsi::Value::undefined();
              }
          );
-@@ -1797,9 +1979,7 @@ namespace rnllama_jsi {
+@@ -1797,9 +2004,7 @@ namespace rnllama_jsi {
                       long ctxPtr = g_llamaContexts.get(contextId);
                       if (ctxPtr) {
                           auto ctx = reinterpret_cast<rnllama::llama_rn_context*>(ctxPtr);
@@ -287,7 +319,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f
                           if (ctx->slot_manager) {
                               ctx->slot_manager->stop_processing_loop();
                           }
-@@ -1842,9 +2022,7 @@ namespace rnllama_jsi {
+@@ -1842,9 +2047,7 @@ namespace rnllama_jsi {
                               continue;
                           }
                           auto ctx = reinterpret_cast<rnllama::llama_rn_context*>(ctxPtr);
@@ -298,7 +330,7 @@ index 4699569ed018d8439551b33dd3686f9145c405ab..45bd85eca3dde61f5a2161daec45634f
                           if (ctx->slot_manager) {
                               ctx->slot_manager->stop_processing_loop();
                           }
-@@ -2365,9 +2543,7 @@ namespace rnllama_jsi {
+@@ -2365,9 +2568,7 @@ namespace rnllama_jsi {
                  continue;
              }
              auto ctx = reinterpret_cast<rnllama::llama_rn_context*>(ctxPtr);

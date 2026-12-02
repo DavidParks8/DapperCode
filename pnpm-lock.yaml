@@ -23,7 +23,7 @@ overrides:
   zod: 4.6.7
 
 patchedDependencies:
-  llama.rn@0.13.0-rc.12: c992f481c0c720f1bdf64c89c22494a1037fbcca36efc72c2286cecb7a702767
+  llama.rn@0.13.0-rc.12: f9f8108904cc3d3c7220ae04cce40df5aad0fee03f7f60af1274a4b6dd09686b
 
 importers:
 
@@ -151,7 +151,7 @@ importers:
         version: 3.0.2(@types/react@19.3.0)(react@19.3.0)
       llama.rn:
         specifier: 0.13.0-rc.12
-        version: 0.13.0-rc.12(patch_hash=c992f481c0c720f1bdf64c89c22494a1037fbcca36efc72c2286cecb7a702767)(react-native@0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0))(react@19.3.0)
+        version: 0.13.0-rc.12(patch_hash=f9f8108904cc3d3c7220ae04cce40df5aad0fee03f7f60af1274a4b6dd09686b)(react-native@0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0))(react@19.3.0)
       mermaid:
         specifier: 12.3.0
         version: 12.3.0
@@ -10160,7 +10160,7 @@ snapshots:
     dependencies:
       uc.micro: 2.1.0
 
-  llama.rn@0.13.0-rc.12(patch_hash=c992f481c0c720f1bdf64c89c22494a1037fbcca36efc72c2286cecb7a702767)(react-native@0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0))(react@19.3.0):
+  llama.rn@0.13.0-rc.12(patch_hash=f9f8108904cc3d3c7220ae04cce40df5aad0fee03f7f60af1274a4b6dd09686b)(react-native@0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0))(react@19.3.0):
     dependencies:
       react: 19.3.0
       react-native: 0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0)

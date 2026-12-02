@@ -130,7 +130,7 @@ function reduceReasoningStartEvent(
   ) {
     return current;
   }
-  return findMessage(current, event.messageId)
+  const started = findMessage(current, event.messageId)
     ? current
     : upsertMessage(
         current,
@@ -144,6 +144,11 @@ function reduceReasoningStartEvent(
         envelope.runId,
         event.timestamp,
       );
+  return rememberReplacement(
+    started,
+    event.messageId,
+    nonEmptyString(record(event)?.['replacesMessageId']),
+  );
 }
 
 function reduceReasoningContentEvent(

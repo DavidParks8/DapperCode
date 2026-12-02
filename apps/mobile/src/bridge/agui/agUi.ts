@@ -2,6 +2,7 @@ import {
   EventType,
   omitOptionalNulls,
   type AGUIEvent,
+  type ReasoningMessageStartEvent,
   type TextMessageStartEvent,
 } from '@ag-ui/core';
 import { EventSchema } from '@ag-ui/core/schemas';
@@ -25,8 +26,9 @@ export interface AgUiEventEnvelope {
   runId: string;
   sourceTurnId?: string;
   event:
-    | Exclude<AGUIEvent, TextMessageStartEvent>
-    | (TextMessageStartEvent & { replacesMessageId?: string });
+    | Exclude<AGUIEvent, TextMessageStartEvent | ReasoningMessageStartEvent>
+    | (TextMessageStartEvent & { replacesMessageId?: string })
+    | (ReasoningMessageStartEvent & { replacesMessageId?: string });
 }
 
 export function parseAgUiEventNotification(

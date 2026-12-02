@@ -92,6 +92,30 @@ export function projectTranscript({
   };
 }
 
+function resolveReplacedMessageId(
+  liveMessageId: string,
+  replacements: Readonly<Record<string, string>> | undefined,
+  messages: readonly ChatMessage[],
+  aliases: ReadonlyMap<string, string>,
+): string | undefined {
+  if (!replacements) {
+    return undefined;
+  }
+  const seen = new Set<string>([liveMessageId]);
+  let current = replacements[liveMessageId];
+  let fallback: string | undefined;
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    const aliased = aliases.get(current) ?? current;
+    fallback ??= aliased;
+    if (messages.some((candidate) => candidate.id === aliased)) {
+      return aliased;
+    }
+    current = replacements[current];
+  }
+  return fallback;
+}
+
 function buildTranscriptProjectionBase({
   chat,
   parentChat,
@@ -155,6 +179,38 @@ function getProjectedParentMessages(
   return getVisibleTranscriptMessages(filterReasoningMessages(parentChat.messages), showToolCalls);
 }
 
+function resolveLiveAnchorId(
+  messages: ChatMessage[],
+  message: ChatMessage,
+  replacedMessageIds: ReadonlySet<string>,
+  liveMessageState: AgUiThreadMessageState | null | undefined,
+  aliases: ReadonlyMap<string, string>,
+): string | undefined {
+  const persisted = findPersistedLiveMessage(messages, message, aliases);
+  if (persisted) {
+    return persisted.id;
+  }
+  const toolCallId = getMessageToolCallId(message);
+  if (toolCallId) {
+    return messages.find((candidate) => getMessageToolCallId(candidate) === toolCallId)?.id;
+  }
+  if (
+    replacedMessageIds.has(message.id) ||
+    (!getMessageText(message).trim() && !carriesToolActivity(message))
+  ) {
+    return undefined;
+  }
+  const replacedId = resolveReplacedMessageId(
+    message.id,
+    liveMessageState?.replacesMessageIdByMessageId,
+    messages,
+    aliases,
+  );
+  return replacedId && messages.some((candidate) => candidate.id === replacedId)
+    ? replacedId
+    : undefined;
+}
+
 function mergeLiveMessages(
   messages: ChatMessage[],
   liveMessages: ChatMessage[],
@@ -165,16 +221,9 @@ function mergeLiveMessages(
   aliases: ReadonlyMap<string, string>,
 ): ChatMessage[] {
   let nextMessages = messages;
-  const anchors = liveMessages.map((message) => {
-    const persisted = findPersistedLiveMessage(messages, message, aliases);
-    if (persisted) {
-      return persisted.id;
-    }
-    const toolCallId = getMessageToolCallId(message);
-    return toolCallId
-      ? messages.find((candidate) => getMessageToolCallId(candidate) === toolCallId)?.id
-      : undefined;
-  });
+  const anchors = liveMessages.map((message) =>
+    resolveLiveAnchorId(messages, message, replacedMessageIds, liveMessageState, aliases),
+  );
   for (const [index, liveMessage] of liveMessages.entries()) {
     nextMessages = mergeLiveMessage(
       nextMessages,
@@ -207,14 +256,13 @@ function mergeLiveMessage(
 
   const persistedMessage = findPersistedLiveMessage(messages, liveMessage, aliases);
   if (!persistedMessage) {
-    const replacedId = liveMessageState?.replacesMessageIdByMessageId[liveMessage.id];
-    return insertLiveMessage(
+    const replacedId = resolveReplacedMessageId(
+      liveMessage.id,
+      liveMessageState?.replacesMessageIdByMessageId,
       messages,
-      liveMessage,
-      followingMessageId,
-      replacedId ? (aliases.get(replacedId) ?? replacedId) : undefined,
-      now,
+      aliases,
     );
+    return insertLiveMessage(messages, liveMessage, followingMessageId, replacedId, now);
   }
 
   function insertLiveMessage(
