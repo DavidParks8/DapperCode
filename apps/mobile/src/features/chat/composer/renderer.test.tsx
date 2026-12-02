@@ -681,4 +681,25 @@ describe('mainScreenComposerRenderer Send on a trailing bar', () => {
     });
     act(() => tree.unmount());
   });
+
+  it('never applies a negative action-column offset when Dimensions opens before native traits', () => {
+    const staleClosed: WindowTraits = {
+      ...CLOSED_DUO_TRAITS,
+      verticalBarLayout: DUO_BAR_LAYOUT,
+      windowSize: { width: 466, height: 678 },
+    };
+    const tree = renderIn(staleClosed, { width: 951, height: 669 }, 84);
+    const shell = hostStyle(tree, (node) => node.props['testID'] === 'chat-composer');
+    const composerEnd = 951 - 84 - Number(composerStyle(tree).marginRight);
+
+    expect(
+      root(tree).findAll((node) => node.props['testID'] === 'composer-action-column'),
+    ).toHaveLength(0);
+    expect(shell.marginRight).toBeUndefined();
+    expect(composerGeometry(tree, 951, 84)).toMatchObject({
+      actionCenter: composerEnd - 16 - 24,
+      inputEnd: composerEnd - 16 - 48 - 8,
+    });
+    act(() => tree.unmount());
+  });
 });

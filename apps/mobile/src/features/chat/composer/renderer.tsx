@@ -156,13 +156,14 @@ export function useMainScreenComposerRenderer(context: MainScreenComposerRendere
   // Send moves onto a trailing bar, lined up with the bar's buttons. The scene ends at the window's
   // trailing edge, so the composer ends where the scene's padding and its own margin begin.
   const actionRail = useTrailingActionRail();
-  const actionColumn = actionRail
-    ? {
-        offset:
-          actionRail.x - (windowWidth - sceneInsets.paddingRight - composerMargins.marginRight),
-        width: actionRail.width,
-      }
-    : null;
+  const composerTrailingEdge = windowWidth - sceneInsets.paddingRight - composerMargins.marginRight;
+  const actionColumn =
+    actionRail && actionRail.x >= composerTrailingEdge
+      ? {
+          offset: actionRail.x - composerTrailingEdge,
+          width: actionRail.width,
+        }
+      : null;
   const bridgeRecoveryBannerButtonHitSlop = useMemo(
     () => computeHitSlop({ width: 160, height: 32 }),
     [],

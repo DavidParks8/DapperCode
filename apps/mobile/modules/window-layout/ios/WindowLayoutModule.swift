@@ -10,16 +10,37 @@ public class WindowLayoutModule: Module {
   }
 }
 
+/// Non-interactive subview constrained to `UIView.keyboardLayoutGuide` so UIKit's Auto Layout
+/// pass notifies the observer whenever the keyboard shows, hides, resizes across foldable poses,
+/// or settles after a display switch.
+private final class KeyboardGuideTrackerView: UIView {
+  var onLayout: (() -> Void)?
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    onLayout?()
+  }
+}
+
 /// A full-window, non-interactive view that reports the traits React Native cannot observe: size
-/// classes, where the system places vertical bars, and the reserved regions that divide or cover
-/// the window, such as a fold or a camera.
+/// classes, where the system places vertical bars, the reserved regions that divide or cover the
+/// window (such as a fold or camera), and the keyboard's window-space overlap.
 final class WindowLayoutObserverView: ExpoView {
   let onWindowLayoutChange = EventDispatcher()
   private var lastPayload: NSDictionary?
+  private let keyboardTracker = KeyboardGuideTrackerView()
+  private var keyboardObservers: [NSObjectProtocol] = []
 
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
     isUserInteractionEnabled = false
+    configureKeyboardTracking()
+  }
+
+  deinit {
+    for observer in keyboardObservers {
+      NotificationCenter.default.removeObserver(observer)
+    }
   }
 
   override func didMoveToWindow() {
@@ -34,13 +55,56 @@ final class WindowLayoutObserverView: ExpoView {
   // UIKit tracks traits and reserved regions read here and lays the view out again when they change.
   override func layoutSubviews() {
     super.layoutSubviews()
-    guard window != nil else { return }
+    emitWindowLayoutIfChanged()
+  }
+
+  private func configureKeyboardTracking() {
+    guard #available(iOS 17.0, *) else { return }
+    keyboardLayoutGuide.usesBottomSafeArea = false
+    keyboardTracker.translatesAutoresizingMaskIntoConstraints = false
+    keyboardTracker.backgroundColor = .clear
+    keyboardTracker.isUserInteractionEnabled = false
+    keyboardTracker.isAccessibilityElement = false
+    keyboardTracker.onLayout = { [weak self] in
+      self?.emitWindowLayoutIfChanged()
+    }
+    addSubview(keyboardTracker)
+    NSLayoutConstraint.activate([
+      keyboardTracker.topAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor),
+      keyboardTracker.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.bottomAnchor),
+      keyboardTracker.leadingAnchor.constraint(equalTo: keyboardLayoutGuide.leadingAnchor),
+      keyboardTracker.trailingAnchor.constraint(equalTo: keyboardLayoutGuide.trailingAnchor),
+    ])
+
+    let center = NotificationCenter.default
+    let notifications: [NSNotification.Name] = [
+      UIResponder.keyboardWillShowNotification,
+      UIResponder.keyboardDidShowNotification,
+      UIResponder.keyboardWillHideNotification,
+      UIResponder.keyboardDidHideNotification,
+      UIResponder.keyboardWillChangeFrameNotification,
+      UIResponder.keyboardDidChangeFrameNotification,
+    ]
+    keyboardObservers = notifications.map { name in
+      center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        guard let self, window != nil else { return }
+        setNeedsLayout()
+      }
+    }
+  }
+
+  private func emitWindowLayoutIfChanged() {
+    guard window != nil, !bounds.isEmpty else { return }
     var payload: [String: Any] = [
       "horizontalSizeClass": Self.name(of: traitCollection.horizontalSizeClass),
       "verticalSizeClass": Self.name(of: traitCollection.verticalSizeClass),
       "verticalBarEdge": verticalBarEdge(),
       "divisions": regions(division: true).map(Self.dictionary(from:)),
       "occlusions": regions(division: false).map(Self.dictionary(from:)),
+      "windowSize": [
+        "width": Double(bounds.width),
+        "height": Double(bounds.height),
+      ],
     ]
     if let statusBar = window?.windowScene?.statusBarManager?.statusBarFrame, !statusBar.isEmpty {
       payload["statusBar"] = Self.dictionary(from: convert(statusBar, from: nil))
@@ -51,10 +115,26 @@ final class WindowLayoutObserverView: ExpoView {
     if let frame = headerLayout() {
       payload["headerLayout"] = Self.dictionary(from: frame)
     }
+    if let overlap = keyboardOverlap() {
+      payload["keyboardOverlap"] = overlap
+    }
     let next = payload as NSDictionary
     if lastPayload?.isEqual(next) == true { return }
     lastPayload = next
     onWindowLayoutChange(payload)
+  }
+
+  /// Window-space overlap from the docked keyboard's top edge to the window's bottom edge, using
+  /// `keyboardLayoutGuide` so coordinates always match `bounds` across display and pose switches.
+  private func keyboardOverlap() -> Double? {
+    guard #available(iOS 17.0, *) else { return nil }
+    let frame = keyboardLayoutGuide.layoutFrame
+    guard !frame.isNull, !frame.isInfinite, frame.height > 0 else { return 0 }
+    let intersection = bounds.intersection(frame)
+    guard !intersection.isNull, !intersection.isEmpty, intersection.height > 0 else { return 0 }
+    let overlap = Double(max(0, bounds.maxY - intersection.minY))
+    guard overlap.isFinite, overlap > 0.5 else { return 0 }
+    return overlap
   }
 
   // Vertical bars and reserved regions ship in the iOS 27.1 SDK (UIKit 9127.0.85); older SDKs

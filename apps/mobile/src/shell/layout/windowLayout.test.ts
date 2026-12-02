@@ -412,6 +412,80 @@ describe('parseWindowTraits', () => {
     ).toBe('unspecified');
   });
 
+  it('reads windowSize and keyboardOverlap and ignores malformed values', () => {
+    expect(
+      parseWindowTraits({
+        horizontalSizeClass: 'regular',
+        verticalSizeClass: 'regular',
+        windowSize: { width: 951, height: 669 },
+        keyboardOverlap: 0,
+      }),
+    ).toMatchObject({
+      windowSize: { width: 951, height: 669 },
+      keyboardOverlap: 0,
+    });
+    expect(
+      parseWindowTraits({
+        horizontalSizeClass: 'regular',
+        verticalSizeClass: 'regular',
+        windowSize: { width: 669, height: 951 },
+        keyboardOverlap: 311,
+      }),
+    ).toMatchObject({
+      windowSize: { width: 669, height: 951 },
+      keyboardOverlap: 311,
+    });
+    for (const badSize of [
+      { width: 0, height: 669 },
+      { width: 951, height: -1 },
+      { width: Number.NaN, height: 669 },
+      '951x669',
+    ]) {
+      expect(
+        parseWindowTraits({
+          horizontalSizeClass: 'regular',
+          verticalSizeClass: 'regular',
+          windowSize: badSize,
+        })?.windowSize,
+      ).toBeUndefined();
+    }
+    for (const badOverlap of [-1, Number.NaN, Number.POSITIVE_INFINITY, '311', null]) {
+      expect(
+        parseWindowTraits({
+          horizontalSizeClass: 'regular',
+          verticalSizeClass: 'regular',
+          keyboardOverlap: badOverlap,
+        })?.keyboardOverlap,
+      ).toBeUndefined();
+    }
+  });
+
+  it('ignores stale cross-display traits whose windowSize does not match the current window', () => {
+    const staleClosed = {
+      ...traits('compact'),
+      verticalBarEdge: 'trailing' as const,
+      verticalBarLayout: { x: 394, y: 174, width: 48, height: 470 },
+      headerLayout: { x: 16, y: 0, width: 366, height: 644 },
+      windowSize: DUO_OUTER,
+    };
+    const openWindow = { width: 951, height: 669 };
+    const insets = { top: 0, left: 0, right: 84, bottom: 20 };
+
+    // When Dimensions switches to the 951x669 inner display before native traits arrive, stale
+    // 466x678 traits must not keep the bar stranded at x=394 or veto the wide layout.
+    expect(resolveShellLayout(openWindow, staleClosed)).toMatchObject({
+      sidebarMode: 'docked',
+      toolbarPlacement: 'top',
+    });
+    expect(resolveVerticalBarFrame(openWindow, staleClosed, insets, 'trailing')).toEqual({
+      x: 951 - 84,
+      y: 0,
+      width: 84,
+      height: 649,
+    });
+    expect(resolveHeaderInsets(openWindow, staleClosed, insets)).toEqual({ left: 0, right: 0 });
+  });
+
   it.each([
     null,
     'regular',

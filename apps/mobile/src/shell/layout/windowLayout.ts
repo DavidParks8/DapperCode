@@ -30,6 +30,10 @@ export interface WindowTraits {
   readonly verticalBarLayout?: LayoutRect;
   /** Corner-aware horizontal content region while toolbar buttons occupy a side rail. */
   readonly headerLayout?: LayoutRect;
+  /** Window size in points when this trait snapshot was measured natively. */
+  readonly windowSize?: WindowSize;
+  /** Docked keyboard overlap from the window's bottom edge, measured in the window's own frame. */
+  readonly keyboardOverlap?: number;
 }
 
 export interface WindowSize {
@@ -70,14 +74,28 @@ export const LAPTOP_RAIL_WIDTH = 64;
 
 const SIZE_CLASSES: readonly SizeClass[] = ['compact', 'regular', 'unspecified'];
 
+/** True when `traits` was measured against the same window size (or reported no size). */
+export function traitsMatchWindowSize(traits: WindowTraits | null, window: WindowSize): boolean {
+  const reported = traits?.windowSize;
+  if (!reported) {
+    return true;
+  }
+  return (
+    Math.abs(reported.width - window.width) <= 1 && Math.abs(reported.height - window.height) <= 1
+  );
+}
+
 export function resolveShellLayout(
   window: WindowSize,
   traits: WindowTraits | null,
   sidebarHidden = false,
 ): ShellLayout {
-  const tabletopFold = findTabletopFold(window, traits);
-  const toolbarPlacement = resolveToolbarPlacement(traits, tabletopFold);
-  const fold = traits?.divisions.find((division) => isPaneSplittingFold(division, window.width));
+  const activeTraits = traitsMatchWindowSize(traits, window) ? traits : null;
+  const tabletopFold = findTabletopFold(window, activeTraits);
+  const toolbarPlacement = resolveToolbarPlacement(activeTraits, tabletopFold);
+  const fold = activeTraits?.divisions.find((division) =>
+    isPaneSplittingFold(division, window.width),
+  );
   if (fold) {
     // The chat matters most, so it keeps the full width. The session list waits behind the menu
     // and, when opened, covers only the leading page, stopping before the hinge.
@@ -91,7 +109,8 @@ export function resolveShellLayout(
     };
   }
   // Docking needs real width on every platform; a compact size class can still veto it.
-  const wide = window.width >= TABLET_LAYOUT_MIN_WIDTH && traits?.horizontalSizeClass !== 'compact';
+  const wide =
+    window.width >= TABLET_LAYOUT_MIN_WIDTH && activeTraits?.horizontalSizeClass !== 'compact';
   if (!wide) {
     return {
       sidebarMode: 'overlay',
@@ -165,10 +184,11 @@ export function resolveVerticalBarFrame(
   insets: EdgeInsets,
   edge: 'leading' | 'trailing',
 ): LayoutRect | null {
-  const { verticalBarLayout, statusBar, occlusions } = traits ?? {};
+  const activeTraits = traitsMatchWindowSize(traits, window) ? traits : null;
+  const { verticalBarLayout, statusBar, occlusions } = activeTraits ?? {};
   const region =
     verticalBarLayout && fitsWindow(verticalBarLayout, window) ? verticalBarLayout : null;
-  const hinge = findTabletopFold(window, traits);
+  const hinge = findTabletopFold(window, activeTraits);
   const { x, width } = region ?? resolveBarColumn(window.width, insets, edge, hinge !== null);
   if (width <= 0) {
     return null;
@@ -222,6 +242,9 @@ export function resolveHeaderInsets(
   traits: WindowTraits | null,
   insets: EdgeInsets,
 ): Pick<EdgeInsets, 'left' | 'right'> {
+  if (!traitsMatchWindowSize(traits, window)) {
+    return { left: 0, right: 0 };
+  }
   const region = traits?.headerLayout;
   if (!region || !fitsWindow(region, window) || region.y < insets.top) {
     return { left: 0, right: 0 };
@@ -253,6 +276,10 @@ export function parseWindowTraits(value: unknown): WindowTraits | null {
       ? value['verticalBarLayout']
       : undefined,
     headerLayout: isLayoutRect(value['headerLayout']) ? value['headerLayout'] : undefined,
+    windowSize: isWindowSize(value['windowSize']) ? value['windowSize'] : undefined,
+    keyboardOverlap: isNonNegativeNumber(value['keyboardOverlap'])
+      ? value['keyboardOverlap']
+      : undefined,
   };
 }
 
@@ -260,6 +287,22 @@ const VERTICAL_BAR_EDGES: readonly VerticalBarEdge[] = ['leading', 'trailing', '
 
 function isSizeClass(value: unknown): value is SizeClass {
   return SIZE_CLASSES.includes(value as SizeClass);
+}
+
+function isNonNegativeNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isWindowSize(value: unknown): value is WindowSize {
+  return (
+    isRecord(value) &&
+    typeof value['width'] === 'number' &&
+    Number.isFinite(value['width']) &&
+    value['width'] > 0 &&
+    typeof value['height'] === 'number' &&
+    Number.isFinite(value['height']) &&
+    value['height'] > 0
+  );
 }
 
 function isLayoutRect(value: unknown): value is LayoutRect {

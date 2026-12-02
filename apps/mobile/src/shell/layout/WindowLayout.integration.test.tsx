@@ -276,6 +276,15 @@ describe('iPhone Duo window layout', () => {
     emitNativeTraits(tree, DUO_CLOSED);
     expect(observedActionRail).toEqual({ x: 394, y: 182, width: 48, height: 462 });
 
+    // Opening the Duo can resize Dimensions before the native observer emits the inner display's
+    // traits; stale closed-display traits must drop the action rail rather than placing it mid-screen.
+    emitNativeTraits(tree, { ...DUO_CLOSED, windowSize: { width: 466, height: 678 } });
+    expect(observedActionRail).toEqual({ x: 394, y: 182, width: 48, height: 462 });
+    setWindowSize(951, 669);
+    expect(observedActionRail).toBeNull();
+    emitNativeTraits(tree, { ...DUO_OPEN, windowSize: { width: 951, height: 669 } });
+    expect(observedActionRail).toBeNull();
+
     act(() => tree.unmount());
   });
 

@@ -9,6 +9,7 @@ import {
   resolveSheetMargins,
   resolveShellLayout,
   resolveVerticalBarFrame,
+  traitsMatchWindowSize,
   type LayoutRect,
   type ShellLayout,
 } from '@shell/layout/windowLayout';
@@ -42,10 +43,13 @@ export function useVerticalBarFrame(): LayoutRect | null {
  * windows qualify: wider ones center their content away from the bar, which would strand the action.
  */
 export function useTrailingActionRail(): LayoutRect | null {
+  const { width, height } = useWindowDimensions();
   const traits = useAtomValue(windowTraitsAtom);
   const frame = useVerticalBarFrame();
   const { toolbarPlacement } = useShellLayout();
-  return toolbarPlacement === 'trailing' && traits?.horizontalSizeClass === 'compact'
+  return toolbarPlacement === 'trailing' &&
+    traitsMatchWindowSize(traits, { width, height }) &&
+    traits?.horizontalSizeClass === 'compact'
     ? frame
     : null;
 }

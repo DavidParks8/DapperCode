@@ -11,10 +11,14 @@ design guidance without branching on the device.
     (`UITraitCollection.verticalBarEdge`), the `.division` reserved regions such as a fold, and the
     `.occlusion` regions such as the camera and the vertical status column. It also reports the
     `.bar(onEdge:extent:)` layout region for 48pt controls, aligning them with the system icons
-    rather than the center of the wider safe-area inset. UIKit tracks what
-    `layoutSubviews` reads, so opening, closing, folding, and rotating trigger a new report without
-    polling. These APIs ship in the iOS 27.1 SDK; a `canImport(UIKit, _version:)` guard lets older
-    Xcode versions compile the module, with every bar horizontal.
+    rather than the center of the wider safe-area inset, the view's own `windowSize` so stale
+    cross-display trait snapshots are ignored while `Dimensions` catches up, and (on iOS 17+)
+    `keyboardOverlap` from `UIView.keyboardLayoutGuide` (with `usesBottomSafeArea = false`) so the
+    composer never uses cross-display keyboard frames or misses a keyboard resize when unfolding.
+    UIKit tracks what `layoutSubviews` reads, so opening, closing, folding, and rotating trigger a
+    new report without polling. These vertical-bar and reserved-region APIs ship in the iOS 27.1
+    SDK; a `canImport(UIKit, _version:)` guard lets older Xcode versions compile the module, with
+    every bar horizontal.
   - **Android** reports Jetpack WindowManager `FoldingFeature`s that currently separate the window,
     such as a half-open Pixel Fold. It reports no size classes and no vertical bars.
 - `shell/state/layout/atoms.ts` stores the latest report. `resolveShellLayout` turns it into the
