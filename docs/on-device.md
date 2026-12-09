@@ -490,13 +490,14 @@ something does not exist. Like OpenCode, the agent searches without being asked:
   words push small models in opposite directions, so `runtime/systemPrompt.ts` maps each catalog
   family to the wording and position that measured best for it. Unknown models get the reminder.
 
-| Family   | Guidance | Position                      | Why                                                                                                    |
-| -------- | -------- | ----------------------------- | ------------------------------------------------------------------------------------------------------ |
-| Qwen3.5  | reminder | After the identity sentence   | Already searches readily; firmer or final rules made it search the web for workspace code and thrash.  |
-| Gemma 4  | reminder | After the identity sentence   | Already research-eager.                                                                                |
-| LFM3     | reminder | After the identity sentence   | Needs its reasoning on (below); then it searched in 9 of 10 seeds and never sent project symbols out.  |
-| Qwen3    | access   | After the identity sentence   | Otherwise told the user it had no access to the project or the web, and answered from memory.          |
-| Bonsai 2 | direct   | Last instruction, before date | Otherwise said it could not browse; this took effect only as the final instruction, and `access` hurt. |
+| Family      | Guidance | Position                      | Why                                                                                                    |
+| ----------- | -------- | ----------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Qwen3.5     | reminder | After the identity sentence   | Already searches readily; firmer or final rules made it search the web for workspace code and thrash.  |
+| Nanbeige4.3 | reminder | After the identity sentence   | Non-thinking mode searched in 10 of 10 seeds on both web prompts and kept project symbols local 10/10. |
+| Gemma 4     | reminder | After the identity sentence   | Already research-eager.                                                                                |
+| LFM3        | reminder | After the identity sentence   | Needs its reasoning on (below); then it searched in 9 of 10 seeds and never sent project symbols out.  |
+| Qwen3       | access   | After the identity sentence   | Otherwise told the user it had no access to the project or the web, and answered from memory.          |
+| Bonsai 2    | direct   | Last instruction, before date | Otherwise said it could not browse; this took effect only as the final instruction, and `access` hurt. |
 
 The access guidance first tells the model that its tools can read the workspace and search the web,
 so it must call one instead of claiming it lacks access. The access and direct guidance also say to
@@ -547,10 +548,25 @@ appear in the tool transcript and are returned to the model, with no silent offl
 
 ## Models and memory
 
-The family-first catalog includes **LFM3**, **Bonsai 2**, **Qwen3.5**, and **Gemma 4**, with pinned public GGUF
-variants. Qwen3.5 has 0.8B/2B choices across Q4, Q5, and Q8 formats plus a **4B Q4_K_M**; Gemma 4 exposes E2B Q4_0/Q8_0.
+The family-first catalog includes **LFM3**, **Bonsai 2**, **Qwen3.5**, **Nanbeige4.3**, and **Gemma 4**, with pinned public GGUF
+variants. Qwen3.5 has 0.8B/2B choices across Q4, Q5, and Q8 formats plus a **4B Q4_K_M**; Nanbeige4.3 offers **3B** in Q4_K_M, Q6_K, and Q8_0; Gemma 4 exposes E2B Q4_0/Q8_0.
 The original Qwen3 variants remain under **More families**, preserving existing downloads and chats.
 Catalog artifacts are immutable; arbitrary model URLs/imports are not supported.
+
+Nanbeige4.3 uses Nanbeige's official **3B** text GGUFs (`Nanbeige/Nanbeige4.3-3B-GGUF`) in
+**Q4_K_M** (2,793,675,360 bytes, SHA-256
+`13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8`), **Q6_K** (3,722,832,480 bytes,
+SHA-256 `5d89fb9600b8ffa82a5291f13b5f1f7f6a3ff38d1c6158668621fbbff4bfca1c`), and **Q8_0**
+(4,434,786,912 bytes, SHA-256 `ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097`),
+pinned to revision `fe50591c889c2beeb957f0bc39a9bec23783846f` under Apache-2.0; the BF16 sibling
+is not offered. Its `nanbeige` Looped Transformer architecture loops 22 physical blocks twice
+(`num_loops = 2`), giving 44 logical full-attention KV layers with 8 KV heads and 128-wide FP16 K
+and V → 180,224 bytes per token (`stateCacheBytes` 0, 384 MiB working reserve). At the 4,096-token
+minimum context that is ~4.34 GB for Q4_K_M (8 GiB RAM-class floor), ~5.27 GB for Q6_K (12 GiB
+floor), and ~5.98 GB for Q8_0 (12 GiB floor), scaling up to the native **524,288**-token (512K)
+ceiling when fresh headroom allows. Like Qwen3.5, it runs in fast non-thinking mode (`thinking`
+remains LFM3-only), and like LFM3 its chat template emits the assistant generation boundary after a
+tool response so history projection omits the synthetic empty assistant turn.
 
 Qwen3.5 **4B Q4_K_M** uses `ggml-org/Qwen3.5-4B-GGUF` `Qwen3.5-4B-Q4_K_M.gguf`, pinned to revision
 `8d43d974efc48399cb58957ad49c8b26bf5a109c` with publisher SHA-256
@@ -620,8 +636,8 @@ value must still hold the model's estimate. Admission
 includes weights, an FP16 KV cache at the model's minimum context (4,096 tokens), working space, the
 prompt-state budget of hybrid/sliding-window models, and a 384 MiB reserve. When fresh headroom
 allows, each load doubles the context from 4,096 through 8K, 16K, 32K and higher, up to the
-pinned GGUF's native limit: **40,960** for Qwen3, **131,072** for Gemma 4 E2B, and **262,144**
-for Qwen3.5, Bonsai 2, and LFM3. There is no global 16K cap and no extrapolated RoPE scaling.
+pinned GGUF's native limit: **40,960** for Qwen3, **131,072** for Gemma 4 E2B, **262,144**
+for Qwen3.5, Bonsai 2, and LFM3, and **524,288** for Nanbeige4.3. There is no global 16K cap and no extrapolated RoPE scaling.
 The complete estimate, including the larger KV cache, per-token compute-buffer growth (`3,072`
 bytes per token above 4,096 tokens at `n_ubatch = 256`), and reserve, must fit measured app
 headroom; marketed device RAM alone never enables a tier. Context loads pass `use_mmap: true` so

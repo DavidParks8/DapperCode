@@ -277,6 +277,33 @@ describe('Model family settings', () => {
     source.mockRestore();
   });
 
+  it('offers Nanbeige4.3 downloads with 512K context range and Apache-2.0 source link', async () => {
+    const runtime = new FakeSettingsRuntime();
+    runtime.memory = { physicalBytes: 12 * GiB, availableBytes: 8 * GiB, isSimulator: false };
+    const source = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
+    await openFamily(runtime, 'nanbeige4.3');
+    expect(screen.getByText(/^Nanbeige\./)).toBeTruthy();
+    for (const quant of ['Q4_K_M', 'Q6_K', 'Q8_0']) {
+      expect(screen.getByLabelText(`Download Nanbeige4.3 3B ${quant}`)).toBeTruthy();
+    }
+    expect(row('nanbeige43-3b-q4-k-m').getByText('2.8 GB · 4K–512K context')).toBeTruthy();
+    await act(async () => {
+      await fireEvent.press(
+        row('nanbeige43-3b-q4-k-m').getByLabelText('Download Nanbeige4.3 3B Q4_K_M'),
+      );
+    });
+    expect(runtime.downloadModel).toHaveBeenCalledWith('nanbeige43-3b-q4-k-m');
+    await act(async () => {
+      await fireEvent.press(
+        row('nanbeige43-3b-q4-k-m').getByLabelText(
+          'Source and Apache-2.0 license for Nanbeige4.3 3B Q4_K_M',
+        ),
+      );
+    });
+    expect(source).toHaveBeenCalledWith('https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF');
+    source.mockRestore();
+  });
+
   it('lists quants per size with one Recommended badge style and labels unsupported packings', async () => {
     const runtime = new FakeSettingsRuntime();
     runtime.memory = { physicalBytes: 16 * GiB, availableBytes: 12 * GiB, isSimulator: false };

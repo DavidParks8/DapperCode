@@ -39,13 +39,19 @@ test('physical RAM and app headroom are separate constraints', () => {
 // iOS reports physical memory below the advertised RAM (the GPU and system carve-outs), so a
 // marketed "8 GB" iPhone never reports a full 8 GiB.
 const GiB = 1024 ** 3;
-const ample = 64 * GiB;
+const ample = 128 * GiB;
 test.each([
   ['gemma-4-e2b-q4-0', 'an 8 GB iPhone', Math.round(7.42 * GiB), 'ready'],
   ['gemma-4-e2b-q4-0', 'an 8 GB iPhone', 8 * GiB - 1, 'ready'],
   ['gemma-4-e2b-q8-0', 'a 12 GB iPhone', Math.round(11.16 * GiB), 'ready'],
   ['gemma-4-e2b-q4-0', 'a 6 GB iPhone', Math.round(5.57 * GiB), 'unsupported'],
   ['gemma-4-e2b-q8-0', 'an 8 GB iPhone', Math.round(7.42 * GiB), 'unsupported'],
+  ['nanbeige43-3b-q4-k-m', 'an 8 GB iPhone', Math.round(7.42 * GiB), 'ready'],
+  ['nanbeige43-3b-q4-k-m', 'a 6 GB iPhone', Math.round(5.57 * GiB), 'unsupported'],
+  ['nanbeige43-3b-q6-k', 'a 12 GB iPhone', Math.round(11.16 * GiB), 'ready'],
+  ['nanbeige43-3b-q6-k', 'an 8 GB iPhone', Math.round(7.42 * GiB), 'unsupported'],
+  ['nanbeige43-3b-q8-0', 'a 12 GB iPhone', Math.round(11.16 * GiB), 'ready'],
+  ['nanbeige43-3b-q8-0', 'an 8 GB iPhone', Math.round(7.42 * GiB), 'unsupported'],
   ['bonsai-2-2b-q2-0', 'a 4 GB iPhone', Math.round(3.7 * GiB), 'ready'],
 ])('%s on %s reporting reduced physical memory is %s', (id, _device, physicalBytes, status) => {
   const candidate = localModelDefinition(id);
@@ -104,6 +110,8 @@ test('the offline catalog contains distinct immutable verified artifact identiti
       expect(entry.kvBytesPerToken).toBe(4 * (28 * 256 + 7 * 512));
     } else if (entry.family === 'LFM3') {
       expect(entry.kvBytesPerToken).toBe(2 * 11 * 4 * 128 * 2);
+    } else if (entry.family === 'Nanbeige4.3') {
+      expect(entry.kvBytesPerToken).toBe(2 * 44 * 8 * 128 * 2);
     } else {
       const fullAttentionLayers = entry.parameters === '4B' ? 8 : 6;
       const kvHeads = entry.parameters === '4B' ? 4 : 2;
@@ -155,9 +163,16 @@ test('loaded context grows to the catalog maximum only when fresh headroom allow
 test.each(LOCAL_MODEL_CATALOG)(
   '$id grows beyond 16K within its native context and memory limits',
   (entry) => {
-    const maximum = entry.family === 'Qwen3' ? 40960 : entry.family === 'Gemma 4' ? 131072 : 262144;
+    const maximum =
+      entry.family === 'Qwen3'
+        ? 40960
+        : entry.family === 'Gemma 4'
+          ? 131072
+          : entry.family === 'Nanbeige4.3'
+            ? 524288
+            : 262144;
     expect(entry.maxContextTokens).toBe(maximum);
-    const tiers = [4096, 8192, 16384, 32768, 65536, 131072, 262144].filter(
+    const tiers = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288].filter(
       (tokens) => tokens < maximum,
     );
     tiers.push(maximum);

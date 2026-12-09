@@ -713,21 +713,26 @@ test('retry continues after completed tools and never replays them', async () =>
   expect(continued.filter((message) => message.role === 'user')).toHaveLength(1);
 });
 
-test('LFM3 retries a tool result without a synthetic completed assistant turn', async () => {
-  const h = await harness();
-  h.threads.change(h.thread.id, (thread) => ({ ...thread, modelId: 'lfm3-1.7b-q4-k-m' }));
-  h.model.generate
-    .mockResolvedValueOnce(call('read_file', { path: 'a.txt' }))
-    .mockRejectedValueOnce(new Error('Decode failed'));
-  await expect(h.loop.send(h.thread.id, 'Read a.txt', 'lfm3-read')).rejects.toThrow('Decode');
-  await h.loop.retry(h.thread.id);
-  expect(h.execute).toHaveBeenCalledTimes(1);
-  const continued = h.model.generate.mock.calls[2]?.[0] ?? [];
-  expect(continued.at(-1)).toMatchObject({ role: 'tool', name: 'read_file' });
-  expect(continued.filter((message) => message.role === 'user')).toHaveLength(1);
-  expect(h.threads.get(h.thread.id)).toMatchObject({ status: 'complete', lastError: null });
-  expect(h.loop.snapshot().phase).toBe('idle');
-});
+test.each(['lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m'])(
+  '%s retries a tool result without a synthetic completed assistant turn',
+  async (modelId) => {
+    const h = await harness();
+    h.threads.change(h.thread.id, (thread) => ({ ...thread, modelId }));
+    h.model.generate
+      .mockResolvedValueOnce(call('read_file', { path: 'a.txt' }))
+      .mockRejectedValueOnce(new Error('Decode failed'));
+    await expect(h.loop.send(h.thread.id, 'Read a.txt', `${modelId}-read`)).rejects.toThrow(
+      'Decode',
+    );
+    await h.loop.retry(h.thread.id);
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    const continued = h.model.generate.mock.calls[2]?.[0] ?? [];
+    expect(continued.at(-1)).toMatchObject({ role: 'tool', name: 'read_file' });
+    expect(continued.filter((message) => message.role === 'user')).toHaveLength(1);
+    expect(h.threads.get(h.thread.id)).toMatchObject({ status: 'complete', lastError: null });
+    expect(h.loop.snapshot().phase).toBe('idle');
+  },
+);
 
 test('retry after stopping a partial answer that followed a tool regenerates only that answer', async () => {
   const h = await harness();
@@ -973,7 +978,7 @@ describe('metadata-driven tool approval', () => {
     );
   });
 
-  test.each(['qwen3-1.7b-q4-k-m', 'lfm3-1.7b-q4-k-m'])(
+  test.each(['qwen3-1.7b-q4-k-m', 'lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m'])(
     'a new %s tool turn after Stop uses its template boundary without replaying prior work',
     async (modelId) => {
       const h = await harness(new Map(), localToolApproval);
@@ -987,13 +992,15 @@ describe('metadata-driven tool approval', () => {
       h.model.generate.mockResolvedValueOnce(call('read_file', { path: 'main.txt' }));
       await h.loop.send(h.thread.id, 'Read main.txt instead.', 'next-read');
       const input = h.model.generate.mock.calls[2]![0];
+      const omitsSyntheticAssistant =
+        modelId.startsWith('lfm3-') || modelId.startsWith('nanbeige43-');
       const tail = [
         expect.objectContaining({
           role: 'tool',
           name: 'read_file',
           content: expect.stringContaining('actual contents'),
         }),
-        ...(modelId.startsWith('lfm3-') ? [] : [{ role: 'assistant', content: '' }]),
+        ...(omitsSyntheticAssistant ? [] : [{ role: 'assistant', content: '' }]),
       ];
       expect(input.slice(-tail.length)).toEqual(tail);
       expect(input.filter((message) => message.role === 'user')).toHaveLength(2);

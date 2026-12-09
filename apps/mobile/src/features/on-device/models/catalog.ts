@@ -36,6 +36,15 @@ export const LOCAL_MODEL_FAMILIES: readonly LocalModelFamily[] = [
     featured: true,
   },
   {
+    id: 'nanbeige4.3',
+    name: 'Nanbeige4.3',
+    publisher: 'Nanbeige',
+    icon: 'sparkles-outline',
+    description:
+      'Looped-transformer coding and tool-use models running in fast non-thinking mode, with up to 512K context.',
+    featured: true,
+  },
+  {
     id: 'gemma-4',
     name: 'Gemma 4',
     publisher: 'Google',

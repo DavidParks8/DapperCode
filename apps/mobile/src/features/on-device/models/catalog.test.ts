@@ -8,7 +8,7 @@ import { modelContextTokens, modelMemoryAdmission, modelMemoryBytes } from './me
 
 test('modern families expose real pinned quant choices while existing model identities remain valid', () => {
   expect(LOCAL_MODEL_FAMILIES.map((family) => family.name)).toEqual(
-    expect.arrayContaining(['Bonsai 2', 'Qwen3.5', 'Gemma 4', 'LFM3']),
+    expect.arrayContaining(['Bonsai 2', 'Qwen3.5', 'Nanbeige4.3', 'Gemma 4', 'LFM3']),
   );
   expect(new Set(LOCAL_MODEL_CATALOG.map((model) => model.id)).size).toBe(
     LOCAL_MODEL_CATALOG.length,
@@ -108,6 +108,81 @@ test('Qwen3.5 4B Q4_K_M is a pinned hybrid-attention Qwen3.5 entry with matching
   expect(modelMemoryAdmission(model, { ...memory, availableBytes: 1 }).status).toBe(
     'memory_pressure',
   );
+});
+
+test('Nanbeige4.3 offers pinned looped-transformer text quants with matching memory admission', () => {
+  const models = LOCAL_MODEL_CATALOG.filter((model) => model.family === 'Nanbeige4.3');
+  expect(models.map((model) => model.quantization)).toEqual(['Q4_K_M', 'Q6_K', 'Q8_0']);
+  const q4 = localModelDefinition('nanbeige43-3b-q4-k-m');
+  const q6 = localModelDefinition('nanbeige43-3b-q6-k');
+  const q8 = localModelDefinition('nanbeige43-3b-q8-0');
+  expect(q4).toMatchObject({
+    name: 'Nanbeige4.3 3B',
+    family: 'Nanbeige4.3',
+    parameters: '3B',
+    quantization: 'Q4_K_M',
+    sha256: '13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8',
+    bytes: 2793675360,
+    minimumDeviceBytes: 8 * 1024 ** 3,
+    recommended: false,
+  });
+  expect(q6).toMatchObject({
+    sha256: '5d89fb9600b8ffa82a5291f13b5f1f7f6a3ff38d1c6158668621fbbff4bfca1c',
+    bytes: 3722832480,
+    minimumDeviceBytes: 12 * 1024 ** 3,
+    recommended: false,
+  });
+  expect(q8).toMatchObject({
+    sha256: 'ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097',
+    bytes: 4434786912,
+    minimumDeviceBytes: 12 * 1024 ** 3,
+    recommended: false,
+  });
+  for (const model of models) {
+    expect(model.sourceUrl).toBe('https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF');
+    expect(model.downloadUrl).toContain('/resolve/fe50591c889c2beeb957f0bc39a9bec23783846f/');
+    expect(model.license).toBe('Apache-2.0');
+    expect(model.contextTokens).toBe(4096);
+    expect(model.maxContextTokens).toBe(524288);
+    // 22 physical blocks looped twice (44 logical KV layers), 8 KV heads, 128-wide FP16 K + V.
+    expect(model.kvBytesPerToken).toBe(22 * 2 * 8 * 128 * 2 * 2);
+    expect(model.workingBytes).toBe(402653184);
+    expect(model.stateCacheBytes).toBe(0);
+    expect(model.thinking).not.toBe(true);
+    expect(model.runtimeIssue).toBeUndefined();
+    expect(() => requireLocalModelRuntime(model)).not.toThrow();
+    const memory = {
+      physicalBytes: model.minimumDeviceBytes,
+      availableBytes: modelMemoryBytes(model),
+      isSimulator: false,
+    };
+    expect(modelMemoryAdmission(model, memory).status).toBe('ready');
+    expect(
+      modelContextTokens(model, {
+        physicalBytes: 16 * 1024 ** 3,
+        availableBytes: modelMemoryBytes(model, 32768),
+        isSimulator: false,
+      }),
+    ).toBe(32768);
+    expect(modelMemoryAdmission(model, { ...memory, availableBytes: 1 }).status).toBe(
+      'memory_pressure',
+    );
+  }
+  expect(modelMemoryBytes(q4)).toBe(4_337_179_232);
+  expect(
+    modelMemoryAdmission(q4, {
+      physicalBytes: 6 * 1024 ** 3,
+      availableBytes: modelMemoryBytes(q4),
+      isSimulator: false,
+    }).status,
+  ).toBe('unsupported');
+  expect(
+    modelMemoryAdmission(q6, {
+      physicalBytes: 8 * 1024 ** 3,
+      availableBytes: modelMemoryBytes(q6),
+      isSimulator: false,
+    }).status,
+  ).toBe('unsupported');
 });
 
 test('catalog licenses retain publisher terms and family copy never refers to another page', () => {

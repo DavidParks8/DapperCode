@@ -673,7 +673,7 @@ async function checkWorkspaceSearchAndPatch(
     system,
     tools,
     nPredict: 256,
-    prompt: `src/release.ts was already read in this turn. Call apply_patch with patch set to this exact text:\n${expectedPatch}`,
+    prompt: `src/release.ts was already read in this turn. Call apply_patch with patch set to this exact text. Do not call any other tool:\n${expectedPatch}`,
     expectedTool: 'apply_patch',
     callCheck: 'applyPatchToolCall',
     validateArgs: (args) =>

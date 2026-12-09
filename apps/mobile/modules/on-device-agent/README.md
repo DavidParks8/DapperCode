@@ -152,14 +152,14 @@ reasoning for catalog models marked `thinking` (enabled formatting and completio
 output tokens so a budget never truncates reasoning). LFM3's gate also checks research routing over
 three seeds: project-symbol questions must use workspace tools on every seed (a privacy rule), and
 current library questions must call `web_search` on at least two of three (a measured rate, about 9
-in 10 host seeds). LFM3's template supplies its own assistant generation boundary after a tool
+in 10 host seeds). LFM3 and Nanbeige4.3 templates supply their own assistant generation boundary after a tool
 result; the history projection must not insert the empty completed assistant turn needed by the
 older templates. The stopped-push continuation imports the production stopped-approval result, so
 the gate and the app cannot drift.
 
 All catalog models now size context from fresh app headroom, including the full KV estimate and
 reserve, rather than stopping at 8K/16K. Native GGUF ceilings are 40K for Qwen3, 128K for Gemma 4,
-and 256K for Qwen3.5, Bonsai 2, and LFM3. A load chooses power-of-two tiers through that ceiling
+256K for Qwen3.5, Bonsai 2, and LFM3, and 512K for Nanbeige4.3. A load chooses power-of-two tiers through that ceiling
 (including Qwen3's final 40K tier); unload/reload re-measures. Existing 4K/8K compaction fixtures
 explicitly constrain memory so the larger catalog ceilings cannot silently bypass their assertions.
 The original Qwen3 entries and ABI-6 representatives of Bonsai 2, Qwen3.5,

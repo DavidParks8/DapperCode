@@ -56,8 +56,9 @@ export function localModelHistory(
     ...(message.toolCalls?.length ? { tool_calls: message.toolCalls } : {}),
     ...(message.tool ? { name: message.tool.name, tool_call_id: message.tool.callId } : {}),
   }));
-  // LFM3 already emits the generation boundary; a dummy reply becomes a completed empty turn.
-  return projected.at(-1)?.role === 'tool' && findLocalModelDefinition(modelId)?.family !== 'LFM3'
+  // LFM3 and Nanbeige4.3 already emit the generation boundary; a dummy reply becomes a completed empty turn.
+  const family = findLocalModelDefinition(modelId)?.family;
+  return projected.at(-1)?.role === 'tool' && family !== 'LFM3' && family !== 'Nanbeige4.3'
     ? [...projected, { role: 'assistant', content: '' }]
     : projected;
 }

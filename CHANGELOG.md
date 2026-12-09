@@ -6,6 +6,13 @@ All notable DapperCode changes are documented here.
 
 ### Added
 
+- On-device (local) inference gains the **Nanbeige4.3** family (**Nanbeige4.3 3B** in **Q4_K_M**,
+  **Q6_K**, and **Q8_0**): pinned public GGUFs from `Nanbeige/Nanbeige4.3-3B-GGUF` at revision
+  `fe50591c889c2beeb957f0bc39a9bec23783846f` (Apache-2.0; BF16 sibling excluded) with looped-layer
+  full-attention KV memory admission (`22 × 2 = 44` logical KV layers → `kvBytesPerToken` 180,224,
+  `stateCacheBytes` 0, 384 MiB working reserve, up to 524,288-token context, 8 GiB RAM-class floor
+  for Q4_K_M and 12 GiB for Q6_K/Q8_0), fast non-thinking mode, measured `reminder` research
+  guidance, and native tool-response turn boundaries without synthetic assistant turns.
 - On-device (local) inference gains **Qwen3.5 4B Q4_K_M** in the Qwen3.5 family: a pinned public
   GGUF (`ggml-org/Qwen3.5-4B-GGUF`, revision `8d43d974efc48399cb58957ad49c8b26bf5a109c`, SHA-256
   `217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14`, 3,032,091,584 bytes,
