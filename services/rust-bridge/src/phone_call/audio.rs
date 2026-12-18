@@ -47,6 +47,9 @@ pub const VAD_MAX_UTTERANCE_SAMPLES: usize = 200_000;
 pub const VAD_ECHO_MARGIN: u32 = 1_400;
 pub const VAD_ECHO_TAIL_FRAMES: usize = 35;
 
+const VAD_ECHO_MATCH_FRAMES: usize = 20;
+const MAX_ECHO_GAIN: u32 = 3;
+pub(super) const VAD_MIN_ONSET_MEAN: u32 = 400;
 const VAD_INITIAL_NOISE_FLOOR: u32 = 80;
 const VAD_MIN_NOISE_FLOOR_I64: i64 = 40;
 const VAD_MAX_NOISE_FLOOR_I64: i64 = 1_200;
@@ -93,7 +96,7 @@ fn saturate_i32_to_i16(value: i32) -> i16 {
 }
 
 #[inline]
-fn saturate_i64_to_i16(value: i64) -> i16 {
+pub(super) fn saturate_i64_to_i16(value: i64) -> i16 {
     let clamped = value.clamp(i64::from(i16::MIN), i64::from(i16::MAX));
     i16::try_from(clamped).unwrap_or(0)
 }
@@ -333,7 +336,8 @@ pub enum VadEvent {
 
 #[derive(Debug, Clone)]
 struct EchoEnvelopeTracker {
-    outbound_energy_history: VecDeque<u32>,
+    levels: VecDeque<(u32, u32)>,
+    matched_delay: Option<usize>,
     outbound_tail_frames: usize,
     last_echo_guard_active: bool,
 }
@@ -341,7 +345,8 @@ struct EchoEnvelopeTracker {
 impl EchoEnvelopeTracker {
     fn new() -> Self {
         Self {
-            outbound_energy_history: VecDeque::with_capacity(VAD_ECHO_TAIL_FRAMES),
+            levels: VecDeque::with_capacity(VAD_ECHO_TAIL_FRAMES + VAD_ECHO_MATCH_FRAMES),
+            matched_delay: None,
             outbound_tail_frames: 0,
             last_echo_guard_active: false,
         }
@@ -349,17 +354,88 @@ impl EchoEnvelopeTracker {
 
     #[cfg(test)]
     fn reset(&mut self) {
-        self.outbound_energy_history.clear();
+        self.levels.clear();
+        self.matched_delay = None;
         self.outbound_tail_frames = 0;
         self.last_echo_guard_active = false;
     }
 
     fn recent_peak(&self) -> u32 {
-        self.outbound_energy_history
+        self.levels
             .iter()
-            .copied()
+            .rev()
+            .take(VAD_ECHO_TAIL_FRAMES)
+            .map(|&(_, sent)| sent)
             .max()
             .unwrap_or(0)
+    }
+
+    // Speakerphone gain can make a delayed copy louder than the original. Match the shape
+    // of the last 400 ms, not just its peak, across the existing echo-tail window.
+    fn matches_delayed_playback(&mut self, inbound: u32) -> bool {
+        let matched = self
+            .levels
+            .iter()
+            .rev()
+            .take(VAD_ECHO_TAIL_FRAMES + 1)
+            .enumerate()
+            .find(|&(delay, &(_, sent))| {
+                inbound <= sent.saturating_mul(MAX_ECHO_GAIN) && self.correlated_at(delay)
+            });
+        if let Some((delay, _)) = matched {
+            self.matched_delay = Some(delay);
+            return true;
+        }
+        false
+    }
+
+    // Once we have measured a return path, a loud syllable elsewhere in the tail must
+    // not hide the start of a real reply in a gap. Allow one frame of timing jitter.
+    fn above_aligned_echo(&self, inbound: u32, onset: u32) -> bool {
+        let Some(delay) = self.matched_delay else {
+            return false;
+        };
+        let peak = self
+            .levels
+            .iter()
+            .rev()
+            .skip(delay.saturating_sub(1))
+            .take(3)
+            .map(|&(_, sent)| sent)
+            .max()
+            .unwrap_or(0);
+        inbound >= peak.saturating_mul(2).saturating_add(onset)
+    }
+
+    fn correlated_at(&self, delay: usize) -> bool {
+        let mut n = 0_i128;
+        let (mut x, mut y, mut xx, mut yy, mut xy) = (0_i128, 0_i128, 0_i128, 0_i128, 0_i128);
+        let recent = self.levels.iter().rev();
+        for (&(mic, _), &(_, sent)) in recent
+            .clone()
+            .zip(recent.skip(delay))
+            .take(VAD_ECHO_MATCH_FRAMES)
+        {
+            // A shared transition out of silence is not evidence of matching speech.
+            if sent == 0 {
+                continue;
+            }
+            let mic = i128::from(mic);
+            let sent = i128::from(sent);
+            n += 1;
+            x += mic;
+            y += sent;
+            xx += mic * mic;
+            yy += sent * sent;
+            xy += mic * sent;
+        }
+        // Pearson r >= 0.85, squared for integer arithmetic. Flat levels are not evidence.
+        let covariance = n * xy - x * y;
+        let mic_variance = n * xx - x.pow(2);
+        let sent_variance = n * yy - y.pow(2);
+        n >= 10
+            && covariance > 0
+            && (100 * covariance).pow(2) >= 85_i128.pow(2) * mic_variance * sent_variance
     }
 
     fn is_guard_active(&self, outbound_playing: bool, outbound_mean_abs: u32) -> bool {
@@ -371,22 +447,55 @@ impl EchoEnvelopeTracker {
         (effective_outbound_energy / 4).saturating_add(VAD_ECHO_MARGIN)
     }
 
-    fn record_frame(&mut self, outbound_playing: bool, outbound_mean_abs: u32) {
-        if self.outbound_energy_history.len() >= VAD_ECHO_TAIL_FRAMES {
-            let _ = self.outbound_energy_history.pop_front();
+    fn record_frame(&mut self, inbound: u32, outbound_mean_abs: u32) {
+        if self.levels.len() >= VAD_ECHO_TAIL_FRAMES + VAD_ECHO_MATCH_FRAMES {
+            let _ = self.levels.pop_front();
         }
-        self.outbound_energy_history.push_back(outbound_mean_abs);
-        if outbound_playing || outbound_mean_abs > 0 {
+        self.levels.push_back((inbound, outbound_mean_abs));
+        // Trailing room tone can't trigger speech even at the highest matched echo gain.
+        if outbound_mean_abs.saturating_mul(MAX_ECHO_GAIN) >= VAD_MIN_ONSET_MEAN {
             self.outbound_tail_frames = VAD_ECHO_TAIL_FRAMES;
         } else {
             self.outbound_tail_frames = self.outbound_tail_frames.saturating_sub(1);
         }
     }
 
-    fn update_guard_transition(&mut self, echo_guard_active: bool) -> bool {
-        let changed = echo_guard_active != self.last_echo_guard_active;
+    fn should_restart_onset(&mut self, echo_guard_active: bool) -> bool {
+        // A syllable that cleared the stricter threshold still counts when the
+        // guard expires, unless we measured an actual echo path.
+        let restart = if echo_guard_active {
+            !self.last_echo_guard_active
+        } else {
+            self.matched_delay.take().is_some()
+        };
         self.last_echo_guard_active = echo_guard_active;
-        changed
+        restart
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SpeechPreroll {
+    frames: VecDeque<[i16; RTP_FRAME_SAMPLES]>,
+    hold_frames: usize,
+}
+
+impl SpeechPreroll {
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.hold_frames = 0;
+    }
+
+    fn push(&mut self, frame: &[i16; RTP_FRAME_SAMPLES]) {
+        let limit = if self.hold_frames > 0 {
+            self.hold_frames -= 1;
+            VAD_PREROLL_FRAMES + VAD_ECHO_TAIL_FRAMES
+        } else {
+            VAD_PREROLL_FRAMES
+        };
+        while self.frames.len() >= limit {
+            let _ = self.frames.pop_front();
+        }
+        self.frames.push_back(*frame);
     }
 }
 
@@ -394,8 +503,9 @@ impl EchoEnvelopeTracker {
 #[derive(Debug, Clone)]
 pub struct TelephonyVad {
     noise_floor_q8: i64,
-    preroll: VecDeque<[i16; RTP_FRAME_SAMPLES]>,
+    preroll: SpeechPreroll,
     utterance_buf: Vec<i16>,
+    last_frame_voiced: bool,
     in_speech: bool,
     speech_streak: usize,
     silence_frames: usize,
@@ -414,8 +524,12 @@ impl TelephonyVad {
     pub fn new() -> Self {
         Self {
             noise_floor_q8: i64::from(VAD_INITIAL_NOISE_FLOOR) << 8,
-            preroll: VecDeque::with_capacity(VAD_PREROLL_FRAMES),
+            preroll: SpeechPreroll {
+                frames: VecDeque::with_capacity(VAD_PREROLL_FRAMES),
+                hold_frames: 0,
+            },
             utterance_buf: Vec::new(),
+            last_frame_voiced: false,
             in_speech: false,
             speech_streak: 0,
             silence_frames: 0,
@@ -430,6 +544,7 @@ impl TelephonyVad {
         self.noise_floor_q8 = i64::from(VAD_INITIAL_NOISE_FLOOR) << 8;
         self.preroll.clear();
         self.utterance_buf.clear();
+        self.last_frame_voiced = false;
         self.in_speech = false;
         self.speech_streak = 0;
         self.silence_frames = 0;
@@ -454,7 +569,6 @@ impl TelephonyVad {
         }
     }
 
-    #[cfg(test)]
     pub fn is_in_speech(&self) -> bool {
         self.in_speech
     }
@@ -463,31 +577,68 @@ impl TelephonyVad {
         self.in_speech || self.speech_streak > 0
     }
 
+    pub fn last_frame_voiced(&self) -> bool {
+        self.last_frame_voiced
+    }
+
+    pub(super) fn transcription_preview(&self) -> Option<&[i16]> {
+        // Overlap recognition with the hangover without shortening the speaker's pause.
+        const PAUSE_FRAMES: usize = 12; // 240 ms
+        (self.in_speech && !self.ivr_mode && self.silence_frames == PAUSE_FRAMES)
+            .then_some(&self.utterance_buf)
+    }
+
+    pub(super) fn remaining_hangover_frames(&self) -> usize {
+        if self.in_speech {
+            self.hangover_frames().saturating_sub(self.silence_frames)
+        } else {
+            0
+        }
+    }
+
     pub fn noise_floor(&self) -> u32 {
         u32::try_from(self.noise_floor_q8 >> 8).unwrap_or(VAD_INITIAL_NOISE_FLOOR)
     }
 
-    /// Computes the active speech detection threshold for the current 20 ms frame.
-    pub fn speech_threshold(&self, outbound_playing: bool, outbound_mean_abs: u32) -> u32 {
-        let noise_threshold = self
-            .noise_floor()
+    fn noise_threshold(&self) -> u32 {
+        self.noise_floor()
             .saturating_mul(2)
-            .saturating_add(VAD_BASE_SPEECH_MARGIN);
+            .saturating_add(VAD_BASE_SPEECH_MARGIN)
+    }
+
+    fn onset_threshold(&self) -> u32 {
+        self.noise_threshold().max(VAD_MIN_ONSET_MEAN)
+    }
+
+    /// Computes the conservative threshold before checking for time-aligned playback.
+    pub fn speech_threshold(&self, outbound_playing: bool, outbound_mean_abs: u32) -> u32 {
         if self
             .echo_envelope
             .is_guard_active(outbound_playing, outbound_mean_abs)
         {
-            noise_threshold.max(self.echo_envelope.echo_threshold(outbound_mean_abs))
+            self.noise_threshold()
+                .max(self.echo_envelope.echo_threshold(outbound_mean_abs))
+        } else if !self.in_speech {
+            // After silent startup packets, let the noise estimator learn room tone
+            // instead of latching it as speech until the utterance cap.
+            self.onset_threshold()
         } else {
-            noise_threshold
+            self.noise_threshold()
         }
     }
 
-    fn push_preroll(&mut self, frame: &[i16; RTP_FRAME_SAMPLES]) {
-        if self.preroll.len() >= VAD_PREROLL_FRAMES {
-            let _ = self.preroll.pop_front();
+    fn record_idle_frame(&mut self, frame: &[i16; RTP_FRAME_SAMPLES], energy: u32, guarded: bool) {
+        if !guarded {
+            self.update_noise_floor(energy);
+        } else if self.echo_envelope.matched_delay.is_some() {
+            self.preroll.clear();
+            return;
+        } else if self.speech_streak > 0 && energy >= self.onset_threshold() {
+            // A vowel faded below the echo threshold, not the speech threshold.
+            // Keep it for a following syllable without treating it as confirmed speech.
+            self.preroll.hold_frames = VAD_ECHO_TAIL_FRAMES;
         }
-        self.preroll.push_back(*frame);
+        self.preroll.push(frame);
     }
 
     fn append_utterance_frame(&mut self, frame: &[i16; RTP_FRAME_SAMPLES]) {
@@ -521,6 +672,7 @@ impl TelephonyVad {
             Some(self.finish_utterance())
         } else {
             self.speech_streak = 0;
+            self.preroll.clear();
             None
         }
     }
@@ -547,21 +699,28 @@ impl TelephonyVad {
             .is_guard_active(outbound_playing, outbound_mean_abs);
         let threshold = self.speech_threshold(outbound_playing, outbound_mean_abs);
         self.echo_envelope
-            .record_frame(outbound_playing, outbound_mean_abs);
+            .record_frame(frame_energy, outbound_mean_abs);
+        self.last_frame_voiced = if echo_guard_active {
+            let onset = self.onset_threshold();
+            frame_energy >= onset
+                && !self.echo_envelope.matches_delayed_playback(frame_energy)
+                && (frame_energy >= threshold
+                    || self.echo_envelope.above_aligned_echo(frame_energy, onset))
+        } else {
+            frame_energy >= threshold
+        };
 
-        if self
-            .echo_envelope
-            .update_guard_transition(echo_guard_active)
-            && !self.in_speech
-        {
+        if self.echo_envelope.should_restart_onset(echo_guard_active) && !self.in_speech {
             self.speech_streak = 0;
         }
         if !outbound_playing {
             self.barge_in_emitted = false;
+        } else {
+            self.preroll.hold_frames = 0;
         }
 
         if !self.in_speech {
-            if frame_energy >= threshold {
+            if self.last_frame_voiced {
                 self.speech_streak = self.speech_streak.saturating_add(1);
                 let required_frames = if outbound_playing {
                     VAD_BARGE_IN_ONSET_FRAMES
@@ -573,7 +732,7 @@ impl TelephonyVad {
                     self.speech_streak = 0;
                     self.silence_frames = 0;
                     self.utterance_buf.clear();
-                    while let Some(prev) = self.preroll.pop_front() {
+                    while let Some(prev) = self.preroll.frames.pop_front() {
                         self.append_utterance_frame(&prev);
                     }
                     self.append_utterance_frame(frame);
@@ -585,7 +744,7 @@ impl TelephonyVad {
                     return None;
                 }
 
-                self.push_preroll(frame);
+                self.preroll.push(frame);
                 return None;
             }
 
@@ -594,23 +753,18 @@ impl TelephonyVad {
                 if self.speech_streak == 0 {
                     self.preroll.clear();
                 } else {
-                    self.push_preroll(frame);
+                    self.preroll.push(frame);
                 }
             } else {
+                self.record_idle_frame(frame, frame_energy, echo_guard_active);
                 self.speech_streak = 0;
-                if echo_guard_active {
-                    self.preroll.clear();
-                } else {
-                    self.update_noise_floor(frame_energy);
-                    self.push_preroll(frame);
-                }
             }
             return None;
         }
 
         // Active speech accumulation state.
         if outbound_playing && !self.barge_in_emitted {
-            if frame_energy >= threshold {
+            if self.last_frame_voiced {
                 self.silence_frames = 0;
                 self.speech_streak = self.speech_streak.saturating_add(1);
                 self.append_utterance_frame(frame);
@@ -635,7 +789,7 @@ impl TelephonyVad {
         }
 
         self.append_utterance_frame(frame);
-        if frame_energy >= threshold {
+        if self.last_frame_voiced {
             self.silence_frames = 0;
         } else {
             self.silence_frames = self.silence_frames.saturating_add(1);

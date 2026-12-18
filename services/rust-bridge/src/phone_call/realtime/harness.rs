@@ -9,9 +9,11 @@ use super::farewell::{
     finish_cancelled_call, finish_deadline_call, finish_pending_end, maybe_arm_mutual_farewell,
     record_cancelled_speech, record_completed_speech,
 };
+use super::recipient::{flush_deferred_audio_turn, handle_background_asr};
 use super::registry::RealtimeStrategyRegistry;
 use super::state::{
-    RealtimeAudioState, RealtimeDialogState, RealtimeLoopState, RealtimeTurnRequest,
+    AsrResult, BackgroundAsrResult, RealtimeAudioState, RealtimeDialogState, RealtimeLoopState,
+    RecipientInput,
 };
 use super::strategy::{
     RealtimeConnectConfig, RealtimeModelSession, RealtimeModelStrategy, RealtimeTurnOutput,
@@ -21,9 +23,9 @@ use super::tool_loop::{
 };
 use super::tools::RealtimeToolRegistry;
 use super::turn_runner::{
-    cancel_active_turn, flush_deferred_audio_turn, handle_completed_utterance,
-    handle_short_check_result, maybe_dispatch_pending_turn, poll_active_realtime_turn,
-    poll_short_check, process_inbound_frame, queue_opening_greeting, record_user_text,
+    cancel_active_turn, handle_completed_utterance, handle_short_check_result,
+    maybe_dispatch_pending_turn, poll_active_realtime_turn, poll_short_check,
+    process_inbound_frame, queue_opening_greeting,
 };
 use crate::phone_call::audio::VadEvent;
 use crate::phone_call::sip::{InboundRtpAudioFrame, SipCallEvent, SipCallHandle};
@@ -44,7 +46,6 @@ type TurnJoinResult = Result<
     ),
     tokio::task::JoinError,
 >;
-type ShortCheckJoinResult = Result<Result<Option<String>, VoiceError>, tokio::task::JoinError>;
 
 enum HarnessEvent {
     Cancelled,
@@ -52,11 +53,11 @@ enum HarnessEvent {
     PendingEndReady,
     Sip(Option<SipCallEvent>),
     Steer(String),
-    BackgroundAsr(String, bool),
+    BackgroundAsr(BackgroundAsrResult),
     InboundAudio(Option<Box<InboundRtpAudioFrame>>),
     SpeechQuiet,
     ContinuationDue,
-    ShortCheckDone(ShortCheckJoinResult),
+    ShortCheckDone(AsrResult),
     ToolDone(usize, ToolJoinResult),
     TurnDone(TurnJoinResult),
     OpeningDue,
@@ -82,11 +83,7 @@ pub(in crate::phone_call) async fn run_connected_realtime_call(mut ctx: Connecte
         .await;
         return;
     };
-    let tools = RealtimeToolRegistry::with_default_phone_tools(
-        Arc::clone(&strategy),
-        ctx.voice_client.clone(),
-        ctx.slot.cancel.child_token(),
-    );
+    let tools = RealtimeToolRegistry::with_default_phone_tools();
     run_connected_realtime_call_with_strategy(&mut ctx, strategy, tools).await;
 }
 
@@ -141,8 +138,7 @@ async fn connect_realtime_or_settle(
     dialog: &RealtimeDialogState,
 ) -> Option<Box<dyn RealtimeModelSession>> {
     let connect_config = RealtimeConnectConfig {
-        base_url: ctx.voice_client.llm_base_url().clone(),
-        model: ctx.voice_client.llm_model().to_string(),
+        voice_client: ctx.voice_client.clone(),
         prompt_params: dialog.prompt_params.clone(),
         initial_steers: ctx.initial_steers.clone(),
         tools: dialog.tools.specs(),
@@ -172,7 +168,11 @@ async fn connect_realtime_or_settle(
                 ctx,
                 dialog.conversation.transcript().to_vec(),
                 CallLoopExit::Failed {
-                    error: format!("{} ({}): {err}", dialog.strategy.id(), connect_config.model),
+                    error: format!(
+                        "{} ({}): {err}",
+                        dialog.strategy.id(),
+                        ctx.voice_client.llm_model(),
+                    ),
                 },
             )
             .await;
@@ -217,29 +217,31 @@ async fn poll_next_event(
     opening_deadline: tokio::time::Instant,
     call_deadline: tokio::time::Instant,
 ) -> HarnessEvent {
-    let pending_end_ready = state.pending_end.is_some()
-        && state.active_turn.is_none()
-        && state.pending_turn.is_none()
-        && state.dialog.pending_tools.is_none();
+    let pending_end_ready = state.can_finish_closing();
+    let turn_ready = state.can_collect_turn();
     let opening_ready = state.opening_greeting_pending
         && !state.opening_window_elapsed
         && state.active_turn.is_none();
     let quiet_at = state.audio.speech_quiet_deadline.unwrap_or(call_deadline);
-    let cont_at = state.audio.continuation_deadline.unwrap_or(call_deadline);
+    let cont_at = state
+        .audio
+        .deferred
+        .as_ref()
+        .map_or(call_deadline, |clip| clip.deadline);
     tokio::select! {
         biased;
         () = ctx.slot.cancel.cancelled() => HarnessEvent::Cancelled,
         () = tokio::time::sleep_until(call_deadline) => HarnessEvent::CallDeadline,
-        () = wait_for_pending_end(&state.pending_end), if pending_end_ready => HarnessEvent::PendingEndReady,
         sip_ev = recv_optional_sip_event(event_rx), if event_rx.is_some() => HarnessEvent::Sip(sip_ev),
         Some(text) = ctx.steer_rx.recv() => HarnessEvent::Steer(text),
-        Some((text, near)) = state.audio.bg_asr_rx.recv() => HarnessEvent::BackgroundAsr(text, near),
+        Some(result) = state.audio.bg_asr.join_next_with_id(), if !state.audio.bg_asr.is_empty() => HarnessEvent::BackgroundAsr(result),
         audio_opt = recv_optional_inbound_audio(inbound_audio_rx), if inbound_audio_rx.is_some() => HarnessEvent::InboundAudio(audio_opt.map(Box::new)),
+        () = wait_for_pending_end(&state.pending_end), if pending_end_ready => HarnessEvent::PendingEndReady,
         () = tokio::time::sleep_until(quiet_at), if state.audio.speech_quiet_deadline.is_some() => HarnessEvent::SpeechQuiet,
-        () = tokio::time::sleep_until(cont_at), if state.audio.continuation_deadline.is_some() => HarnessEvent::ContinuationDue,
+        () = tokio::time::sleep_until(cont_at), if state.audio.deferred.is_some() && !state.audio.speech_pending() && !state.transport_on_hold => HarnessEvent::ContinuationDue,
         res = poll_short_check(&mut state.audio.short_check), if state.audio.short_check.is_some() => HarnessEvent::ShortCheckDone(res),
         (idx, res) = poll_pending_tools(&mut state.dialog.pending_tools), if state.dialog.pending_tools.is_some() => HarnessEvent::ToolDone(idx, res),
-        res = poll_active_realtime_turn(&mut state.active_turn), if state.active_turn.is_some() => HarnessEvent::TurnDone(res),
+        res = poll_active_realtime_turn(&mut state.active_turn), if turn_ready => HarnessEvent::TurnDone(res),
         () = tokio::time::sleep_until(opening_deadline), if opening_ready => HarnessEvent::OpeningDue,
     }
 }
@@ -263,8 +265,8 @@ async fn handle_harness_event(
             handle_realtime_steer(ctx, sip_handle, state, &text).await;
             None
         }
-        HarnessEvent::BackgroundAsr(text, near) => {
-            handle_background_asr(ctx, state, &text, near).await;
+        HarnessEvent::BackgroundAsr(result) => {
+            handle_background_asr(ctx, sip_handle, state, result).await;
             None
         }
         HarnessEvent::InboundAudio(frame_opt) => {
@@ -279,11 +281,10 @@ async fn handle_harness_event(
             None
         }
         HarnessEvent::SpeechQuiet => {
-            handle_speech_quiet(ctx, sip_handle, state).await;
+            handle_speech_quiet(ctx, sip_handle, state);
             None
         }
         HarnessEvent::ContinuationDue => {
-            state.audio.continuation_deadline = None;
             flush_deferred_audio_turn(ctx, sip_handle, state).await;
             None
         }
@@ -333,6 +334,7 @@ async fn handle_sip_event_opt(
                 set_call_hold(&ctx.slot, &mut state.dialog.conversation, on_hold);
                 state.audio.vad.set_ivr_mode(on_hold);
                 if on_hold {
+                    state.supersede_closing();
                     cancel_active_turn(state, sip_handle);
                 }
                 publish_in_call_card_update(ctx, state.dialog.conversation.transcript()).await;
@@ -349,6 +351,7 @@ async fn handle_realtime_steer(
     state: &mut RealtimeLoopState,
     instruction: &str,
 ) {
+    state.supersede_closing();
     state.dialog.conversation.inject_steer(instruction);
     sync_shared_transcript(&ctx.slot, state.dialog.conversation.transcript());
     publish_in_call_card_update(ctx, state.dialog.conversation.transcript()).await;
@@ -356,29 +359,9 @@ async fn handle_realtime_steer(
         cancel_active_turn(state, sip_handle);
     }
     if !state.transport_on_hold {
-        state.opening_greeting_pending = false;
-        state.pending_turn = Some(RealtimeTurnRequest::Text {
-            prompt: format!(
-                "[Private live instruction from caller]: {instruction}. Follow this naturally on the call.",
-            ),
-            force_audio: true,
-        });
-    }
-}
-
-async fn handle_background_asr(
-    ctx: &ConnectedCallContext,
-    state: &mut RealtimeLoopState,
-    text: &str,
-    near_audio: bool,
-) {
-    if !state
-        .audio
-        .echo_tracker
-        .matches_self_echo(text, near_audio, None, Instant::now())
-    {
-        state.dialog.last_callee_text = Some(text.to_string());
-        record_user_text(ctx, state, text).await;
+        state.queue_reply(RecipientInput::Text(format!(
+            "[Private live instruction from caller]: {instruction}. Follow this naturally on the call.",
+        )));
     }
 }
 
@@ -394,11 +377,11 @@ async fn handle_inbound_audio_opt(
         return;
     };
     if let Some((samples, near)) = process_inbound_frame(ctx, sip_handle, state, frame).await {
-        handle_completed_utterance(ctx, sip_handle, state, samples, near).await;
+        handle_completed_utterance(ctx, sip_handle, state, samples, near);
     }
 }
 
-async fn handle_speech_quiet(
+fn handle_speech_quiet(
     ctx: &ConnectedCallContext,
     sip_handle: &SipCallHandle,
     state: &mut RealtimeLoopState,
@@ -406,7 +389,7 @@ async fn handle_speech_quiet(
     state.audio.speech_quiet_deadline = None;
     if let Some(VadEvent::UtteranceComplete(samples)) = state.audio.vad.finish_after_media_quiet() {
         let near = state.audio.take_utterance_near_outbound(Instant::now());
-        handle_completed_utterance(ctx, sip_handle, state, samples, near).await;
+        handle_completed_utterance(ctx, sip_handle, state, samples, near);
     }
 }
 
@@ -416,7 +399,7 @@ async fn handle_realtime_turn_done(
     state: &mut RealtimeLoopState,
     join_res: TurnJoinResult,
 ) -> Option<CallLoopExit> {
-    state.active_turn = None;
+    let turn = state.active_turn.take().expect("polled an active turn");
     let (session, turn_res) = match join_res {
         Ok(pair) => pair,
         Err(err) => {
@@ -428,7 +411,7 @@ async fn handle_realtime_turn_done(
     };
     state.session = Some(session);
 
-    let out = match turn_res {
+    let mut out = match turn_res {
         Ok(out) => out,
         Err(VoiceError::Cancelled) => return None,
         Err(err) => {
@@ -438,11 +421,38 @@ async fn handle_realtime_turn_done(
             });
         }
     };
-    if out.cancelled {
-        record_cancelled_speech(ctx, state, &out.spoken_text).await;
+    let interrupted = turn.cancel.is_cancelled() || out.cancelled;
+    if interrupted || turn.is_reaction {
+        // Speech from a reaction never authorizes actions from its draft.
+        state.cancel_unhandled_tools(std::mem::take(&mut out.tool_calls));
+    }
+    if interrupted {
+        let discarded = sip_handle
+            .outbound_playback_state()
+            .discarded_frames
+            .saturating_sub(turn.discarded_at_start);
+        if out.audio_frames_emitted > discarded {
+            record_cancelled_speech(ctx, state, &out.spoken_text).await;
+        }
         return None;
     }
 
+    record_turn_and_dispatch_tools(ctx, sip_handle, state, out).await
+}
+
+async fn record_turn_and_dispatch_tools(
+    ctx: &ConnectedCallContext,
+    sip_handle: &SipCallHandle,
+    state: &mut RealtimeLoopState,
+    out: RealtimeTurnOutput,
+) -> Option<CallLoopExit> {
+    // Background synthesis shares the provider with the greeting.
+    if out.audio_frames_emitted > 0 {
+        state
+            .dialog
+            .tools
+            .warm_up(&state.dialog.strategy, &ctx.voice_client, &ctx.slot.cancel);
+    }
     let had_tools = !out.tool_calls.is_empty();
     record_completed_speech(ctx, state, &out.spoken_text).await;
     if let Some(exit) = dispatch_tool_calls(

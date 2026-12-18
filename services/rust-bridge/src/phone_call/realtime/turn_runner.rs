@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+use super::farewell::{is_social_closing, record_user_text, respond_after_closing};
+use super::recipient::{handle_recipient_text, respond_while_recognizing};
 use super::state::{
-    ActiveRealtimeTurn, PendingShortCheck, RealtimeLoopState, RealtimeTurnRequest,
-    ToolOutputSubmission,
+    ActiveRealtimeTurn, AsrResult, AsrTask, PendingShortCheck, PrecheckKind, RealtimeLoopState,
+    RealtimeTurnRequest, RecipientInput, ToolOutputSubmission,
 };
 use super::strategy::{RealtimeModelSession, RealtimeTurnOutput};
 use super::tool_loop::submit_tool_outputs_batch;
@@ -11,20 +13,21 @@ use crate::phone_call::audio::{
     VAD_PREROLL_FRAMES,
 };
 use crate::phone_call::room_attention::{AttentionDecision, UtteranceAcoustics};
-use crate::phone_call::sip::{InboundRtpAudioFrame, SipCallHandle};
-use crate::phone_call::voice::{is_substantive_reply, VoiceError};
+use crate::phone_call::sip::{InboundRtpAudioFrame, SipCallHandle, RTP_FRAME_INTERVAL};
+use crate::phone_call::voice::VoiceError;
 use crate::phone_call::{
-    is_incomplete_utterance, publish_in_call_card_update, set_call_hold, sync_shared_transcript,
-    wait_for_outbound_media_drain, ConnectedCallContext, END_CALL_QUIET_GRACE,
-    INCOMPLETE_UTTERANCE_DEFER,
+    publish_in_call_card_update, quiet_media_timeout, set_call_hold, wait_for_outbound_media_drain,
+    ConnectedCallContext,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 const SHORT_SPEECH_CHECK_SAMPLES: usize = 16_000; // 2.0 s of net speech @ 8 kHz
 const MAX_ECHO_PRECHECK_SAMPLES: usize = 40_000; // 5.0 s: longer clips are unambiguously human speech
 const MAX_DEFERRED_AUDIO_SAMPLES: usize = VAD_MAX_UTTERANCE_SAMPLES;
+const RECOGNITION_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[must_use]
 pub fn should_precheck_utterance(net_speech_samples: usize, near_assistant: bool) -> bool {
@@ -55,27 +58,32 @@ pub(super) async fn process_inbound_frame(
     let outbound_mean = mulaw_frame_mean_abs(&frame.outbound_pcmu);
     if frame.outbound_playing {
         state.audio.echo_tracker.note_outbound_audio(now);
-        state.audio.last_outbound_at = Some(now);
     }
-    if mulaw_frame_mean_abs(&frame.inbound_pcmu)
-        >= state
-            .audio
-            .vad
-            .speech_threshold(frame.outbound_playing, outbound_mean)
-    {
-        state.audio.continuation_deadline = None;
-        let hangover = u32::try_from(state.audio.vad.hangover_frames()).expect("bounded hangover");
-        state.audio.speech_quiet_deadline =
-            Some(tokio::time::Instant::now() + Duration::from_millis(20) * hangover);
-    }
-    match state.audio.vad.process_mulaw_frame(
+    let event = state.audio.vad.process_mulaw_frame(
         &frame.inbound_pcmu,
         frame.outbound_playing,
         outbound_mean,
-    ) {
+    );
+    if state.audio.vad.last_frame_voiced() {
+        state.audio.discard_preview();
+        state.audio.speech_quiet_deadline =
+            Some(tokio::time::Instant::now() + quiet_media_timeout(&state.audio.vad));
+    } else if state.audio.deferred.is_none() && state.audio.current_asr.is_none() {
+        if let Some(samples) = state.audio.vad.transcription_preview() {
+            let acoustics = UtteranceAcoustics::from_pcm_8k(samples);
+            if !state
+                .dialog
+                .attention
+                .should_drop_before_asr(&acoustics, now)
+            {
+                // A preview has no turn identity until VAD actually finishes the utterance.
+                state.audio.preview = Some(spawn_recognition(ctx, state, samples.to_vec()));
+            }
+        }
+    }
+    match event {
         Some(VadEvent::BargeIn) => {
-            state.audio.echo_tracker.note_vad_pending(true, now);
-            state.audio.utterance_near_outbound = true;
+            state.note_barge_in(now);
             cancel_active_turn(state, sip_handle);
             publish_in_call_card_update(ctx, state.dialog.conversation.transcript()).await;
             None
@@ -93,7 +101,7 @@ pub(super) async fn process_inbound_frame(
     }
 }
 
-pub(super) async fn handle_completed_utterance(
+pub(super) fn handle_completed_utterance(
     ctx: &ConnectedCallContext,
     sip_handle: &SipCallHandle,
     state: &mut RealtimeLoopState,
@@ -107,111 +115,144 @@ pub(super) async fn handle_completed_utterance(
         .attention
         .should_drop_before_asr(&acoustics, now)
     {
+        state.audio.discard_preview();
         return;
     }
     let overhead_frames = VAD_PREROLL_FRAMES.saturating_add(state.audio.vad.hangover_frames());
     let net_speech_samples = samples_8k
         .len()
         .saturating_sub(overhead_frames.saturating_mul(RTP_FRAME_SAMPLES));
-    if should_precheck_utterance(net_speech_samples, near_assistant)
+    let (samples_8k, kind) = match state.audio.deferred.take() {
+        Some(mut prefix) => {
+            state.audio.discard_preview();
+            (
+                combine_with_deferred(&mut prefix.samples_8k, samples_8k),
+                PrecheckKind::Continuation,
+            )
+        }
+        None if net_speech_samples < SHORT_SPEECH_CHECK_SAMPLES => {
+            (samples_8k, PrecheckKind::Short)
+        }
+        None => (samples_8k, PrecheckKind::Long),
+    };
+    let handle = state
+        .audio
+        .preview
+        .take()
+        .unwrap_or_else(|| spawn_recognition(ctx, state, samples_8k.clone()));
+    let check = PendingShortCheck {
+        samples_8k,
+        acoustics,
+        captured_at: now,
+        near_assistant_audio: near_assistant,
+        kind,
+        handle,
+    };
+    dispatch_recognition(ctx, sip_handle, state, check, net_speech_samples);
+}
+
+fn dispatch_recognition(
+    ctx: &ConnectedCallContext,
+    sip_handle: &SipCallHandle,
+    state: &mut RealtimeLoopState,
+    check: PendingShortCheck,
+    net_speech_samples: usize,
+) {
+    let needs_transcript = matches!(check.kind, PrecheckKind::Continuation)
+        || state.pending_end.is_some()
+        || is_social_closing(&state.audio.echo_tracker.recent_text);
+    if check.handle.is_finished()
+        || needs_transcript
+        || should_precheck_utterance(net_speech_samples, check.near_assistant_audio)
         || state
             .dialog
             .attention
-            .should_precheck_for_side_talk(&acoustics, now)
+            .should_precheck_for_side_talk(&check.acoustics, check.captured_at)
     {
-        start_short_check(
-            ctx,
-            state,
-            samples_8k,
-            acoustics,
-            now,
-            near_assistant,
-            net_speech_samples < SHORT_SPEECH_CHECK_SAMPLES,
-        );
+        state.audio.start_precheck(check);
         return;
     }
     state
         .dialog
         .attention
-        .note_directed_user_turn(&acoustics, now);
-    let combined = combine_with_deferred(&mut state.audio.deferred_audio_8k, samples_8k);
-    state.audio.continuation_deadline = None;
-    spawn_background_asr(ctx, state, combined.clone(), near_assistant);
-    enqueue_realtime_audio_turn(ctx, sip_handle, state, combined);
+        .note_directed_user_turn(&check.acoustics, check.captured_at);
+    let (approve, ready) = oneshot::channel();
+    // Keep the conversational context with this recognition, never as authority for a tool.
+    let previous_request = state.previous_request().map(str::to_owned);
+    enqueue_recipient_turn(
+        ctx,
+        sip_handle,
+        state,
+        RecipientInput::UnconfirmedAudio(check.samples_8k.clone(), ready),
+    );
+    state
+        .audio
+        .start_background_asr(check, previous_request, approve);
 }
 
-fn start_short_check(
+fn spawn_recognition(
     ctx: &ConnectedCallContext,
-    state: &mut RealtimeLoopState,
+    state: &RealtimeLoopState,
     samples_8k: Vec<i16>,
-    acoustics: UtteranceAcoustics,
-    captured_at: Instant,
-    near_assistant: bool,
-    is_short_clip: bool,
-) {
-    if let Some(old) = state.audio.short_check.take() {
-        old.handle.abort();
-    }
+) -> AsrTask {
     let strategy = Arc::clone(&state.dialog.strategy);
     let http = ctx.voice_client.http_client().clone();
     let base = ctx.voice_client.llm_base_url().clone();
     let model = ctx.voice_client.llm_model().to_string();
     let cancel = ctx.slot.cancel.child_token();
-    let task_samples = samples_8k.clone();
-    let handle = tokio::spawn(async move {
+    // A preview starts during the listening window. Don't charge that head start
+    // against the time a recognizer normally gets after the utterance ends.
+    let remaining =
+        u32::try_from(state.audio.vad.remaining_hangover_frames()).expect("bounded hangover");
+    let timeout = RECOGNITION_TIMEOUT + RTP_FRAME_INTERVAL * remaining;
+    tokio::spawn(async move {
         strategy
-            .transcribe_pcm_8k(&http, &base, &model, &task_samples, &cancel)
+            .transcribe_pcm_8k(&http, &base, &model, &samples_8k, timeout, &cancel)
             .await
-    });
-    state.audio.short_check = Some(PendingShortCheck {
-        samples_8k,
-        acoustics,
-        captured_at,
-        near_assistant_audio: near_assistant,
-        is_short_clip,
-        handle,
-    });
+    })
 }
 
 pub(super) async fn handle_short_check_result(
     ctx: &ConnectedCallContext,
     sip_handle: &SipCallHandle,
     state: &mut RealtimeLoopState,
-    result: Result<Result<Option<String>, VoiceError>, tokio::task::JoinError>,
+    result: AsrResult,
 ) {
     let Some(check) = state.audio.short_check.take() else {
         return;
     };
+    let current = state.audio.finish_asr(check.handle.id());
     let Ok(Ok(Some(text))) = result else {
-        if !check.is_short_clip {
-            let combined =
-                combine_with_deferred(&mut state.audio.deferred_audio_8k, check.samples_8k);
-            state.audio.continuation_deadline = None;
-            enqueue_realtime_audio_turn(ctx, sip_handle, state, combined);
+        if !matches!(result, Ok(Ok(None) | Err(VoiceError::Cancelled))) {
+            eprintln!("Realtime speech precheck failed; no hang-up authorized by this audio");
+        }
+        if current && !matches!(check.kind, PrecheckKind::Short) && state.pending_end.is_none() {
+            enqueue_recipient_turn(
+                ctx,
+                sip_handle,
+                state,
+                RecipientInput::Audio(check.samples_8k),
+            );
         }
         return;
     };
     if is_ignored_precheck_utterance(state, &text, &check) {
         return;
     }
-    if state.pending_end.is_some() && !is_substantive_reply(&text) {
+    if !current {
         record_user_text(ctx, state, &text).await;
-        if let Some(end) = &mut state.pending_end {
-            end.deadline = tokio::time::Instant::now() + END_CALL_QUIET_GRACE;
-        }
         return;
     }
-    if is_incomplete_utterance(&text) {
-        append_bounded_samples(&mut state.audio.deferred_audio_8k, &check.samples_8k);
-        state.audio.continuation_deadline =
-            Some(tokio::time::Instant::now() + INCOMPLETE_UTTERANCE_DEFER);
-        return;
-    }
-    state.dialog.last_callee_text = Some(text.clone());
-    record_user_text(ctx, state, &text).await;
-    let combined = combine_with_deferred(&mut state.audio.deferred_audio_8k, check.samples_8k);
-    state.audio.continuation_deadline = None;
-    enqueue_realtime_audio_turn(ctx, sip_handle, state, combined);
+    handle_recipient_text(
+        ctx,
+        sip_handle,
+        state,
+        text,
+        check.samples_8k,
+        Some(check.kind),
+        None,
+    )
+    .await;
 }
 
 fn is_ignored_precheck_utterance(
@@ -231,55 +272,26 @@ fn is_ignored_precheck_utterance(
     ) == AttentionDecision::SideConversation
 }
 
-pub(super) async fn record_user_text(
-    ctx: &ConnectedCallContext,
-    state: &mut RealtimeLoopState,
-    text: &str,
-) {
-    state.dialog.conversation.push_callee_utterance(text);
-    sync_shared_transcript(&ctx.slot, state.dialog.conversation.transcript());
-    publish_in_call_card_update(ctx, state.dialog.conversation.transcript()).await;
-}
-
-pub(super) async fn flush_deferred_audio_turn(
+pub(super) fn enqueue_recipient_turn(
     ctx: &ConnectedCallContext,
     sip_handle: &SipCallHandle,
     state: &mut RealtimeLoopState,
+    input: RecipientInput,
 ) {
-    if state.audio.deferred_audio_8k.is_empty() || state.audio.vad.has_pending_speech() {
-        return;
-    }
-    let audio = std::mem::take(&mut state.audio.deferred_audio_8k);
-    spawn_background_asr(ctx, state, audio.clone(), false);
-    enqueue_realtime_audio_turn(ctx, sip_handle, state, audio);
-}
-
-pub(super) fn enqueue_realtime_audio_turn(
-    ctx: &ConnectedCallContext,
-    sip_handle: &SipCallHandle,
-    state: &mut RealtimeLoopState,
-    samples_8k: Vec<i16>,
-) {
-    state.pending_end = None;
-    state.opening_greeting_pending = false;
+    state.supersede_closing();
+    cancel_active_turn(state, sip_handle);
+    state.audio.deferred = None;
     state.opening_window_elapsed = true;
     state.dialog.callee_has_spoken = true;
     if state.dialog.conversation.is_on_hold() && !state.transport_on_hold {
         set_call_hold(&ctx.slot, &mut state.dialog.conversation, false);
         state.audio.vad.set_ivr_mode(false);
     }
-    cancel_active_turn(state, sip_handle);
-    state.pending_turn = Some(RealtimeTurnRequest::Audio {
-        pcm_8k: samples_8k,
-        cancelled_tool_outputs: std::mem::take(&mut state.dialog.cancelled_tool_outputs),
-    });
+    state.queue_reply(input);
 }
 
 pub(super) fn queue_opening_greeting(state: &mut RealtimeLoopState) {
-    if state.transport_on_hold
-        || state.audio.vad.has_pending_speech()
-        || state.audio.short_check.is_some()
-    {
+    if state.waiting_for_recipient() {
         return;
     }
     state.opening_greeting_pending = false;
@@ -292,7 +304,10 @@ pub(super) fn queue_opening_greeting(state: &mut RealtimeLoopState) {
         .filter(|text| !text.is_empty())
     {
         Some(first) => {
-            format!("The call just connected. Open naturally with this greeting: {first}")
+            format!(
+                "The call just connected. Give one warm, brief greeting, then listen. \
+                 Ask at most one question. Guidance: {first}",
+            )
         }
         None => "The call just connected. Greet the other person warmly and briefly.".to_string(),
     };
@@ -307,11 +322,7 @@ pub(super) fn maybe_dispatch_pending_turn(
     sip_handle: &SipCallHandle,
     state: &mut RealtimeLoopState,
 ) {
-    if state.transport_on_hold
-        || state.active_turn.is_some()
-        || state.audio.vad.has_pending_speech()
-        || state.session.is_none()
-    {
+    if state.waiting_for_recipient() || state.active_turn.is_some() || state.session.is_none() {
         return;
     }
     if state.opening_greeting_pending
@@ -339,13 +350,21 @@ fn spawn_realtime_turn(
     parent_cancel: &CancellationToken,
 ) -> ActiveRealtimeTurn {
     let cancel = parent_cancel.child_token();
-    let task_cancel = cancel.clone();
+    let is_reaction = matches!(
+        request,
+        RealtimeTurnRequest::Recipient {
+            input: RecipientInput::Reaction(..),
+            ..
+        },
+    );
     let rtp = sip_handle.clone();
-    let handle =
-        tokio::spawn(
-            async move { execute_realtime_turn(session, request, rtp, task_cancel).await },
-        );
-    ActiveRealtimeTurn { cancel, handle }
+    let handle = tokio::spawn(execute_realtime_turn(session, request, rtp, cancel.clone()));
+    ActiveRealtimeTurn {
+        cancel,
+        is_reaction,
+        handle,
+        discarded_at_start: sip_handle.outbound_playback_state().discarded_frames,
+    }
 }
 
 async fn execute_realtime_turn(
@@ -357,20 +376,19 @@ async fn execute_realtime_turn(
     Box<dyn RealtimeModelSession>,
     Result<RealtimeTurnOutput, VoiceError>,
 ) {
-    let mut emit_frame = |frame: [u8; RTP_FRAME_SAMPLES]| {
-        if !task_cancel.is_cancelled() {
-            rtp.enqueue_pcmu_frames(vec![frame]);
-        }
+    let mut first = true;
+    let mut emit_frame = |frame| {
+        rtp.enqueue_realtime_frame(frame, std::mem::take(&mut first), &task_cancel);
     };
     let result = match request {
-        RealtimeTurnRequest::Audio {
-            pcm_8k,
-            cancelled_tool_outputs,
+        RealtimeTurnRequest::Recipient {
+            input,
+            prior_tool_outputs,
         } => {
-            run_audio_request(
+            run_recipient_request(
                 session.as_mut(),
-                &pcm_8k,
-                &cancelled_tool_outputs,
+                input,
+                &prior_tool_outputs,
                 &task_cancel,
                 &mut emit_frame,
             )
@@ -399,55 +417,39 @@ async fn execute_realtime_turn(
         }
     };
     if let Ok(ref out) = result {
-        if !out.cancelled && out.audio_frames_emitted > 0 {
+        if out.audio_frames_emitted > 0 {
+            rtp.finish_realtime_audio();
             let _ = wait_for_outbound_media_drain(&rtp, &task_cancel).await;
         }
     }
     (session, result)
 }
 
-async fn run_audio_request(
+async fn run_recipient_request(
     session: &mut dyn RealtimeModelSession,
-    pcm_8k: &[i16],
-    cancelled_tool_outputs: &[ToolOutputSubmission],
+    input: RecipientInput,
+    prior_tool_outputs: &[ToolOutputSubmission],
     cancel: &CancellationToken,
     emit_frame: &mut (dyn FnMut([u8; RTP_FRAME_SAMPLES]) + Send),
 ) -> Result<RealtimeTurnOutput, VoiceError> {
-    for cancelled in cancelled_tool_outputs {
-        let mut ignore = |_| {};
-        session
-            .submit_tool_output(
-                &cancelled.call_id,
-                &cancelled.output,
-                false,
-                cancel,
-                &mut ignore,
-            )
-            .await?;
+    if !prior_tool_outputs.is_empty() {
+        submit_tool_outputs_batch(session, prior_tool_outputs, false, cancel, &mut |_| {}).await?;
     }
-    session.run_audio_turn(pcm_8k, cancel, emit_frame).await
-}
-
-fn spawn_background_asr(
-    ctx: &ConnectedCallContext,
-    state: &RealtimeLoopState,
-    samples_8k: Vec<i16>,
-    near_assistant: bool,
-) {
-    let strategy = Arc::clone(&state.dialog.strategy);
-    let http = ctx.voice_client.http_client().clone();
-    let base = ctx.voice_client.llm_base_url().clone();
-    let model = ctx.voice_client.llm_model().to_string();
-    let cancel = ctx.slot.cancel.child_token();
-    let tx = state.audio.bg_asr_tx.clone();
-    tokio::spawn(async move {
-        if let Ok(Some(text)) = strategy
-            .transcribe_pcm_8k(&http, &base, &model, &samples_8k, &cancel)
-            .await
-        {
-            let _ = tx.send((text, near_assistant));
+    match input {
+        RecipientInput::Audio(pcm_8k) => session.run_audio_turn(&pcm_8k, cancel, emit_frame).await,
+        RecipientInput::UnconfirmedAudio(pcm, ready) => {
+            respond_while_recognizing(session, &pcm, ready, cancel, emit_frame).await
         }
-    });
+        RecipientInput::Text(text) => session.run_text_turn(&text, true, cancel, emit_frame).await,
+        RecipientInput::Reaction(reaction) => {
+            session
+                .run_reaction_turn(&reaction, cancel, emit_frame)
+                .await
+        }
+        RecipientInput::AfterClosing(text) => {
+            respond_after_closing(session, &text, cancel, emit_frame).await
+        }
+    }
 }
 
 fn append_bounded_samples(target: &mut Vec<i16>, extra: &[i16]) {
@@ -465,9 +467,7 @@ fn combine_with_deferred(deferred: &mut Vec<i16>, latest: Vec<i16>) -> Vec<i16> 
     combined
 }
 
-pub(super) async fn poll_short_check(
-    slot: &mut Option<PendingShortCheck>,
-) -> Result<Result<Option<String>, VoiceError>, tokio::task::JoinError> {
+pub(super) async fn poll_short_check(slot: &mut Option<PendingShortCheck>) -> AsrResult {
     match slot.as_mut() {
         Some(check) => (&mut check.handle).await,
         None => std::future::pending().await,

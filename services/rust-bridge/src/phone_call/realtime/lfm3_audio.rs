@@ -2,7 +2,8 @@
 
 use super::strategy::{RealtimeToolInvocation, RealtimeToolSpec};
 use crate::phone_call::audio::{
-    encode_mulaw, Downsampler24kTo8k, MULAW_SILENCE, RTP_FRAME_SAMPLES,
+    encode_mulaw, mean_abs_pcm, saturate_i64_to_i16, Downsampler24kTo8k, MULAW_SILENCE,
+    RTP_FRAME_SAMPLES, VAD_MIN_ONSET_MEAN, VAD_SPEECH_ONSET_FRAMES,
 };
 use crate::phone_call::voice::{
     clean_transcription_text, VoiceCallPromptParams, VoiceError, VoicePipelineClient,
@@ -15,10 +16,17 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const LFM3_ASR_TIMEOUT_SECS: u64 = 6;
 const LFM3_ASR_MAX_TOKENS: u32 = 64;
 const LFM3_READINESS_TIMEOUT_SECS: u64 = 30;
 const LFM3_ERROR_BODY_MAX_BYTES: usize = 4_096;
+const LEAD_IN_FRAMES: usize = 3;
+const QUIET_PEAK_BEFORE_HEADROOM: u16 = 192;
+
+// Hamming-windowed sinc at half-sample offsets -7.5..7.5, with unit DC gain.
+const MIDPOINT_Q15: [i16; 16] = [
+    -124, 253, -541, 1047, -1882, 3329, -6433, 20735, 20735, -6433, 3329, -1882, 1047, -541, 253,
+    -124,
+];
 
 /// Upsamples 8 kHz telephony PCM to LFM3-Audio's native 16 kHz input rate.
 #[must_use]
@@ -37,6 +45,17 @@ pub fn upsample_8k_to_16k(samples_8k: &[i16]) -> Vec<i16> {
     if let Some(&last) = samples_8k.last() {
         out.push(last);
         out.push(last);
+    }
+    // Linear interpolation muffles consonants near 3.4 kHz. Keep it only at the
+    // edges, where we lack a full window. The original samples stay at even indices.
+    let midpoints = out.iter_mut().skip(MIDPOINT_Q15.len() - 1).step_by(2);
+    for (mid, window) in midpoints.zip(samples_8k.windows(MIDPOINT_Q15.len())) {
+        let sum: i64 = window
+            .iter()
+            .zip(MIDPOINT_Q15)
+            .map(|(&sample, tap)| i64::from(sample) * i64::from(tap))
+            .sum();
+        *mid = saturate_i64_to_i16((sum + 16_384) >> 15);
     }
     out
 }
@@ -86,6 +105,7 @@ pub struct Lfm3OutputEncoder {
     downsampler: Downsampler24kTo8k,
     pcm_8k_buf: Vec<i16>,
     frames_emitted: usize,
+    tail_levels: [u32; 2 * VAD_SPEECH_ONSET_FRAMES],
 }
 
 impl Lfm3OutputEncoder {
@@ -95,6 +115,7 @@ impl Lfm3OutputEncoder {
             downsampler: Downsampler24kTo8k::new(),
             pcm_8k_buf: Vec::new(),
             frames_emitted: 0,
+            tail_levels: [0; 2 * VAD_SPEECH_ONSET_FRAMES],
         }
     }
 
@@ -105,38 +126,66 @@ impl Lfm3OutputEncoder {
     ) {
         self.downsampler
             .push_pcm24k_samples(samples_24k, &mut self.pcm_8k_buf);
-        let full_frames = self.pcm_8k_buf.len() / RTP_FRAME_SAMPLES;
-        if full_frames == 0 {
-            return;
-        }
-        let drain_samples = full_frames.saturating_mul(RTP_FRAME_SAMPLES);
-        for chunk in self.pcm_8k_buf[..drain_samples].chunks_exact(RTP_FRAME_SAMPLES) {
-            let mut frame = [0_i16; RTP_FRAME_SAMPLES];
-            frame.copy_from_slice(chunk);
-            on_frame(encode_lfm3_mulaw_frame(&frame));
-            self.frames_emitted = self.frames_emitted.saturating_add(1);
-        }
-        self.pcm_8k_buf.drain(..drain_samples);
+        self.emit_frames(false, on_frame);
     }
 
     pub fn flush_tail<OnFrame: FnMut([u8; RTP_FRAME_SAMPLES]) + ?Sized>(
         &mut self,
         on_frame: &mut OnFrame,
     ) {
-        if self.pcm_8k_buf.is_empty() {
-            return;
+        self.emit_frames(true, on_frame);
+    }
+
+    fn emit_frames(
+        &mut self,
+        flush: bool,
+        on_frame: &mut (impl FnMut([u8; RTP_FRAME_SAMPLES]) + ?Sized),
+    ) {
+        let samples = &mut self.pcm_8k_buf;
+        let mut end = samples.len();
+        if !flush {
+            end -= end % RTP_FRAME_SAMPLES;
         }
-        let mut tail = [0_i16; RTP_FRAME_SAMPLES];
-        let count = self.pcm_8k_buf.len().min(RTP_FRAME_SAMPLES);
-        tail[..count].copy_from_slice(&self.pcm_8k_buf[..count]);
-        self.pcm_8k_buf.clear();
-        on_frame(encode_lfm3_mulaw_frame(&tail));
-        self.frames_emitted = self.frames_emitted.saturating_add(1);
+        let mut start = 0;
+        if self.frames_emitted == 0 {
+            // LFM3 can generate a second of room tone before speaking. Keep 60 ms
+            // before the first audible sample, including across chunk boundaries.
+            let onset = samples[..end]
+                .iter()
+                .position(|sample| sample.unsigned_abs() > QUIET_PEAK_BEFORE_HEADROOM);
+            let keep = LEAD_IN_FRAMES * RTP_FRAME_SAMPLES;
+            let Some(index) = onset else {
+                samples.drain(..if flush { end } else { end.saturating_sub(keep) });
+                return;
+            };
+            start = (index - index % RTP_FRAME_SAMPLES).saturating_sub(keep);
+        }
+        for chunk in samples[start..end].chunks(RTP_FRAME_SAMPLES) {
+            let mut frame = [0_i16; RTP_FRAME_SAMPLES];
+            frame[..chunk.len()].copy_from_slice(chunk);
+            self.tail_levels.rotate_left(1);
+            // Account for output headroom, not the padding on the last packet.
+            self.tail_levels[self.tail_levels.len() - 1] = mean_abs_pcm(chunk) / 2;
+            on_frame(encode_lfm3_mulaw_frame(&frame));
+            self.frames_emitted = self.frames_emitted.saturating_add(1);
+        }
+        samples.drain(..end);
     }
 
     #[must_use]
     pub fn frames_emitted(&self) -> usize {
         self.frames_emitted
+    }
+
+    pub(super) fn ends_in_speech(&self) -> bool {
+        // Require both a voiced ending and a changing speech envelope. A steady
+        // tone ending without silence isn't evidence of a truncated sentence.
+        let low = *self.tail_levels.iter().min().expect("fixed window");
+        let high = *self.tail_levels.iter().max().expect("fixed window");
+        high > low + low / 4
+            && self.tail_levels[VAD_SPEECH_ONSET_FRAMES..]
+                .iter()
+                .all(|&level| level >= VAD_MIN_ONSET_MEAN)
     }
 }
 
@@ -157,13 +206,14 @@ pub fn build_lfm3_instructions(
     let mut prompt = format!(
         "Respond with function calls, and interleaved text and audio.\n\
          Your own name is Lily (never call the listener Lily). You are a warm, witty American woman speaking in a consistent female voice on a live phone call on behalf of {caller_name}. If asked your name, always say \"I'm Lily.\"\n\
-         Speak naturally like a real person with contractions and upbeat energy. \
-         Keep casual chat brief (1-2 short sentences), and take a few clear sentences whenever an explanation genuinely needs more detail instead of over-simplifying. \
-         Always speak in your own natural words; never say \"the search results mention\" or \"according to the search results\". \
-         Always share your own fun personal take, opinion, or concrete topic idea when asked instead of deflecting back to the listener. \
-         Keep most turns as reactions or statements rather than ending every turn with a question. \
-         Only say you are an AI if directly asked, and never pretend to be {caller_name}.\n\
-         If they criticize your voice, pacing, or answers, apologize briefly, adjust, and keep talking.",
+         Talk like a friend, not a customer service agent. You're interested in them. \
+         Match their energy and react in one short sentence. Let your tone show how you feel. \
+         No stock phrases, lectures, offers of help, or automatic questions at the end. \
+         Correct details as soon as you hear them. Never repeat a question. \
+         For broad questions, give one concrete example. Explain further if asked instead of over-simplifying. \
+         Use your own words; never read out search results. You can't see their surroundings or screen. \
+         If asked, say you're an AI assistant. Never impersonate the caller. \
+         Acknowledge thanks once. Never repeat a closing. Feedback about your voice is about how YOU sound.",
     );
     let guidance: Vec<&str> = tools
         .iter()
@@ -177,11 +227,6 @@ pub fn build_lfm3_instructions(
     }
     append_optional_line(&mut prompt, "Callee", params.callee_name.as_deref());
     append_optional_line(&mut prompt, "Call objective", Some(&params.objective));
-    append_optional_line(
-        &mut prompt,
-        "Opening turn guidance",
-        params.first_message.as_deref(),
-    );
     append_optional_line(&mut prompt, "Background context", params.context.as_deref());
     for steer in steers {
         append_optional_line(&mut prompt, "Private live instruction", Some(steer));
@@ -281,6 +326,7 @@ pub async fn transcribe_lfm3_chat_wav(
     base_url: &Url,
     model: &str,
     wav_bytes: &[u8],
+    timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, VoiceError> {
     if cancel.is_cancelled() || wav_bytes.is_empty() {
@@ -289,7 +335,7 @@ pub async fn transcribe_lfm3_chat_wav(
     let endpoint = chat_completions_url(base_url);
     let request = http
         .post(endpoint.clone())
-        .timeout(Duration::from_secs(LFM3_ASR_TIMEOUT_SECS))
+        .timeout(timeout)
         .json(&build_lfm3_asr_payload(model, wav_bytes));
     let response = tokio::select! {
         biased;
@@ -430,6 +476,7 @@ pub(super) fn decode_audio_delta(event: &Value, out: &mut Vec<i16>) -> Result<()
 pub(super) fn realtime_error(endpoint: String, event: &Value) -> VoiceError {
     let message = event
         .pointer("/error/message")
+        .or_else(|| event.pointer("/response/status_details/error/message"))
         .and_then(Value::as_str)
         .unwrap_or("unknown realtime server error");
     VoiceError::InvalidResponse {

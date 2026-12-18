@@ -1,5 +1,7 @@
 use crate::phone_call::audio::RTP_FRAME_SAMPLES;
-use crate::phone_call::realtime::farewell::is_mutual_farewell;
+use crate::phone_call::realtime::farewell::{
+    is_mutual_farewell, is_social_closing, recipient_intent, RecipientIntent,
+};
 use crate::phone_call::realtime::registry::RealtimeStrategyRegistry;
 use crate::phone_call::realtime::strategy::{
     BoxFuture, OnPcmuFrame, RealtimeConnectConfig, RealtimeModelSession, RealtimeModelStrategy,
@@ -10,6 +12,7 @@ use crate::phone_call::voice::{VoiceError, VoicePipelineClient, VoicePipelineCon
 use reqwest::Url;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 struct FakeCustomRealtimeSession;
@@ -104,6 +107,7 @@ impl RealtimeModelStrategy for FakeCustomRealtimeStrategy {
         _base_url: &'a Url,
         _model: &'a str,
         _samples_8k: &'a [i16],
+        _timeout: Duration,
         _cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Option<String>, VoiceError>> {
         Box::pin(async { Ok(Some("fake transcript".to_string())) })
@@ -162,6 +166,65 @@ async fn strategy_registry_swaps_models_routing_and_readiness_without_touching_v
 }
 
 #[test]
+fn only_a_direct_refusal_of_more_explanation_requests_quiet() {
+    for text in [
+        "I really don't feel like we need to hear more.",
+        "We don't need to hear any more.",
+        "I do not want to hear more, thanks.",
+    ] {
+        assert!(recipient_intent(text) == RecipientIntent::Quiet, "{text}");
+    }
+    for text in [
+        "I feel like we need to hear more.",
+        "Don't we need to hear more?",
+        "I don't need to hear more, but what about the TV?",
+        "I don't want to hear more about that. Tell me something else.",
+    ] {
+        assert!(recipient_intent(text) == RecipientIntent::Other, "{text}");
+    }
+}
+
+#[test]
+fn a_parting_phrase_can_follow_a_direct_hangup_but_not_turn_feedback_into_one() {
+    for text in [
+        "Okay, please end the call, goodbye.",
+        "Okay, please end the call. Goodbye.",
+        "Could you hang up? Take care.",
+        "Can you hang up, bye?",
+        "End this call, take care!",
+    ] {
+        assert!(recipient_intent(text) == RecipientIntent::HangUp, "{text}");
+    }
+    for text in [
+        "Please don't end the call, goodbye.",
+        "Did you say hang up, bye?",
+        "End the call, goodbye, actually wait.",
+        "End the call, goodbye is the title.",
+        "End the call? Thanks.",
+        "End the call. Goodbye. Actually, wait!",
+    ] {
+        assert!(recipient_intent(text) == RecipientIntent::Other, "{text}");
+    }
+    for text in [
+        "Okay, goodbye.",
+        "End the call? Goodbye.",
+        "I didn't say end the call. Goodbye.",
+        "Please hang up. Actually never mind. Goodbye.",
+    ] {
+        assert!(recipient_intent(text) == RecipientIntent::Goodbye, "{text}");
+    }
+}
+
+#[test]
+fn acknowledging_a_correction_before_continuing_is_not_a_farewell() {
+    assert!(!is_social_closing(
+        "No problem! You're starting on Thursday."
+    ));
+    assert!(is_social_closing("No problem!"));
+    assert!(is_social_closing("No problem! Have a great day!"));
+}
+
+#[test]
 fn harness_farewell_and_precheck_helpers_handle_edge_cases() {
     assert!(is_mutual_farewell(
         Some("Goodbye."),
@@ -183,6 +246,16 @@ fn harness_farewell_and_precheck_helpers_handle_edge_cases() {
         Some("How is white chocolate made?"),
         "Have a great day!",
     ));
+    for feedback in [
+        "Why did you hang up?",
+        "Please don't hang up.",
+        "Did you say goodbye?",
+    ] {
+        assert!(
+            !is_mutual_farewell(Some(feedback), "Goodbye!"),
+            "{feedback}",
+        );
+    }
 
     assert!(should_precheck_utterance(24_000, true));
     assert!(!should_precheck_utterance(48_000, true));

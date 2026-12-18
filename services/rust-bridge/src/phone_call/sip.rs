@@ -49,6 +49,8 @@ const CALL_EVENT_CHANNEL_CAPACITY: usize = 64;
 const REORDER_WINDOW_SLOTS: usize = 3;
 const REORDER_FLUSH_TIMEOUT: Duration = Duration::from_millis(60);
 const MAX_SILENCE_GAP_FILL: u16 = 16;
+const REALTIME_LEAD_FRAMES: usize = 8;
+const MAX_REALTIME_PREFILL_TICKS: usize = 40;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SipError {
@@ -1784,6 +1786,7 @@ enum QueuedDtmfStep {
 #[derive(Debug)]
 struct OutboundMediaState {
     voice_queue: VecDeque<[u8; PCMU_FRAME_BYTES]>,
+    realtime_prefill_ticks: Option<usize>,
     dtmf_queue: VecDeque<QueuedDtmfStep>,
     outbound_playing: bool,
     was_playing_voice: bool,
@@ -1797,6 +1800,7 @@ impl Default for OutboundMediaState {
     fn default() -> Self {
         Self {
             voice_queue: VecDeque::new(),
+            realtime_prefill_ticks: None,
             dtmf_queue: VecDeque::new(),
             outbound_playing: false,
             was_playing_voice: false,
@@ -1805,6 +1809,23 @@ impl Default for OutboundMediaState {
             remote_media: None,
             discarded_voice_frames: 0,
         }
+    }
+}
+
+impl OutboundMediaState {
+    fn next_voice_frame(&mut self) -> Option<[u8; PCMU_FRAME_BYTES]> {
+        if let Some(waited) = self.realtime_prefill_ticks {
+            // Start once generation is 160 ms ahead of the RTP clock. A slower
+            // stream gets more runway, but never wait more than 800 ms for it.
+            if waited < MAX_REALTIME_PREFILL_TICKS
+                && self.voice_queue.len() < waited + REALTIME_LEAD_FRAMES
+            {
+                self.realtime_prefill_ticks = Some(waited + 1);
+                return None;
+            }
+            self.realtime_prefill_ticks = None;
+        }
+        self.voice_queue.pop_front()
     }
 }
 
@@ -1910,7 +1931,7 @@ fn spawn_rtp_media_tasks(
                             )
                         }
                     }
-                } else if let Some(voice_frame) = state.voice_queue.pop_front() {
+                } else if let Some(voice_frame) = state.next_voice_frame() {
                     state.active_dtmf_timestamp = None;
                     let marker = !state.was_playing_voice;
                     state.was_playing_voice = true;
@@ -2094,13 +2115,40 @@ impl SipCallHandle {
         if frames.is_empty() {
             return;
         }
+        self.enqueue_voice(frames.into_iter(), false, None);
+    }
+
+    pub(super) fn enqueue_realtime_frame(
+        &self,
+        frame: [u8; PCMU_FRAME_BYTES],
+        first: bool,
+        cancel: &CancellationToken,
+    ) {
+        self.enqueue_voice(std::iter::once(frame), first, Some(cancel));
+    }
+
+    fn enqueue_voice(
+        &self,
+        frames: impl ExactSizeIterator<Item = [u8; PCMU_FRAME_BYTES]>,
+        first_realtime_frame: bool,
+        cancel: Option<&CancellationToken>,
+    ) {
         let mut state = lock_unpoisoned(&self.media_state);
-        if state.remote_media.as_ref().is_some_and(SdpAnswer::on_hold) {
+        if cancel.is_some_and(CancellationToken::is_cancelled)
+            || state.remote_media.as_ref().is_some_and(SdpAnswer::on_hold)
+        {
             state.discarded_voice_frames =
                 state.discarded_voice_frames.saturating_add(frames.len());
             return;
         }
+        if first_realtime_frame && state.voice_queue.is_empty() {
+            state.realtime_prefill_ticks = Some(0);
+        }
         state.voice_queue.extend(frames);
+    }
+
+    pub(super) fn finish_realtime_audio(&self) {
+        lock_unpoisoned(&self.media_state).realtime_prefill_ticks = None;
     }
 
     pub fn clear_outbound_audio(&self) -> OutboundPlaybackSnapshot {
@@ -2110,6 +2158,7 @@ impl SipCallHandle {
         let prev_frame = state.current_outbound_pcmu;
         state.discarded_voice_frames = state.discarded_voice_frames.saturating_add(cleared_frames);
         state.voice_queue.clear();
+        state.realtime_prefill_ticks = None;
         state.outbound_playing = false;
         state.was_playing_voice = false;
         state.current_outbound_pcmu = [PCMU_SILENCE_BYTE; PCMU_FRAME_BYTES];
@@ -3176,6 +3225,7 @@ fn apply_remote_media(state: &Mutex<OutboundMediaState>, offer: SdpAnswer) -> Si
             .discarded_voice_frames
             .saturating_add(state.voice_queue.len());
         state.voice_queue.clear();
+        state.realtime_prefill_ticks = None;
         state.dtmf_queue.clear();
         state.outbound_playing = false;
         state.was_playing_voice = false;

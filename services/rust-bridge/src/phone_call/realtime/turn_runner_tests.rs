@@ -1,7 +1,7 @@
 use super::super::lfm3_strategy::Lfm3AudioStrategy;
 use super::super::state::{
-    PendingShortCheck, RealtimeAudioState, RealtimeDialogState, RealtimeLoopState,
-    RealtimeTurnRequest,
+    DeferredUtterance, PendingShortCheck, PrecheckKind, RealtimeAudioState, RealtimeDialogState,
+    RealtimeLoopState, RealtimeTurnRequest,
 };
 use super::super::tools::RealtimeToolRegistry;
 use super::{
@@ -65,6 +65,7 @@ fn opening_state(first_message: Option<&str>) -> RealtimeLoopState {
             prompt_params,
             callee_has_spoken: false,
             last_callee_text: None,
+            delivery_topic: None,
             pending_tools: None,
             cancelled_tool_outputs: Vec::new(),
             attention: RoomAttentionTracker::new("Caller"),
@@ -99,7 +100,7 @@ async fn opening_greeting_waits_for_available_audio_and_uses_configured_text() {
     assert!(pending_speech.opening_greeting_pending);
 
     let mut pending_check = opening_state(Some("Hello."));
-    pending_check.audio.short_check = Some(PendingShortCheck {
+    pending_check.audio.start_precheck(PendingShortCheck {
         samples_8k: Vec::new(),
         acoustics: UtteranceAcoustics {
             active_p50_mean: 0,
@@ -109,12 +110,22 @@ async fn opening_greeting_waits_for_available_audio_and_uses_configured_text() {
         },
         captured_at: Instant::now(),
         near_assistant_audio: false,
-        is_short_clip: true,
+        kind: PrecheckKind::Short,
         handle: tokio::spawn(async { Ok::<Option<String>, VoiceError>(None) }),
     });
     queue_opening_greeting(&mut pending_check);
     assert!(pending_check.pending_turn.is_none());
     assert!(pending_check.opening_greeting_pending);
+
+    let mut incomplete = opening_state(Some("Hello."));
+    incomplete.audio.deferred = Some(DeferredUtterance {
+        samples_8k: vec![900],
+        text: "I need to".to_string(),
+        deadline: tokio::time::Instant::now(),
+    });
+    queue_opening_greeting(&mut incomplete);
+    assert!(incomplete.pending_turn.is_none());
+    assert!(incomplete.opening_greeting_pending);
 
     let mut configured = opening_state(Some("  Good morning.  "));
     queue_opening_greeting(&mut configured);
@@ -128,7 +139,7 @@ async fn opening_greeting_waits_for_available_audio_and_uses_configured_text() {
     };
     assert_eq!(
         prompt,
-        "The call just connected. Open naturally with this greeting: Good morning.",
+        "The call just connected. Give one warm, brief greeting, then listen. Ask at most one question. Guidance: Good morning.",
     );
     assert!(force_audio);
 

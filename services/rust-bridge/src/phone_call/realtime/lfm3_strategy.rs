@@ -3,16 +3,19 @@
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "lfm3_strategy_tests.rs"]
-pub(super) mod tests;
+pub(in crate::phone_call) mod tests;
+
+#[path = "lfm3_response.rs"]
+mod response;
 
 use super::lfm3_audio::{
-    build_lfm3_instructions, decode_audio_delta, derive_realtime_ws_url, encode_wav_16k_mono,
-    parse_raw_tool_calls, probe_lfm3_server_readiness, realtime_error,
-    synthesize_lfm3_filler_frames, transcribe_lfm3_chat_wav, upsample_8k_to_16k, Lfm3OutputEncoder,
+    build_lfm3_instructions, derive_realtime_ws_url, encode_wav_16k_mono, parse_raw_tool_calls,
+    probe_lfm3_server_readiness, realtime_error, synthesize_lfm3_filler_frames,
+    transcribe_lfm3_chat_wav, upsample_8k_to_16k, Lfm3OutputEncoder,
 };
 use super::strategy::{
     BoxFuture, OnPcmuFrame, RealtimeConnectConfig, RealtimeModelSession, RealtimeModelStrategy,
-    RealtimeTurnOutput,
+    RealtimeReaction, RealtimeToolInvocation, RealtimeTurnOutput,
 };
 use crate::phone_call::audio::RTP_FRAME_SAMPLES;
 use crate::phone_call::voice::{is_loopback_base_url, VoiceError, VoicePipelineClient};
@@ -29,8 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_LFM3_AUDIO_MODEL: &str = "LiquidAI/LFM3-Audio-2B-GGUF:Q8_0";
 const REALTIME_CONNECT_TIMEOUT_SECS: u64 = 15;
-const REALTIME_SETUP_TIMEOUT_SECS: u64 = 15;
-const REALTIME_CANCEL_DRAIN_MS: u64 = 1_500;
+const REALTIME_EVENT_TIMEOUT: Duration = Duration::from_secs(15);
 const REALTIME_AUDIO_APPEND_SAMPLES: usize = 3_200; // 200 ms @ 16 kHz
 
 type RealtimeWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -79,7 +81,7 @@ impl RealtimeModelStrategy for Lfm3AudioStrategy {
                     .collect(),
             );
             let session =
-                Lfm3RealtimeSession::connect(&config.base_url, &instructions, tools, cancel)
+                Lfm3RealtimeSession::connect(&config.voice_client, &instructions, tools, cancel)
                     .await?;
             Ok(Box::new(session) as Box<dyn RealtimeModelSession>)
         })
@@ -91,11 +93,12 @@ impl RealtimeModelStrategy for Lfm3AudioStrategy {
         base_url: &'a Url,
         model: &'a str,
         samples_8k: &'a [i16],
+        timeout: Duration,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Option<String>, VoiceError>> {
         Box::pin(async move {
             let wav = encode_wav_16k_mono(&upsample_8k_to_16k(samples_8k));
-            transcribe_lfm3_chat_wav(http, base_url, model, &wav, cancel).await
+            transcribe_lfm3_chat_wav(http, base_url, model, &wav, timeout, cancel).await
         })
     }
 
@@ -113,15 +116,18 @@ impl RealtimeModelStrategy for Lfm3AudioStrategy {
 pub struct Lfm3RealtimeSession {
     endpoint: String,
     ws: RealtimeWs,
+    voice: VoicePipelineClient,
+    call_cancel: CancellationToken,
 }
 
 impl Lfm3RealtimeSession {
     pub async fn connect(
-        base_url: &Url,
+        voice: &VoicePipelineClient,
         instructions: &str,
         tools: Value,
         cancel: &CancellationToken,
     ) -> Result<Self, VoiceError> {
+        let base_url = voice.llm_base_url();
         if !is_loopback_base_url(base_url) {
             return Err(VoiceError::InvalidEndpointUrl {
                 field: "llm_base_url",
@@ -131,10 +137,13 @@ impl Lfm3RealtimeSession {
         let ws_url = derive_realtime_ws_url(base_url);
         let endpoint = ws_url.to_string();
         let (ws, _) = connect_ws_bounded(&ws_url, &endpoint, cancel).await?;
-        let mut session = Self { endpoint, ws };
-        session
-            .wait_for_event_type("session.created", cancel)
-            .await?;
+        let mut session = Self {
+            endpoint,
+            ws,
+            voice: voice.clone(),
+            call_cancel: cancel.clone(),
+        };
+        session.wait_for_event_type("session.created").await?;
         session
             .send_initial_session_update(instructions, tools, cancel)
             .await?;
@@ -162,7 +171,8 @@ impl Lfm3RealtimeSession {
             cancel,
         )
         .await?;
-        self.wait_for_event_type("session.updated", cancel).await
+        self.wait_for_event_type("session.updated").await?;
+        Ok(())
     }
 
     async fn send_json(
@@ -173,10 +183,16 @@ impl Lfm3RealtimeSession {
         if cancel.is_cancelled() {
             return Err(VoiceError::Cancelled);
         }
+        // A turn may stop before a send, but not halfway through a response.create:
+        // the provider could already be generating a response we would never drain.
         let text = payload.to_string();
         tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(VoiceError::Cancelled),
+            () = self.call_cancel.cancelled() => Err(VoiceError::Cancelled),
+            () = tokio::time::sleep(REALTIME_EVENT_TIMEOUT) => Err(VoiceError::InvalidResponse {
+                endpoint: self.endpoint.clone(),
+                reason: "realtime WebSocket send timed out".to_string(),
+            }),
             res = self.ws.send(Message::Text(text.into())) => res.map_err(|err| VoiceError::InvalidResponse {
                 endpoint: self.endpoint.clone(),
                 reason: format!("realtime WebSocket send failed: {err}"),
@@ -223,13 +239,9 @@ impl Lfm3RealtimeSession {
         }
     }
 
-    async fn wait_for_event_type(
-        &mut self,
-        expected: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), VoiceError> {
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(REALTIME_SETUP_TIMEOUT_SECS);
+    async fn wait_for_event_type(&mut self, expected: &str) -> Result<Value, VoiceError> {
+        let deadline = tokio::time::Instant::now() + REALTIME_EVENT_TIMEOUT;
+        let cancel = self.call_cancel.clone();
         loop {
             let event = tokio::select! {
                 biased;
@@ -240,11 +252,11 @@ impl Lfm3RealtimeSession {
                         reason: format!("timed out waiting for realtime event {expected}"),
                     });
                 }
-                res = self.recv_event(cancel) => res?,
+                res = self.recv_event(&cancel) => res?,
             };
             let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
             if event_type == expected {
-                return Ok(());
+                return Ok(event);
             }
             if event_type == "error" {
                 return Err(realtime_error(self.endpoint.clone(), &event));
@@ -252,74 +264,41 @@ impl Lfm3RealtimeSession {
         }
     }
 
-    async fn collect_response(
+    async fn start_text_turn(
         &mut self,
+        text: &str,
+        force_audio: bool,
         cancel: &CancellationToken,
-        on_pcmu_frame: OnPcmuFrame<'_>,
-    ) -> Result<RealtimeTurnOutput, VoiceError> {
-        let mut spoken_text = String::new();
-        let mut encoder = Lfm3OutputEncoder::new();
-        let mut samples_buf: Vec<i16> = Vec::new();
-        loop {
-            let event = match self.recv_event(cancel).await {
-                Ok(ev) => ev,
-                Err(VoiceError::Cancelled) => {
-                    self.cancel_and_drain().await;
-                    return Ok(RealtimeTurnOutput {
-                        spoken_text: spoken_text.trim().to_string(),
-                        tool_calls: Vec::new(),
-                        audio_frames_emitted: encoder.frames_emitted(),
-                        cancelled: true,
-                    });
-                }
-                Err(err) => return Err(err),
-            };
-            match event.get("type").and_then(Value::as_str).unwrap_or("") {
-                "response.output_text.delta" | "response.output_audio_transcript.delta" => {
-                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                        spoken_text.push_str(delta);
-                    }
-                }
-                "response.output_audio.delta" | "response.audio.delta" => {
-                    decode_audio_delta(&event, &mut samples_buf)?;
-                    if !samples_buf.is_empty() {
-                        encoder.push_pcm24k(&samples_buf, on_pcmu_frame);
-                    }
-                }
-                "response.done" => {
-                    return Ok(finish_done_event(
-                        &event,
-                        spoken_text,
-                        &mut encoder,
-                        on_pcmu_frame,
-                    ));
-                }
-                "error" => return Err(realtime_error(self.endpoint.clone(), &event)),
-                _ => {}
-            }
-        }
+    ) -> Result<(), VoiceError> {
+        self.send_json(
+            &json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": text }],
+                },
+            }),
+            cancel,
+        )
+        .await?;
+        self.send_json(&response_create_payload(force_audio), cancel)
+            .await
     }
 
-    async fn cancel_and_drain(&mut self) {
-        let cancel_msg = json!({ "type": "response.cancel" }).to_string();
-        let _ = self.ws.send(Message::Text(cancel_msg.into())).await;
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(REALTIME_CANCEL_DRAIN_MS);
-        let noop = CancellationToken::new();
-        loop {
-            let next = tokio::select! {
-                () = tokio::time::sleep_until(deadline) => break,
-                res = self.recv_event(&noop) => res,
-            };
-            let Ok(event) = next else {
-                break;
-            };
-            if matches!(
-                event.get("type").and_then(Value::as_str),
-                Some("response.done" | "error"),
-            ) {
-                break;
-            }
+    async fn cancel_and_drain(&mut self) -> Result<Vec<RealtimeToolInvocation>, VoiceError> {
+        // Even response.created can still be in flight. Don't hand this socket to
+        // the next turn until the old response has reached its terminal event.
+        self.send_json(
+            &json!({ "type": "response.cancel" }),
+            &self.call_cancel.clone(),
+        )
+        .await?;
+        let done = self.wait_for_event_type("response.done").await?;
+        match done["response"]["status"].as_str() {
+            Some("completed") => Ok(parse_raw_tool_calls(&done)),
+            Some("cancelled" | "incomplete") => Ok(Vec::new()),
+            _ => Err(realtime_error(self.endpoint.clone(), &done)),
         }
     }
 }
@@ -334,7 +313,7 @@ impl RealtimeModelSession for Lfm3RealtimeSession {
         Box::pin(async move {
             let pcm_16k = upsample_8k_to_16k(pcm_8k);
             if pcm_16k.is_empty() {
-                return Ok(empty_turn_output());
+                return Ok(RealtimeTurnOutput::default());
             }
             self.send_json(&json!({ "type": "input_audio_buffer.clear" }), cancel)
                 .await?;
@@ -356,7 +335,7 @@ impl RealtimeModelSession for Lfm3RealtimeSession {
                 .await?;
             self.send_json(&json!({ "type": "response.create" }), cancel)
                 .await?;
-            self.collect_response(cancel, on_pcmu_frame).await
+            self.collect_response(cancel, on_pcmu_frame, None).await
         })
     }
 
@@ -368,21 +347,20 @@ impl RealtimeModelSession for Lfm3RealtimeSession {
         on_pcmu_frame: OnPcmuFrame<'a>,
     ) -> BoxFuture<'a, Result<RealtimeTurnOutput, VoiceError>> {
         Box::pin(async move {
-            self.send_json(
-                &json!({
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{ "type": "input_text", "text": user_text }],
-                    },
-                }),
-                cancel,
-            )
-            .await?;
-            let request = response_create_payload(force_audio);
-            self.send_json(&request, cancel).await?;
-            self.collect_response(cancel, on_pcmu_frame).await
+            self.start_text_turn(user_text, force_audio, cancel).await?;
+            self.collect_response(cancel, on_pcmu_frame, None).await
+        })
+    }
+
+    fn run_reaction_turn<'a>(
+        &'a mut self,
+        reaction: &'a RealtimeReaction,
+        cancel: &'a CancellationToken,
+        on_pcmu_frame: OnPcmuFrame<'a>,
+    ) -> BoxFuture<'a, Result<RealtimeTurnOutput, VoiceError>> {
+        Box::pin(async move {
+            self.start_text_turn(&reaction.prompt, true, cancel).await?;
+            self.collect_reaction(reaction, cancel, on_pcmu_frame).await
         })
     }
 
@@ -408,11 +386,11 @@ impl RealtimeModelSession for Lfm3RealtimeSession {
             )
             .await?;
             if !request_spoken_reply {
-                return Ok(empty_turn_output());
+                return Ok(RealtimeTurnOutput::default());
             }
             self.send_json(&response_create_payload(true), cancel)
                 .await?;
-            self.collect_response(cancel, on_pcmu_frame).await
+            self.collect_response(cancel, on_pcmu_frame, None).await
         })
     }
 }
@@ -449,15 +427,6 @@ async fn connect_ws_bounded(
     }
 }
 
-fn empty_turn_output() -> RealtimeTurnOutput {
-    RealtimeTurnOutput {
-        spoken_text: String::new(),
-        tool_calls: Vec::new(),
-        audio_frames_emitted: 0,
-        cancelled: false,
-    }
-}
-
 fn response_create_payload(force_audio: bool) -> Value {
     if force_audio {
         json!({
@@ -471,21 +440,26 @@ fn response_create_payload(force_audio: bool) -> Value {
 
 fn finish_done_event(
     event: &Value,
-    spoken_text: String,
+    mut spoken_text: String,
     encoder: &mut Lfm3OutputEncoder,
     on_pcmu_frame: OnPcmuFrame<'_>,
 ) -> RealtimeTurnOutput {
-    let status = event
-        .pointer("/response/status")
-        .and_then(Value::as_str)
-        .unwrap_or("completed");
-    let cancelled = status == "cancelled";
-    if !cancelled {
+    let completed = event.pointer("/response/status").and_then(Value::as_str) == Some("completed");
+    let tool_calls = if completed {
         encoder.flush_tail(&mut |frame| on_pcmu_frame(frame));
+        parse_raw_tool_calls(event)
+    } else {
+        Vec::new()
+    };
+    // Text can lead the voice by entire sentences even at a "completed" event.
+    let cancelled = !completed || (tool_calls.is_empty() && encoder.ends_in_speech());
+    if encoder.frames_emitted() == 0 && !spoken_text.is_empty() {
+        eprintln!("Realtime model produced text without audio; not recording it as speech");
+        spoken_text.clear();
     }
     RealtimeTurnOutput {
         spoken_text: spoken_text.trim().to_string(),
-        tool_calls: parse_raw_tool_calls(event),
+        tool_calls,
         audio_frames_emitted: encoder.frames_emitted(),
         cancelled,
     }

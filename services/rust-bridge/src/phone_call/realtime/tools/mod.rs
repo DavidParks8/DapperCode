@@ -38,6 +38,12 @@ pub struct ActiveToolTask {
 
 pub enum ToolDispatch {
     Immediate(ToolOutcome),
+    /// Close the invocation with a machine-readable result, then guide speech separately.
+    ReplyInstead {
+        call_id: String,
+        output: String,
+        prompt: String,
+    },
     Async {
         task: ActiveToolTask,
         filler: Option<FillerClip>,
@@ -48,6 +54,8 @@ pub enum ToolDispatch {
 /// their own side effects directly without a closed effect enum in the tool loop.
 pub trait ToolHost: Send {
     fn callee_has_spoken(&self) -> bool;
+
+    fn last_callee_text(&self) -> Option<&str>;
 
     fn assistant_spoke_in_turn(&self) -> bool;
 
@@ -73,6 +81,15 @@ pub trait RealtimeTool: Send + Sync {
 
     fn spec(&self) -> RealtimeToolSpec;
 
+    /// Start optional preparation after a spoken turn, without blocking the call.
+    fn warm_up(
+        &self,
+        _strategy: &Arc<dyn RealtimeModelStrategy>,
+        _voice: &VoicePipelineClient,
+        _cancel: &CancellationToken,
+    ) {
+    }
+
     fn dispatch(
         self: Arc<Self>,
         invocation: RealtimeToolInvocation,
@@ -90,20 +107,23 @@ pub struct RealtimeToolRegistry {
 
 impl RealtimeToolRegistry {
     #[must_use]
-    pub fn with_default_phone_tools(
-        strategy: Arc<dyn RealtimeModelStrategy>,
-        voice_client: VoicePipelineClient,
-        cancel: CancellationToken,
-    ) -> Self {
+    pub fn with_default_phone_tools() -> Self {
         let mut registry = Self::default();
         registry.register(Arc::new(send_dtmf::SendDtmfTool));
-        registry.register(Arc::new(web_search::WebSearchTool::new(
-            strategy,
-            voice_client,
-            cancel,
-        )));
+        registry.register(Arc::new(web_search::WebSearchTool::default()));
         registry.register(Arc::new(end_call::EndCallTool));
         registry
+    }
+
+    pub fn warm_up(
+        &self,
+        strategy: &Arc<dyn RealtimeModelStrategy>,
+        voice: &VoicePipelineClient,
+        cancel: &CancellationToken,
+    ) {
+        for tool in &self.ordered {
+            tool.warm_up(strategy, voice, cancel);
+        }
     }
 
     pub fn register(&mut self, tool: Arc<dyn RealtimeTool>) {

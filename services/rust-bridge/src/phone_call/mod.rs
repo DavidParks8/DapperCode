@@ -65,6 +65,7 @@ const MAX_STEER_INSTRUCTION_BYTES: usize = 4_096;
 const MAX_CONTEXT_BYTES: usize = 8_192;
 const MAX_LIVE_TRANSCRIPT_BYTES: usize = 24 * 1024;
 const MAX_REPORT_BODY_BYTES: usize = 32 * 1024;
+const PARTIAL_SPEECH: &str = "[partially spoken sentence]";
 const MAX_KV_VALUE_BYTES: usize = 1_024;
 const HANGUP_SETTLE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_SETTLE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1827,7 +1828,7 @@ impl SpokenTurnProgress {
             {
                 spoken.push(clause.as_str());
             } else if *start_frame < played_frames {
-                spoken.push("[partially spoken sentence]");
+                spoken.push(PARTIAL_SPEECH);
                 break;
             }
         }
@@ -2136,19 +2137,37 @@ const DANGLING_CONTINUATION_WORDS: &[&str] = &[
     "does", "dont", "for", "from", "had", "has", "have", "how", "i", "if", "im", "in", "into",
     "is", "isnt", "it", "its", "just", "like", "my", "of", "on", "or", "our", "should", "so",
     "that", "thats", "the", "their", "these", "they", "this", "those", "to", "uh", "um", "was",
-    "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "would", "you",
-    "your", "youre",
+    "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "would", "your",
+    "youre",
 ];
 pub(super) const INCOMPLETE_UTTERANCE_DEFER: Duration = Duration::from_millis(1_600);
 
+fn is_question_stem(tokens: &[String]) -> bool {
+    let mut words = tokens
+        .iter()
+        .map(String::as_str)
+        .skip_while(|word| matches!(*word, "um" | "uh" | "uhm" | "hey" | "please"));
+    if !matches!(words.next(), Some("can" | "could" | "would")) || words.next() != Some("you") {
+        return false;
+    }
+    if words.next() != Some("tell") || words.next() != Some("me") {
+        return false;
+    }
+    matches!(
+        words.next(),
+        None | Some("what" | "why" | "when" | "where" | "who" | "how"),
+    ) && words.next().is_none()
+}
+
+fn quiet_media_timeout(vad: &TelephonyVad) -> Duration {
+    let hangover = u32::try_from(vad.hangover_frames()).expect("bounded hangover");
+    // Include the last voiced packet itself. Otherwise the timer races the packet
+    // following 39 silent frames, before VAD has actually seen 40 frames of quiet.
+    sip::RTP_FRAME_INTERVAL * hangover.saturating_add(1)
+}
+
 pub(super) fn is_incomplete_utterance(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.ends_with('?') || trimmed.ends_with('!') {
-        return false;
-    }
     if trimmed.ends_with("...") {
         return true;
     }
@@ -2156,6 +2175,27 @@ pub(super) fn is_incomplete_utterance(text: &str) -> bool {
     let Some(last) = tokens.last() else {
         return false;
     };
+    // ASR often punctuates a thinking pause as the end of the question.
+    if is_question_stem(&tokens) {
+        return true;
+    }
+    if trimmed.ends_with('?') || trimmed.ends_with('!') {
+        return false;
+    }
+    if last == "you" {
+        return matches!(
+            tokens.iter().rev().nth(1).map(String::as_str),
+            None | Some("can" | "could" | "would" | "did" | "do" | "will" | "if" | "when" | "and"),
+        );
+    }
+    if matches!(last.as_str(), "that" | "it")
+        && matches!(
+            tokens.iter().rev().nth(1).map(String::as_str),
+            Some("do" | "doing" | "try" | "trying" | "hear"),
+        )
+    {
+        return false;
+    }
     if DANGLING_CONTINUATION_WORDS.contains(&last.as_str()) {
         return true;
     }
@@ -2492,13 +2532,15 @@ async fn run_connected_call(mut ctx: ConnectedCallContext) {
                     echo_tracker.note_outbound_audio(now);
                 }
                 let outbound_mean = mulaw_frame_mean_abs(&frame.outbound_pcmu);
-                if mulaw_frame_mean_abs(&frame.inbound_pcmu)
-                    >= vad.speech_threshold(frame.outbound_playing, outbound_mean)
-                {
+                let event = vad.process_mulaw_frame(
+                    &frame.inbound_pcmu,
+                    frame.outbound_playing,
+                    outbound_mean,
+                );
+                if vad.last_frame_voiced() {
                     let speech_started = speech_quiet_deadline.is_none();
                     continuation_deadline = None;
-                    let hangover = u32::try_from(vad.hangover_frames()).expect("VAD hangover is bounded");
-                    speech_quiet_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(20) * hangover);
+                    speech_quiet_deadline = Some(tokio::time::Instant::now() + quiet_media_timeout(&vad));
                     if speech_started
                         && !conversation.is_on_hold()
                         && active_turn.is_none()
@@ -2507,11 +2549,7 @@ async fn run_connected_call(mut ctx: ConnectedCallContext) {
                         publish_in_call_card_update(&ctx, conversation.transcript()).await;
                     }
                 }
-                match vad.process_mulaw_frame(
-                    &frame.inbound_pcmu,
-                    frame.outbound_playing,
-                    outbound_mean,
-                ) {
+                match event {
                     Some(VadEvent::BargeIn) => {
                         if !conversation.is_on_hold() {
                             set_call_activity(&ctx.slot, CallActivity::RecipientSpeaking);

@@ -11,6 +11,8 @@ pub(crate) mod tools;
 pub(in crate::phone_call) use harness::run_connected_realtime_call;
 pub(crate) use lfm3_strategy::DEFAULT_LFM3_AUDIO_MODEL;
 
+mod personal;
+mod recipient;
 mod state;
 mod tool_loop;
 mod turn_runner;

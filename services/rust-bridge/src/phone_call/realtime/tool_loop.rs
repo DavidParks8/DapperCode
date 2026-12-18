@@ -5,7 +5,7 @@
 #[path = "tool_loop_tests.rs"]
 pub(super) mod tests;
 
-use super::state::{RealtimeLoopState, RealtimeTurnRequest, ToolOutputSubmission};
+use super::state::{RealtimeLoopState, RealtimeTurnRequest, RecipientInput, ToolOutputSubmission};
 use super::strategy::{RealtimeModelSession, RealtimeToolInvocation, RealtimeTurnOutput};
 use super::tools::{
     ActiveToolTask, FillerClip, RealtimeToolRegistry, ToolDispatch, ToolExecutionContext, ToolHost,
@@ -30,6 +30,7 @@ pub(super) type ToolJoinResult = Result<ToolOutcome, tokio::task::JoinError>;
 pub(super) struct PendingToolBatch {
     completed: Vec<ToolOutputSubmission>,
     request_spoken_reply: bool,
+    reply_prompt: Option<String>,
     active: Vec<ActiveToolTask>,
 }
 
@@ -74,6 +75,13 @@ impl PendingToolBatch {
         if self.completed.is_empty() {
             return None;
         }
+        // A real result in a mixed batch takes precedence over a skipped tool's suggestion.
+        if let Some(prompt) = self.reply_prompt.filter(|_| !self.request_spoken_reply) {
+            return Some(RealtimeTurnRequest::Recipient {
+                input: RecipientInput::Text(prompt),
+                prior_tool_outputs: self.completed,
+            });
+        }
         Some(RealtimeTurnRequest::ToolOutputs {
             outputs: self.completed,
             request_spoken_reply: self.request_spoken_reply,
@@ -98,6 +106,7 @@ pub(super) fn dispatch_tool_batch(
     let mut completed = Vec::new();
     let mut active = Vec::new();
     let mut request_spoken_reply = false;
+    let mut reply_prompt = None;
     let mut filler = None;
     let mut tool_ctx = ToolExecutionContext {
         http,
@@ -112,6 +121,16 @@ pub(super) fn dispatch_tool_batch(
                     call_id: outcome.call_id,
                     output: outcome.output,
                 });
+            }
+            ToolDispatch::ReplyInstead {
+                call_id,
+                output,
+                prompt,
+            } => {
+                completed.push(ToolOutputSubmission { call_id, output });
+                if !tool_ctx.host.assistant_spoke_in_turn() {
+                    reply_prompt = Some(prompt);
+                }
             }
             ToolDispatch::Async {
                 task,
@@ -128,6 +147,7 @@ pub(super) fn dispatch_tool_batch(
         batch: PendingToolBatch {
             completed,
             request_spoken_reply,
+            reply_prompt,
             active,
         },
         filler,
@@ -145,6 +165,10 @@ struct CallToolHost<'a> {
 impl ToolHost for CallToolHost<'_> {
     fn callee_has_spoken(&self) -> bool {
         self.state.dialog.callee_has_spoken
+    }
+
+    fn last_callee_text(&self) -> Option<&str> {
+        self.state.dialog.directed_callee_text()
     }
 
     fn assistant_spoke_in_turn(&self) -> bool {
@@ -231,12 +255,10 @@ fn store_dispatched_batch(
         return;
     }
     if let Some(clip) = dispatched.filler {
-        let now = Instant::now();
         state
             .audio
             .echo_tracker
-            .record_assistant_speech(clip.text, now);
-        state.audio.last_outbound_at = Some(now);
+            .record_assistant_speech(clip.text, Instant::now());
         sip_handle.enqueue_pcmu_frames(clip.frames);
     }
     state.dialog.pending_tools = Some(dispatched.batch);
@@ -291,12 +313,7 @@ pub(super) async fn submit_tool_outputs_batch(
     cancel: &CancellationToken,
     emit_frame: &mut (dyn FnMut([u8; RTP_FRAME_SAMPLES]) + Send),
 ) -> Result<RealtimeTurnOutput, VoiceError> {
-    let mut last_out = RealtimeTurnOutput {
-        spoken_text: String::new(),
-        tool_calls: Vec::new(),
-        audio_frames_emitted: 0,
-        cancelled: false,
-    };
+    let mut last_out = RealtimeTurnOutput::default();
     let last_idx = outputs.len().saturating_sub(1);
     for (idx, item) in outputs.iter().enumerate() {
         last_out = session

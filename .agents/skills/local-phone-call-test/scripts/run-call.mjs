@@ -28,9 +28,8 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '../../../..');
 const ACP_DRIVER_PATH = path.join(SCRIPT_DIR, 'acp-call-driver.mjs');
 
 export const DEFAULT_OBJECTIVE =
-  'Have a natural, open-ended phone conversation with the user about whatever topic they want to talk about. Listen carefully, respond concisely and naturally like a real person on a phone call, and keep the conversation going until they say they are ready to wrap up.';
-export const DEFAULT_FIRST_MESSAGE =
-  "Hi! We can talk about whatever you want today — what's on your mind?";
+  'Have a relaxed conversation about whatever the listener wants. Let them lead, including pauses, until they want to wrap up.';
+export const DEFAULT_FIRST_MESSAGE = "Hey! What's on your mind?";
 export const DEFAULT_CALLEE_NAME = 'User';
 export const DEFAULT_PHONE_NUMBER = '+15550000002';
 export const DEFAULT_CALLER_ID = '+15550000001';

@@ -41,10 +41,10 @@ node .agents/skills/local-phone-call-test/scripts/run-call.mjs \
 
 By default, the runner:
 
-1. Uses the deterministic default realtime speech-to-speech model:
+1. Uses the default realtime speech-to-speech model:
    `LiquidAI/LFM3-Audio-2B-GGUF:Q8_0` (`voice=female`) over local `llama.cpp` `/v1/realtime`
-   WebSocket (~400–550 ms first-audio latency, ~2.15 GB RAM, native `send_dtmf` / `end_call`
-   tool calling), while picking up `userDisplayName` from desktop `config.json`. Pass
+   WebSocket with native tool calling, while picking up `userDisplayName` from desktop
+   `config.json`. Pass
    `--use-saved-voice` to inherit saved voice settings from `config.json`, or use CLI flags
    to override any field.
 2. Auto-starts a managed, isolated `llama serve` instance on an ephemeral loopback port (or reuses
@@ -54,8 +54,9 @@ By default, the runner:
    isolated production `dappercode-bridge` on ephemeral loopback ports with random ephemeral
    credentials.
 4. Triggers `start_phone_call` deterministically through a minimal ACP driver (`acp-call-driver.mjs`)
-   with an open-ended objective and greeting ("talk about whatever you want"), then auto-approves
-   the local test call modal on the bridge WebSocket—no phone or manual approval needed.
+   with a relaxed, listener-led objective and opening guidance ("Hey! What's on your mind?"),
+   then auto-approves the local test call modal on the bridge WebSocket—no phone or manual
+   approval needed.
 5. Streams live status changes and transcript turns to the terminal. During the call:
    - Speak into your Mac microphone and listen on your speakers. For clean local speakerphone
      tests, use headphones or moderate speaker volume—macOS `baresip` `coreaudio` has no built-in
@@ -100,22 +101,63 @@ Each run writes a self-contained bundle to the output directory (default
 
 When the user hands you a call bundle directory (or asks you to analyze the latest run):
 
-1. Read `transcript.md` and `transcript.json` first, then inspect `events.jsonl` for exact
-   inter-turn latencies, barge-in interruptions (`[interrupted]`), hold transitions, and errors.
+1. Read `transcript.md` and `transcript.json` first, then inspect `events.jsonl` for publication
+   times, barge-in interruptions (`[interrupted]`), hold transitions, and errors. If a recording
+   ended before the reports were written, use `transcript.line` events and the WAVs.
 2. Check audio health from `transcript.json` (`audio.tracks.ai` and `audio.tracks.user`):
    - Very low `user` RMS / `nonSilentRatio` suggests microphone gain or CoreAudio input issues.
    - High `clippedSamples` indicates PCMU headroom clipping (`services/rust-bridge/src/phone_call/audio.rs`).
-   - Compare `user.wav` against the transcribed user turns (re-transcribing `user.wav` with an
-     independent local recognizer when helpful) to separate **STT errors** from **LLM reasoning
-     issues**.
+   - Listen to both `user.wav` and `ai.wav` or transcribe them independently **offline**. Compare
+     the words actually spoken on each side with the report. Check missing endings, repetition,
+     unexpected filler and which speaker a correction refers to.
+   - Measure response gaps on the synchronized tracks from the end of recipient speech to the
+     first audible assistant syllable. Align WAV time zero with `rtp.started`, not process start.
 3. Map concrete failure modes back to the owning layer:
-   - **Latency / warm-up / timeouts / streaming:** `services/rust-bridge/src/phone_call/voice.rs`
-   - **Turn-taking, VAD, barge-in, hold, steering, premature hang-up:** `services/rust-bridge/src/phone_call/mod.rs`
-   - **Prompting, tone, brevity, role adherence, structured `phone_turn` schema:** `services/rust-bridge/src/phone_call/voice.rs`
-   - **Telephone filtering, headroom, PCMU encode/decode:** `services/rust-bridge/src/phone_call/audio.rs`
-   - **SIP signaling, RTP pacing, hold/re-INVITE:** `services/rust-bridge/src/phone_call/sip.rs`
-4. Verify any fix with unit/regression tests and a fresh recorded run using the same flags so before
-   and after bundles are directly comparable.
+   - Under `services/rust-bridge/src/phone_call/realtime/`: `lfm3_strategy.rs` (provider session),
+     `lfm3_response.rs` (native drafts, selected statements and streamed reactions),
+     `lfm3_audio.rs` (model instructions, ASR and output encoding), `harness.rs`, `turn_runner.rs`
+     and `recipient.rs` (turn timing, recognition, corrections and interruption), `farewell.rs`
+     and `tools/` (closing and actions).
+   - Under `services/rust-bridge/src/phone_call/`: `audio.rs` (VAD, echo and PCMU), `sip.rs`
+     (signaling and RTP pacing), `mod.rs` and `voice.rs` (shared logic and separate
+     transcription/dialogue/synthesis pipeline).
+4. Add a regression test and replay the recorded inputs with the same objective and opening.
+   Use `local-e2e-validation` for isolated loopback replays, not a live microphone. Also try
+   an unfamiliar topic. Correct a detail, then ask about it several turns later. Compare news
+   about the listener with news about someone else. If their sister is moving, who is excited
+   and who will miss whom? Request "more feeling" after both happy and sad news, then ask for
+   a demonstration. Check what the voice conveys, not just keywords or a wider pitch range.
+
+## Learnings
+
+- Realtime text can run a sentence ahead of speech, and the first model audio chunk may contain
+  only room tone. A transcript can show two opening questions while only one made it to RTP.
+  Provider first-audio latency and transcript timestamps are **not** the listener's response gap.
+- LFM3 can also **say extra words** absent from the text. For repeated speech, compare the
+  native 24 kHz draft, any separately rendered reaction and the 8 kHz audio received over RTP
+  before blaming packet replay. Ask for `stream: true` on `/v1/audio/speech`; otherwise the
+  local provider can buffer the whole statement.
+- A different word in offline recognition isn't proof of packet loss. For ambiguous speech,
+  apply the 24-to-8 kHz FIR, lead-in trimming, half-amplitude headroom and mu-law round trip to
+  the actual playback source. Check that the resulting samples appear once in `ai.wav`. For a
+  clipped two-part answer, check that neither part played before the replacement.
+- For choppy speech, align individual 20 ms frames. If they all arrive in order but there is
+  extra silence and a new RTP marker mid-word, the playback queue ran dry. Compare chunk
+  arrival times to the RTP clock. Try delaying the second chunk by 160 ms after just 60 ms of
+  speech, and check for uninterrupted audio as well as a prompt start on fast streams.
+- For a slow greeting, time **all** local speech requests against the first realtime reply.
+  Even unplayed search phrases compete for model slots. Verify the greeting finishes before
+  the first filler synthesis starts, and that the phrases are still prepared once per call.
+- For a misheard short request, compare the 8 kHz caller track with the 16 kHz ASR input.
+  Align the caller's first 100 ms with the even samples of the recognition WAV. A correct
+  answer can hide a lost first word when a reply starts near the end of the 700 ms echo guard.
+  Replay the same speech at different 20 ms offsets: linear interpolation can lose consonants
+  even when no packets are missing. Check "Please end the call" against "Please don't end the
+  call" and "Please send the card" rather than accepting ambiguous transcripts as commands.
+- For a missing turn, trace `response.create`, `response.cancel` and `response.done` in order.
+  Even `response.created` can arrive after cancellation. Delay the old terminal event past
+  1.5 seconds and verify the next reply is spoken exactly once. Withhold it entirely to check
+  both explicit failure and a listener-requested hang-up during the wait.
 
 ## Self-Test
 

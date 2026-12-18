@@ -383,13 +383,91 @@ request within 30 seconds. This catches missing dialogue models and incompatible
 before dialing. None of the preparation replies are spoken, executed as phone actions, or added
 to the call history. Preparation time is separate from connected-call duration.
 
-The voice assistant waits through incomplete replies and ordinary pauses. Single-word
-transcriptions are provisional and cannot authorize autonomous hang-up, even if the model invents a
-completed outcome. Otherwise a spoken closing and two-second quiet grace period are required. A
-short reply such as "Bye" or a noise burst after the closing still ends the call; a substantive
-reply or user steering cancels the hang-up and gives the assistant another turn, even when a
-later one-word fragment is queued behind the correction. User hang-up and remote disconnect
-always work.
+The voice assistant waits through incomplete replies and ordinary pauses. The speech detector
+learns low room noise after silent startup packets so the greeting can play. During playback and
+for 700 ms after the last audible speech, it checks microphone input against the recent outgoing
+audio pattern. Trailing room tone doesn't extend that window and mask a quick "Thanks!"
+If there's no echo, the detector keeps counting speech that starts just before the window closes.
+It can also keep a possible first syllable for another 700 ms while waiting for more speech,
+without letting that syllable alone interrupt the assistant.
+If it measures an echo delay, it can hear replies in gaps between returning syllables instead of
+discarding the start of a reply. Headphones still help in a noisy room.
+
+LFM3 converts 8 kHz phone audio to 16 kHz for both recognition and conversation. A short
+interpolation filter preserves the higher frequencies that help distinguish consonants.
+On realtime calls the assistant can start recognizing speech after 240 ms of quiet without
+taking the turn. If speech resumes, it discards the preview. The preview doesn't shorten
+the normal 800 ms pause or the six-second recognition budget after it. For longer utterances
+the assistant can also start generating a reply while recognition finishes. The bridge holds
+back playback and tool actions. If the recipient starts speaking again before the reply is
+released, the bridge cancels it rather than talking over them.
+
+The realtime assistant waits briefly for a continuation after an unfinished question such as
+"Can you tell me...". It recognizes the joined audio if more words arrive and answers from
+the combined transcript. Otherwise it reuses the first transcript. The opening guidance applies
+only when the call connects. If the recipient missed the end of a sentence, the assistant can
+repeat the last point. If it's unclear where to resume after repeating a question, it can ask
+how much the recipient heard before the dropout instead of restarting the greeting.
+It uses corrections and feedback about its own delivery to guide the next spoken turn. If the
+recipient asks to hear a change, the assistant tries it rather than coaching the recipient or
+asking them to rate its voice.
+
+Personal updates (even after "Guess what?"), questions about earlier details ("What day did I
+say I start?") and conversational requests like "Any ideas for keeping that tradition going?"
+or "What do you know about Minecraft?" should get a direct response,
+without a search or a spoken "One sec." For suggestions and questions about what the recipient
+said, the assistant uses the recognized question directly instead of interpreting the audio
+again. When someone says they'll miss a person or time together, the assistant aims for a
+gentle response rather than repeating their words or jumping to advice. If they ask for
+ideas next, the suggestion can take distance into account. Explicit lookups and requests for
+current information can still use web search. Only after the first spoken reply does the bridge
+prepare phrases for searches, so their synthesis doesn't compete with the greeting. Searches can
+run without a phrase if none is ready yet.
+
+For personal news, corrections, brief acknowledgements and requests to hear a change in delivery,
+LFM3 can draft a reply privately and stream just the first complete statement in the configured
+voice. When asking where to resume after a dropout, it streams one new question instead.
+This keeps extra questions, echoed requests and words repeated only in the draft audio off the
+call. If synthesis fails before playback, the bridge can use a completed, tool-free original
+reply that passes the conversation checks. It never restarts the draft over a partial reply.
+A correction such as "I meant Tuesday, not Monday" can update an unambiguous detail in the
+story used for delivery. If the recipient follows an achievement with "I'm proud of myself,"
+the assistant keeps what they did in mind both when reacting and when asked for more feeling.
+A new disclosure replaces that context. It doesn't rewrite the transcript or authorize call actions.
+
+"Thank you" is a complete turn. The assistant acknowledges it briefly without adding an
+offer of help. If the entire draft just echoes the thanks, LFM3 voices "You're welcome!" instead.
+If the recipient declines to clarify, the assistant acknowledges that without
+restarting the conversation. After a closing, another acknowledgement doesn't prompt another farewell.
+A follow-up is answered from the recognized words, with repeated welcomes and farewells
+suppressed before playback even when the wording changes.
+
+On realtime calls, the assistant can end the call only when the current recipient transcript
+indicates a farewell, an explicit request to stop the call, a refusal to continue the call, a
+wrong number, or an emergency. A model's proposed reason, a previous turn's transcript, or a
+question like "Why did you cut off?" is not enough. The assistant answers the question instead
+of reading back an explanation of a denied hang-up. A direct "End the call" stops playback
+and starts the hang-up grace period without waiting for a model-generated goodbye, even if
+the recipient adds "Goodbye" as a separate sentence. "Stop talking" and "We don't need to
+hear more" silence the assistant without hanging up. A standalone "Can you still hear me?"
+gets a short confirmation, not an
+earlier request for clarification. If the recipient also asks a substantive question, the
+assistant handles the whole request normally. On the separate
+transcription/dialogue/synthesis pipeline, single-word transcriptions remain provisional and
+cannot authorize autonomous hang-up.
+
+After a spoken closing, the bridge waits for two seconds of quiet. If the recipient starts
+speaking during that window, the bridge waits for the utterance and its transcription before
+deciding. A short reply such as "Bye" or a noise burst need not reopen the conversation.
+A substantive reply can reopen a conversational goodbye. After a direct hang-up request,
+unrelated room speech alone doesn't reopen the line; a question, a correction such as "Wait,
+don't hang up", or user steering can. User hang-up and remote disconnect always work.
+
+When cancelling a realtime reply, LFM3 waits for its `response.done` before starting another
+reply on the same WebSocket. A provider error or a missing terminal event (15-second wait)
+fails the call rather than silently losing the next reply. A direct request to end the call
+still observes the normal quiet grace without waiting for the provider to acknowledge
+cancellation.
 
 Ordinary mobile steering lets the sentence already being spoken finish, then discards subsequent
 superseded speech and actions. An explicit instruction such as "stop speaking" interrupts
@@ -397,7 +475,22 @@ immediately, as do recipient barge-in and hang-up. Barge-in also clears queued i
 A temporary synthesis gap does not turn ordinary
 steering into an immediate interruption. Interrupted history includes only fully played sentences;
 an unfinished sentence is represented as `[partially spoken sentence] [interrupted]`, not as if
-the recipient heard its complete text. Earlier completed answers remain in the history.
+the recipient heard its complete text. Realtime audio lacks word timestamps, so an interrupted
+realtime response uses this marker rather than quoting generated text still queued for playback.
+LFM3 trims quiet audio before speech, not pauses within a reply. To keep a late audio chunk
+from splitting a word, realtime playback starts when generation gets 160 ms ahead of the
+phone's playback clock. The bridge releases the queue sooner if the reply finishes and caps
+the wait at 800 ms. Interruptions discard the queued audio.
+
+The bridge doesn't report text without audio as spoken. When LFM3 sends two short statements
+before the first audio packet, the bridge can hold them for up to one second to check the
+ending. If the provider
+reports completion mid-syllable, the bridge can synthesize both parts together before the
+recipient hears anything. Normal streaming resumes if more text arrives or the buffer reaches
+three seconds of audio. The bridge never replays an answer that already started. It marks
+incomplete output and likely mid-speech cutoffs as interrupted. This is an estimate, not
+word-level alignment; use the outgoing recording when checking what actually played. Earlier
+completed answers remain in the history.
 
 Completed recipient utterances remain ordered while transcription runs; a later correction no
 longer replaces pending audio. The backlog is bounded, and an overflow fails explicitly rather
@@ -512,6 +605,10 @@ server on `http://127.0.0.1:8000/v1` serving `LiquidAI/LFM3-Audio-2B-GGUF:Q8_0` 
 brew install llama.cpp
 llama serve -hf LiquidAI/LFM3-Audio-2B-GGUF:Q8_0 --host 127.0.0.1 --port 8000 --temp 0 -np 2
 ```
+
+Keep two inference slots available so recognition or streaming synthesis can overlap realtime
+generation. The local server also handles recognition via `/v1/chat/completions` and streams
+24 kHz PCM via `/v1/audio/speech` with `stream: true`.
 
 To use a custom OpenAI-compatible HTTP endpoint instead (for example an Ollama-only setup with
 `gemma4:e4b` for `/v1/audio/transcriptions` and `phonon` with `--tts-voice Harper` for

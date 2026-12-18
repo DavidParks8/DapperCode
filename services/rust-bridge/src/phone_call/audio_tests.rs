@@ -25,7 +25,7 @@ pub(in crate::phone_call) fn encode_mulaw_frame(
     out
 }
 
-fn generate_sine_pcm(
+pub(in crate::phone_call) fn generate_sine_pcm(
     freq_hz: u32,
     sample_rate_hz: u32,
     amplitude: i16,
@@ -313,6 +313,107 @@ fn vad_preserves_300ms_preroll_and_emits_after_hangover_in_normal_and_ivr_modes(
 }
 
 #[test]
+fn vad_learns_room_noise_after_silent_startup_without_blocking_the_greeting() {
+    let mut vad = TelephonyVad::new();
+    for _ in 0..30 {
+        vad.process_frame(&[0; RTP_FRAME_SAMPLES], false, 0);
+    }
+    for level in [320, 306, 330, 333, 402, 337, 296, 333, 295, 320, 328, 329]
+        .into_iter()
+        .cycle()
+        .take(100)
+    {
+        assert_eq!(
+            vad.process_frame(&[level; RTP_FRAME_SAMPLES], false, 0),
+            None,
+        );
+    }
+    assert!(
+        !vad.has_pending_speech(),
+        "steady room noise is not a reply",
+    );
+    for _ in 0..VAD_SPEECH_ONSET_FRAMES {
+        vad.process_frame(&[1_000; RTP_FRAME_SAMPLES], false, 0);
+    }
+    assert!(
+        vad.is_in_speech(),
+        "a real answer still defers the greeting",
+    );
+}
+
+#[test]
+fn vad_rejects_amplified_delayed_playback_but_allows_independent_interruptions() {
+    let mut vad = TelephonyVad::new();
+    // A speakerphone returned the last syllable about 470 ms late at twice the sent level.
+    let sent: [u32; 20] = [
+        110, 220, 590, 740, 250, 80, 320, 410, 557, 909, 1083, 1066, 1163, 1122, 1162, 1230, 1099,
+        1070, 1040, 1045,
+    ];
+    for frame in 0_usize..43 {
+        let outbound = sent.get(frame).copied().unwrap_or(250);
+        let returned = frame.checked_sub(24).map_or(0, |i| sent[i] + sent[i + 1]);
+        let mic = [i16::try_from(returned).unwrap(); RTP_FRAME_SAMPLES];
+        assert_eq!(
+            vad.process_frame(&mic, true, outbound),
+            None,
+            "frame {frame}",
+        );
+    }
+    assert!(!vad.last_frame_voiced());
+    assert!(!vad.is_in_speech());
+    for _ in 1..VAD_BARGE_IN_ONSET_FRAMES {
+        assert_eq!(
+            vad.process_frame(&[3_800; RTP_FRAME_SAMPLES], true, 250),
+            None,
+        );
+    }
+    assert_eq!(
+        vad.process_frame(&[3_800; RTP_FRAME_SAMPLES], true, 250),
+        Some(VadEvent::BargeIn),
+    );
+}
+
+#[test]
+fn vad_keeps_the_start_of_a_reply_over_the_delayed_playback_tail() {
+    let mut vad = TelephonyVad::new();
+    let audio = [
+        420, 180, 750, 820, 540, 300, 650, 800, 360, 240, 510, 720, 440, 210, 410, 790, 710, 190,
+        350, 600,
+    ];
+    // Establish a 460 ms speakerphone return. A quiet gap precedes the last loud syllable.
+    for frame in 0_usize..43 {
+        let sent = audio
+            .get(frame)
+            .copied()
+            .unwrap_or(if frame < 40 { 0 } else { 1_200 });
+        let echo = frame.checked_sub(23).map_or(0, |i| audio[i] * 2);
+        assert_eq!(
+            vad.process_frame(
+                &[echo; RTP_FRAME_SAMPLES],
+                true,
+                u32::try_from(sent).unwrap()
+            ),
+            None,
+        );
+    }
+    assert!(!vad.is_in_speech());
+    for _ in 0..12 {
+        vad.process_frame(&[950; RTP_FRAME_SAMPLES], false, 0);
+    }
+    for _ in 0..25 {
+        vad.process_frame(&[0; RTP_FRAME_SAMPLES], false, 0);
+    }
+    for _ in 0..10 {
+        vad.process_frame(&[1_200; RTP_FRAME_SAMPLES], false, 0);
+    }
+    let Some(VadEvent::UtteranceComplete(samples)) = vad.finish_after_media_quiet() else {
+        panic!("the recipient's reply must reach recognition");
+    };
+    assert_eq!(samples[0], 950, "lost the first words in the echo guard");
+    assert_eq!(samples.last(), Some(&1_200));
+}
+
+#[test]
 fn vad_rejects_outbound_echo_and_triggers_barge_in_on_sustained_loud_speech() {
     let mut vad = TelephonyVad::new();
     let outbound_mean_abs: u32 = 3_600;
@@ -578,6 +679,101 @@ fn vad_rejects_delayed_speakerphone_echo_after_outbound_playback_ends() {
     }
     assert!(!vad.is_in_speech());
     assert!(!vad.has_pending_speech());
+}
+
+#[test]
+fn vad_hears_a_short_reply_when_the_voice_ends_in_room_tone() {
+    let mut vad = TelephonyVad::new();
+    let silence = [0_i16; RTP_FRAME_SAMPLES];
+    for _ in 0..30 {
+        vad.process_frame(&silence, true, 1_200);
+    }
+    // Quiet PCM at the end of the reply shouldn't restart the 700 ms echo window.
+    for _ in 0..20 {
+        vad.process_frame(&silence, true, 8);
+    }
+    for _ in 0..7 {
+        vad.process_frame(&silence, false, 0);
+    }
+    // 20 ms mean levels of a quick "Thanks!" on the telephone.
+    for level in [
+        4, 12, 21, 453, 2624, 1981, 1770, 1605, 1092, 876, 731, 725, 601, 623, 538, 442, 414, 486,
+        455, 348, 329, 209, 90,
+    ] {
+        assert_eq!(
+            vad.process_frame(&[level; RTP_FRAME_SAMPLES], false, 0),
+            None,
+        );
+    }
+    let mut event = None;
+    for _ in 0..VAD_DEFAULT_HANGOVER_FRAMES {
+        if let Some(done) = vad.process_frame(&silence, false, 0) {
+            assert!(event.replace(done).is_none());
+        }
+    }
+    let Some(VadEvent::UtteranceComplete(samples)) = event else {
+        panic!("the short reply never reached recognition");
+    };
+    assert!(samples.contains(&2624), "the first syllable was lost");
+}
+
+#[test]
+fn vad_keeps_a_first_word_straddling_the_end_of_echo_protection() {
+    // Received 20 ms levels for "Which city ...". The first vowel can straddle the
+    // guard boundary or fade below the echo threshold just before the guard ends.
+    let question = [
+        401, 1732, 2471, 5097, 5551, 3985, 1398, 557, 337, 748, 937, 470, 261, 218, 201, 179, 218,
+        851, 3949, 5742, 4258, 925, 209, 258, 1653, 4145, 3551, 3960, 1985, 1185, 875, 1222, 3913,
+        5848, 5377, 4037, 2105, 1632, 3290, 3090, 2516, 2642, 3072, 3100, 2038,
+    ];
+    let silence = [0; RTP_FRAME_SAMPLES];
+    for remaining in 0..=VAD_ECHO_TAIL_FRAMES {
+        let mut vad = TelephonyVad::new();
+        vad.process_frame(&silence, true, 403);
+        for _ in 0..VAD_ECHO_TAIL_FRAMES - remaining {
+            vad.process_frame(&silence, false, 0);
+        }
+        for level in question {
+            assert_eq!(
+                vad.process_frame(&[level; RTP_FRAME_SAMPLES], false, 0),
+                None,
+            );
+        }
+        let Some(VadEvent::UtteranceComplete(samples)) = vad.finish_after_media_quiet() else {
+            panic!("question not detected");
+        };
+        let heard: Vec<_> = samples
+            .chunks_exact(RTP_FRAME_SAMPLES)
+            .map(|f| f[0])
+            .collect();
+        assert!(
+            heard.ends_with(&question),
+            "lost the first word with {remaining} guarded frames: {heard:?}",
+        );
+    }
+}
+
+#[test]
+fn vad_discards_an_unconfirmed_echo_tail_prefix_before_a_later_turn() {
+    let mut vad = TelephonyVad::new();
+    let silence = [0; RTP_FRAME_SAMPLES];
+    vad.process_frame(&silence, true, 1_200);
+    for level in [2_800, 2_700, 2_300, 1_900, 950, 700, 600] {
+        assert_eq!(
+            vad.process_frame(&[level; RTP_FRAME_SAMPLES], false, 0),
+            None,
+        );
+    }
+    assert!(!vad.has_pending_speech(), "don't lower the echo threshold");
+    for _ in 0..VAD_DEFAULT_HANGOVER_FRAMES {
+        assert_eq!(vad.process_frame(&silence, false, 0), None);
+    }
+    start_speech_before_playback(&mut vad);
+    let Some(VadEvent::UtteranceComplete(samples)) = vad.finish_after_media_quiet() else {
+        panic!("missing later turn");
+    };
+    assert_eq!(samples.len(), VAD_PREROLL_SAMPLES + RTP_FRAME_SAMPLES);
+    assert!(!samples.contains(&950));
 }
 
 #[test]

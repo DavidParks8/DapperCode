@@ -8,16 +8,19 @@ pub(super) mod tests;
 use super::{
     spawn_async_tool, FillerClip, RealtimeTool, ToolDispatch, ToolExecutionContext, ToolOutcome,
 };
+use crate::phone_call::realtime::personal;
+use crate::phone_call::realtime::recipient::voice_feedback_guidance;
 use crate::phone_call::realtime::strategy::{
     RealtimeModelStrategy, RealtimeToolInvocation, RealtimeToolSpec,
 };
 use crate::phone_call::voice::VoicePipelineClient;
+use crate::phone_call::{is_question_stem, normalize_echo_tokens};
 use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -32,19 +35,20 @@ const MAX_SNIPPET_CHARS: usize = 240;
 const MAX_RESULTS: usize = 3;
 const SEARCH_FILLER_PHRASES: &[&str] = &["One sec.", "Let me check.", "Hold on, checking."];
 
+#[derive(Default)]
 pub(super) struct SearchFillerBank {
     clips: Arc<StdMutex<Vec<FillerClip>>>,
     next_idx: AtomicUsize,
 }
 
 impl SearchFillerBank {
-    pub(super) fn start_warming(
+    fn start_warming(
         strategy: Arc<dyn RealtimeModelStrategy>,
         voice_client: VoicePipelineClient,
         cancel: CancellationToken,
     ) -> Self {
-        let clips = Arc::new(StdMutex::new(Vec::new()));
-        let task_clips = Arc::clone(&clips);
+        let bank = Self::default();
+        let task_clips = Arc::clone(&bank.clips);
         tokio::spawn(async move {
             for &phrase in SEARCH_FILLER_PHRASES {
                 if cancel.is_cancelled() {
@@ -63,10 +67,7 @@ impl SearchFillerBank {
                 }
             }
         });
-        Self {
-            clips,
-            next_idx: AtomicUsize::new(0),
-        }
+        bank
     }
 
     pub(super) fn next_clip(&self) -> Option<FillerClip> {
@@ -79,24 +80,13 @@ impl SearchFillerBank {
     }
 }
 
+#[derive(Default)]
 pub struct WebSearchTool {
-    fillers: SearchFillerBank,
+    fillers: OnceLock<SearchFillerBank>,
     last_query: StdMutex<Option<String>>,
 }
 
 impl WebSearchTool {
-    #[must_use]
-    pub fn new(
-        strategy: Arc<dyn RealtimeModelStrategy>,
-        voice_client: VoicePipelineClient,
-        cancel: CancellationToken,
-    ) -> Self {
-        Self {
-            fillers: SearchFillerBank::start_warming(strategy, voice_client, cancel),
-            last_query: StdMutex::new(None),
-        }
-    }
-
     fn is_duplicate_and_record(&self, normalized: &str) -> bool {
         if normalized.is_empty() {
             return false;
@@ -117,11 +107,26 @@ impl RealtimeTool for WebSearchTool {
         "web_search"
     }
 
+    fn warm_up(
+        &self,
+        strategy: &Arc<dyn RealtimeModelStrategy>,
+        voice: &VoicePipelineClient,
+        cancel: &CancellationToken,
+    ) {
+        self.fillers.get_or_init(|| {
+            SearchFillerBank::start_warming(
+                Arc::clone(strategy),
+                voice.clone(),
+                cancel.child_token(),
+            )
+        });
+    }
+
     fn spec(&self) -> RealtimeToolSpec {
         RealtimeToolSpec {
             name: self.name(),
-            description: "Search the web for specific external facts, game mechanics, recipes, trivia, or current events you do not know. Do NOT use for casual chat, opinions, your name, or complaints.",
-            prompt_guidance: Some("Use web_search ONLY for specific external facts, game mechanics, recipes, trivia, or current events you do not know (never for casual chat, choosing dinner, opinions, your name, or complaints)."),
+            description: "Look up current information or a specific fact you cannot answer from memory. Not for general conversation or topic introductions.",
+            prompt_guidance: Some("Use web_search ONLY for current information, explicit lookups, or a specific fact you don't know. Answer broad questions and casual conversation yourself."),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -140,6 +145,13 @@ impl RealtimeTool for WebSearchTool {
         invocation: RealtimeToolInvocation,
         ctx: &mut ToolExecutionContext<'_>,
     ) -> ToolDispatch {
+        if let Some(prompt) = ctx.host.last_callee_text().and_then(conversational_reply) {
+            return ToolDispatch::ReplyInstead {
+                call_id: invocation.call_id,
+                output: r#"{"skipped":true}"#.to_string(),
+                prompt,
+            };
+        }
         let raw_query = invocation
             .arguments
             .get("query")
@@ -153,7 +165,7 @@ impl RealtimeTool for WebSearchTool {
                 request_spoken_reply: false,
             });
         }
-        let filler = self.fillers.next_clip();
+        let filler = self.fillers.get().and_then(SearchFillerBank::next_clip);
         let http = ctx.http.clone();
         let query = raw_query.to_string();
         let call_id = invocation.call_id.clone();
@@ -169,6 +181,33 @@ impl RealtimeTool for WebSearchTool {
         });
         ToolDispatch::Async { task, filler }
     }
+}
+
+fn conversational_reply(text: &str) -> Option<String> {
+    let tokens = normalize_echo_tokens(text);
+    let words = tokens.join(" ");
+    if let Some(guidance) = voice_feedback_guidance(&words) {
+        return Some(guidance.to_string());
+    }
+    if let Some(prompt) = personal::reaction_prompt(text, &words) {
+        return Some(prompt);
+    }
+    if is_question_stem(&tokens) || matches!(words.as_str(), "what" | "sorry what" | "huh") {
+        return Some(
+            "The question is unclear. Briefly ask what they meant instead of guessing.".to_string(),
+        );
+    }
+    if personal::requests_lookup(&words) {
+        return None;
+    }
+    if let Some(guidance) = personal::follow_up(&words, None)
+        .or_else(|| words.contains(" did i ").then_some(personal::RECALL))
+    {
+        return Some(format!("Recipient: {text}\n{guidance}"));
+    }
+    (words.contains("what you know about ") || words.contains("what do you know about ")).then(|| {
+        "Answer the listener from what you know. Give one concrete example in a single sentence under 15 words.".to_string()
+    })
 }
 
 /// Executes a bounded factual web search for the realtime voice model, returning natural plain-text notes.
@@ -211,7 +250,7 @@ pub(super) async fn execute_web_search_with_endpoints(
 
 fn format_search_notes(snippets: &[String]) -> String {
     let mut out = String::from(
-        r#"Background notes (answer naturally in your own words without saying "search results"):"#,
+        r#"Background notes (pick the one useful detail and answer in your own words in one or two short sentences; do not read out the list or say "search results"):"#,
     );
     for snippet in snippets {
         out.push_str("\n- ");

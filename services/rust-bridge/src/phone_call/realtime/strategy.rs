@@ -6,6 +6,7 @@ use reqwest::Url;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub type BoxFuture<'a, Output> = Pin<Box<dyn Future<Output = Output> + Send + 'a>>;
@@ -43,7 +44,7 @@ pub struct RealtimeToolInvocation {
     pub arguments: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RealtimeTurnOutput {
     pub spoken_text: String,
     pub tool_calls: Vec<RealtimeToolInvocation>,
@@ -51,10 +52,29 @@ pub struct RealtimeTurnOutput {
     pub cancelled: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReactionKind {
+    Statement,
+    Redelivery,
+    ResumeQuestion,
+}
+
+pub struct RealtimeReaction {
+    pub prompt: String,
+    pub recipient: String,
+    pub previous: String,
+    pub kind: ReactionKind,
+}
+
+impl RealtimeReaction {
+    pub fn repeats_previous(&self) -> bool {
+        self.kind == ReactionKind::Redelivery && !self.previous.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RealtimeConnectConfig {
-    pub base_url: Url,
-    pub model: String,
+    pub voice_client: VoicePipelineClient,
     pub prompt_params: VoiceCallPromptParams,
     pub initial_steers: Vec<String>,
     pub tools: Vec<RealtimeToolSpec>,
@@ -77,6 +97,15 @@ pub trait RealtimeModelSession: Send {
         cancel: &'a CancellationToken,
         on_pcmu_frame: OnPcmuFrame<'a>,
     ) -> BoxFuture<'a, Result<RealtimeTurnOutput, VoiceError>>;
+
+    fn run_reaction_turn<'a>(
+        &'a mut self,
+        reaction: &'a RealtimeReaction,
+        cancel: &'a CancellationToken,
+        on_pcmu_frame: OnPcmuFrame<'a>,
+    ) -> BoxFuture<'a, Result<RealtimeTurnOutput, VoiceError>> {
+        self.run_text_turn(&reaction.prompt, true, cancel, on_pcmu_frame)
+    }
 
     fn submit_tool_output<'a>(
         &'a mut self,
@@ -122,6 +151,7 @@ pub trait RealtimeModelStrategy: Send + Sync {
         base_url: &'a Url,
         model: &'a str,
         samples_8k: &'a [i16],
+        timeout: Duration,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Option<String>, VoiceError>>;
 

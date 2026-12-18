@@ -5,7 +5,7 @@ use super::{
 };
 use crate::phone_call::audio::RTP_FRAME_SAMPLES;
 use crate::phone_call::realtime::lfm3_strategy::Lfm3AudioStrategy;
-use crate::phone_call::realtime::strategy::RealtimeToolInvocation;
+use crate::phone_call::realtime::strategy::{RealtimeModelStrategy, RealtimeToolInvocation};
 use crate::phone_call::realtime::tools::{
     RealtimeTool, ToolDispatch, ToolExecutionContext, ToolHost,
 };
@@ -20,22 +20,15 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-fn empty_web_search_tool() -> WebSearchTool {
-    WebSearchTool {
-        fillers: SearchFillerBank {
-            clips: Arc::new(std::sync::Mutex::new(Vec::new())),
-            next_idx: std::sync::atomic::AtomicUsize::new(0),
-        },
-        last_query: std::sync::Mutex::new(None),
-    }
-}
+struct SearchHost(Option<&'static str>);
 
-#[derive(Default)]
-struct NoopToolHost;
-
-impl ToolHost for NoopToolHost {
+impl ToolHost for SearchHost {
     fn callee_has_spoken(&self) -> bool {
-        false
+        self.0.is_some()
+    }
+
+    fn last_callee_text(&self) -> Option<&str> {
+        self.0
     }
 
     fn assistant_spoke_in_turn(&self) -> bool {
@@ -131,7 +124,7 @@ fn search_parsers_bound_input_and_ignore_empty_or_malformed_results() {
 
 #[test]
 fn web_search_deduplicates_nonempty_queries() {
-    let tool = empty_web_search_tool();
+    let tool = WebSearchTool::default();
 
     assert!(!tool.is_duplicate_and_record(""));
     assert!(!tool.is_duplicate_and_record("minecraft end cities"));
@@ -141,27 +134,27 @@ fn web_search_deduplicates_nonempty_queries() {
 
 #[test]
 fn poisoned_search_locks_fail_without_panicking() {
-    let tool = Arc::new(empty_web_search_tool());
-    tool.fillers.clips.lock().unwrap().push(FillerClip {
+    let tool = Arc::new(WebSearchTool::default());
+    let bank = tool.fillers.get_or_init(SearchFillerBank::default);
+    bank.clips.lock().unwrap().push(FillerClip {
         text: "One sec.",
         frames: vec![[0xFF; RTP_FRAME_SAMPLES]],
     });
-    assert!(!tool
-        .fillers
+    assert!(!bank
         .next_clip()
         .expect("seeded filler clip is playable")
         .frames
         .is_empty());
     assert!(!tool.is_duplicate_and_record("same query"));
 
-    let clips = Arc::clone(&tool.fillers.clips);
+    let clips = Arc::clone(&bank.clips);
     assert!(std::thread::spawn(move || {
         let _guard = clips.lock().expect("lock filler clips");
         panic!("poison filler clips");
     })
     .join()
     .is_err());
-    assert!(tool.fillers.next_clip().is_none());
+    assert!(bank.next_clip().is_none());
 
     let query_tool = Arc::clone(&tool);
     assert!(std::thread::spawn(move || {
@@ -174,14 +167,95 @@ fn poisoned_search_locks_fail_without_panicking() {
 }
 
 #[tokio::test]
+async fn conversational_questions_skip_the_lookup_and_filler_without_poisoning_a_later_search() {
+    let tool = Arc::new(WebSearchTool::default());
+    let http = crate::tls::http_client();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let dispatch = |text, query| {
+        tool.clone().dispatch(
+            web_invocation("lookup", json!({"query": query})),
+            &mut ToolExecutionContext {
+                http: &http,
+                host: &mut SearchHost(Some(text)),
+                call_cancel: &cancel,
+            },
+        )
+    };
+
+    for text in [
+        "I want to play Minecraft. Can you tell me what you know about Minecraft? Why?",
+        "What do you know about Minecraft?",
+        "Why is the emotion of your voice so flat?",
+        "Can you sound more expressive?",
+        "You sound bored. Could you say that with a little more excitement?",
+        "You sound like a robot.",
+        "Hey, I got the job! I start on Monday.",
+        "Honestly, I'm a little nervous about my first day.",
+        "My little sister's moving abroad.",
+        "Guess what? My brother just got a job at a bakery!",
+        "Hey, guess what, we got the keys!",
+        "Any ideas for keeping that tradition going?",
+        "Do you have any suggestions for cheering him up?",
+        "I feel a bit lost today.",
+        "What did I finish?",
+        "Which day did I say I was leaving?",
+        "Uhm, can you tell me?",
+        "What?",
+    ] {
+        let ToolDispatch::ReplyInstead {
+            call_id, prompt, ..
+        } = dispatch(text, "Minecraft")
+        else {
+            panic!("unexpected search after {text}");
+        };
+        assert_eq!(call_id, "lookup");
+        assert!(!prompt.is_empty());
+    }
+    for (text, query) in [
+        ("Can you search for Minecraft?", "Minecraft"),
+        ("I'm nervous. Look up the train schedule.", "train schedule"),
+        ("I just moved. Check today's weather.", "weather"),
+        ("What did I miss in the latest news?", "recent news"),
+        ("My flight is delayed. When is the next one?", "next flight"),
+        (
+            "Guess what? My flight is late. Can you check it?",
+            "flight status",
+        ),
+        ("Guess what my city's population is?", "local population"),
+        ("Any ideas for concerts playing today?", "local concerts"),
+        ("Look up some ideas for a new recipe.", "recipes"),
+        (
+            "Look up why your voice sounds flat on recordings.",
+            "recorded speech",
+        ),
+        (
+            "What do you know about the latest update?",
+            "Minecraft updates",
+        ),
+        ("When was it released?", "Minecraft release date"),
+        ("How do I make my voice less flat?", "speech techniques"),
+        (
+            "How can you sound more expressive on stage?",
+            "acting classes",
+        ),
+    ] {
+        let ToolDispatch::Async { task, .. } = dispatch(text, query) else {
+            panic!("expected a factual lookup after {text}");
+        };
+        task.handle.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn web_search_dispatch_skips_empty_and_duplicate_queries() {
-    let tool = Arc::new(empty_web_search_tool());
+    let tool = Arc::new(WebSearchTool::default());
     let http = crate::tls::http_client_builder()
         .no_proxy()
         .build()
         .expect("test HTTP client builds");
     let cancel = CancellationToken::new();
-    let mut host = NoopToolHost;
+    let mut host = SearchHost(None);
     let mut context = ToolExecutionContext {
         http: &http,
         host: &mut host,
@@ -230,7 +304,7 @@ async fn web_search_dispatch_skips_empty_and_duplicate_queries() {
 
 #[test]
 fn search_filler_bank_has_no_clip_before_warming() {
-    assert!(empty_web_search_tool().fillers.next_clip().is_none());
+    assert!(SearchFillerBank::default().next_clip().is_none());
 }
 
 #[tokio::test]
@@ -459,7 +533,11 @@ async fn search_filler_bank_prewarms_via_strategy_and_rotates_round_robin() {
     })
     .unwrap();
     let cancel = CancellationToken::new();
-    let bank = SearchFillerBank::start_warming(Arc::new(Lfm3AudioStrategy), client, cancel);
+    let strategy: Arc<dyn RealtimeModelStrategy> = Arc::new(Lfm3AudioStrategy);
+    let tool = WebSearchTool::default();
+    tool.warm_up(&strategy, &client, &cancel);
+    tool.warm_up(&strategy, &client, &cancel);
+    let bank = tool.fillers.get().expect("warmup started");
 
     for _ in 0..50 {
         if bank.clips.lock().unwrap().len() == SEARCH_FILLER_PHRASES.len() {

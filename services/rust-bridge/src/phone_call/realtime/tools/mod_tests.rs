@@ -2,9 +2,7 @@ use super::end_call::EndCallTool;
 use super::{
     RealtimeTool, RealtimeToolRegistry, ToolDispatch, ToolExecutionContext, ToolHost, ToolOutcome,
 };
-use crate::phone_call::realtime::lfm3_strategy::Lfm3AudioStrategy;
 use crate::phone_call::realtime::strategy::{RealtimeToolInvocation, RealtimeToolSpec};
-use crate::phone_call::voice::{VoicePipelineClient, VoicePipelineConfig};
 use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -12,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 struct RecordingHost {
     callee_has_spoken: bool,
+    last_callee_text: Option<&'static str>,
     assistant_spoke_in_turn: bool,
     dtmf_sent: Vec<String>,
     ivr_mode: Option<bool>,
@@ -22,6 +21,10 @@ struct RecordingHost {
 impl ToolHost for RecordingHost {
     fn callee_has_spoken(&self) -> bool {
         self.callee_has_spoken
+    }
+
+    fn last_callee_text(&self) -> Option<&str> {
+        self.last_callee_text
     }
 
     fn assistant_spoke_in_turn(&self) -> bool {
@@ -80,12 +83,7 @@ impl RealtimeTool for CustomIvrEscapeTool {
 #[tokio::test]
 async fn tool_registry_exposes_default_phone_tools_and_supports_extensible_host_tools() {
     let cancel = CancellationToken::new();
-    let voice = VoicePipelineClient::new(VoicePipelineConfig::default()).unwrap();
-    let mut registry = RealtimeToolRegistry::with_default_phone_tools(
-        Arc::new(Lfm3AudioStrategy),
-        voice,
-        cancel.clone(),
-    );
+    let mut registry = RealtimeToolRegistry::with_default_phone_tools();
     let names: Vec<&str> = registry.specs().iter().map(|spec| spec.name).collect();
     assert_eq!(names, vec!["send_dtmf", "web_search", "end_call"]);
 
@@ -173,8 +171,9 @@ async fn tool_registry_exposes_default_phone_tools_and_supports_extensible_host_
     assert_eq!(host.ivr_mode, Some(false));
     assert_eq!(host.scheduled_end, None);
 
-    // EndCallTool schedules call end and requests spoken goodbye once callee has spoken.
+    // EndCallTool schedules call end and requests spoken goodbye after a real farewell.
     host.callee_has_spoken = true;
+    host.last_callee_text = Some("Okay, goodbye.");
     let mut spoken_ctx = ToolExecutionContext {
         http: &http,
         host: &mut host,
@@ -220,4 +219,70 @@ async fn tool_registry_exposes_default_phone_tools_and_supports_extensible_host_
             "User said goodbye".to_string(),
         )),
     );
+}
+
+#[test]
+fn end_call_checks_the_recipient_not_the_models_reason() {
+    let http = crate::tls::http_client();
+    let cancel = CancellationToken::new();
+    for (last_callee_text, accepted) in [
+        (None, false),
+        (Some("I'm starting. Why did you cut off?"), false),
+        (Some("Why did you stop talking?"), false),
+        (Some("Stop talking!"), false),
+        (Some("Stop!"), false),
+        (Some("Please don't hang up."), false),
+        (Some("What does goodbye mean?"), false),
+        (Some("Did you say, goodbye?"), false),
+        (Some("I don't want to talk about that."), false),
+        (Some("Please don't call me Jimmy."), false),
+        (Some("Can you please hang up now?"), true),
+        (Some("End the call."), true),
+        (Some("I'm ready to wrap up."), true),
+        (Some("Please don't call me again."), true),
+        (Some("Bye!"), true),
+        (Some("Sorry, you've got the wrong number."), true),
+        (Some("I don't want to talk to a robot."), true),
+        (Some("This is a medical emergency."), true),
+    ] {
+        let mut host = RecordingHost {
+            callee_has_spoken: true,
+            last_callee_text,
+            ..RecordingHost::default()
+        };
+        let dispatch = Arc::new(EndCallTool).dispatch(
+            RealtimeToolInvocation {
+                call_id: "end".to_string(),
+                name: "end_call".to_string(),
+                arguments: json!({ "reason": "User asked to stop" }),
+            },
+            &mut ToolExecutionContext {
+                http: &http,
+                host: &mut host,
+                call_cancel: &cancel,
+            },
+        );
+        let output = match dispatch {
+            ToolDispatch::Immediate(outcome) if accepted => {
+                assert!(outcome.request_spoken_reply);
+                outcome.output
+            }
+            ToolDispatch::ReplyInstead { output, prompt, .. } if !accepted => {
+                assert!(!prompt.is_empty());
+                output
+            }
+            _ => panic!("unexpected end-call dispatch after {last_callee_text:?}"),
+        };
+        let result: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            result["error"] == "unconfirmed_end",
+            !accepted,
+            "{last_callee_text:?}",
+        );
+        assert_eq!(
+            host.scheduled_end.is_some(),
+            accepted,
+            "{last_callee_text:?}",
+        );
+    }
 }

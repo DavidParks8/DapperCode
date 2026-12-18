@@ -1465,6 +1465,68 @@ fn late_voice_frames_are_discarded_while_remotely_held() {
 }
 
 #[test]
+fn realtime_playout_bridges_bursts_without_waiting_for_the_whole_reply() {
+    let (handle, _, _) = detached_call_handle();
+    let cancel = CancellationToken::new();
+    let frame = [0x11; PCMU_FRAME_BYTES];
+    let next = || lock_unpoisoned(&handle.media_state).next_voice_frame();
+    // Four frames every five ticks, then a stall before the final burst.
+    let mut started = false;
+    let mut played = 0;
+    for tick in 0..60 {
+        if tick < 40 && tick % 5 == 0 {
+            for index in 0..4 {
+                handle.enqueue_realtime_frame(frame, tick == 0 && index == 0, &cancel);
+            }
+        }
+        if let Some(actual) = next() {
+            assert_eq!(actual, frame);
+            started = true;
+            played += 1;
+        } else {
+            assert!(!started, "a word broke up at tick {tick}");
+        }
+        if tick == 40 {
+            assert!(
+                started,
+                "playout must start within 800 ms even on a slow stream",
+            );
+        }
+    }
+    for _ in 0..8 {
+        handle.enqueue_realtime_frame(frame, false, &cancel);
+    }
+    handle.finish_realtime_audio();
+    while next().is_some() {
+        played += 1;
+    }
+    assert_eq!(played, 40);
+}
+
+#[test]
+fn interrupted_realtime_prefill_does_not_leak_or_delay_the_next_clip() {
+    let (handle, _, _) = detached_call_handle();
+    let cancel = CancellationToken::new();
+    let old = [0x11; PCMU_FRAME_BYTES];
+    let next = || lock_unpoisoned(&handle.media_state).next_voice_frame();
+    handle.enqueue_realtime_frame(old, true, &cancel);
+    assert_eq!(next(), None);
+    cancel.cancel();
+    let stopped = handle.clear_outbound_audio();
+    assert!(!stopped.outbound_playing);
+    assert_eq!(stopped.cleared_frames, 1);
+    handle.enqueue_realtime_frame(old, false, &cancel);
+    assert_eq!(handle.outbound_playback_state().discarded_frames, 2);
+    let clip = [0x22; PCMU_FRAME_BYTES];
+    handle.enqueue_pcmu_frames(vec![clip]);
+    assert_eq!(next(), Some(clip));
+    handle.enqueue_realtime_frame(clip, true, &CancellationToken::new());
+    handle.finish_realtime_audio();
+    assert_eq!(next(), Some(clip));
+    assert_eq!(next(), None);
+}
+
+#[test]
 fn sentence_trim_uses_the_current_queue_position() {
     let (handle, _, _) = detached_call_handle();
     handle.enqueue_pcmu_frames(vec![[0x11; PCMU_FRAME_BYTES]; 5]);

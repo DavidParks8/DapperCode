@@ -21,6 +21,9 @@ impl ToolHost for DummyHost {
     fn callee_has_spoken(&self) -> bool {
         true
     }
+    fn last_callee_text(&self) -> Option<&str> {
+        None
+    }
     fn assistant_spoke_in_turn(&self) -> bool {
         false
     }

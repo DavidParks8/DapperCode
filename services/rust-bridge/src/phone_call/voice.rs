@@ -911,7 +911,7 @@ fn is_closing_delimiter(ch: char) -> bool {
     matches!(ch, '"' | '\'' | '”' | '’' | ')')
 }
 
-fn ends_with_common_abbreviation(prefix_with_dot: &str) -> bool {
+pub(super) fn ends_with_common_abbreviation(prefix_with_dot: &str) -> bool {
     const ABBREVIATIONS: &[&str] = &[
         "mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "prof.", "vs.", "etc.", "e.g.", "i.e.",
     ];
@@ -1695,6 +1695,8 @@ impl VoicePipelineClient {
             input,
             voice: self.config.tts_voice.trim(),
             response_format: "pcm",
+            // llama.cpp otherwise buffers the whole utterance before returning any PCM.
+            stream: self.is_realtime_s2s().then_some(true),
         };
 
         let response = tokio::select! {
@@ -1819,6 +1821,8 @@ struct SpeechSynthesisRequest<'a> {
     input: &'a str,
     voice: &'a str,
     response_format: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
