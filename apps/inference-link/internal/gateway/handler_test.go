@@ -71,6 +71,8 @@ func TestInferenceRequestReplacesLocalTokenAndStreamsCompatibleResponse(t *testi
 		assertSameValue(t, "upstream cookie", request.Header.Get("Cookie"), "")
 		assertSameValue(t, "upstream local API key", request.Header.Get("X-Api-Key"), "")
 		assertSameValue(t, "upstream X-Forwarded-For", request.Header.Get("X-Forwarded-For"), "")
+		assertSameValue(t, "upstream Accept", request.Header.Get("Accept"), "text/event-stream")
+		assertSameValue(t, "connection-scoped idempotency key", request.Header.Get("Idempotency-Key"), "")
 		body, err := io.ReadAll(request.Body)
 		if err != nil {
 			t.Errorf("read upstream body: %v", err)
@@ -85,6 +87,9 @@ func TestInferenceRequestReplacesLocalTokenAndStreamsCompatibleResponse(t *testi
 	}), nil)
 
 	request := localRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"local-model","messages":[]}`))
+	request.Header.Set("Accept", "text/event-stream")
+	request.Header.Set("Connection", "Idempotency-Key")
+	request.Header.Set("Idempotency-Key", "local-retry-key")
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Cookie", "session=should-not-forward")
 	request.Header.Set("X-Forwarded-For", "203.0.113.1")

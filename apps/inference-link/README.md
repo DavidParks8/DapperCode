@@ -153,10 +153,13 @@ Invoke-RestMethod 'http://127.0.0.1:12345/v1/models' `
 
 The app's listen address, target host, target port, request-size cap, concurrency cap, and local
 token are all explicit or bounded. The default request cap is 16 MiB and concurrency is capped at
-eight; both limits can be lowered. Uploads have a 45-second deadline. Upstream dial, TLS handshake,
-and response headers have separate deadlines. During streaming, an idle upstream read is canceled
-after two minutes and local writes time out after 30 seconds; active streams have no total time
-limit. Do not bind the local API to a LAN address. Revoke the
+eight; both limits can be lowered. Local uploads have a 45-second deadline. Upstream dial, TLS
+handshake, and response headers have separate deadlines. The entire upstream exchange up to the
+response headers, including the outbound upload, is capped at three minutes and ten seconds.
+An upstream HTTP/2 socket write with no progress times out after 30 seconds.
+During streaming, an idle upstream read is canceled after two minutes and local writes, including
+the final flush, time out after 30 seconds. Active streams have no total time limit. Do not bind
+the local API to a LAN address. Revoke the
 app-specific node from the tailnet admin console when it is no longer needed, and remove its local
 state directory to delete its stored node identity.
 

@@ -28,8 +28,12 @@ const (
 	upstreamDialTimeout                 = 15 * time.Second
 	upstreamTLSHandshakeTimeout         = 10 * time.Second
 	upstreamResponseHeaderTimeout       = 2 * time.Minute
-	upstreamReadIdleTimeout             = 2 * time.Minute
-	localWriteTimeout                   = 30 * time.Second
+	// This total budget also covers time spent sending the request before the
+	// transport starts its response-header timer.
+	upstreamResponseStartTimeout = upstreamDialTimeout + upstreamTLSHandshakeTimeout + 45*time.Second + upstreamResponseHeaderTimeout
+	upstreamReadIdleTimeout      = 2 * time.Minute
+	upstreamHTTP2WriteTimeout    = 30 * time.Second
+	localWriteTimeout            = 30 * time.Second
 )
 
 var allowedInferenceRoutes = map[string]map[string]struct{}{
@@ -140,9 +144,15 @@ func newInferenceReverseProxy(config Config, dialContext DialContextFunc) *httpu
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: upstreamResponseHeaderTimeout,
 		ForceAttemptHTTP2:     true,
+		// Canceling an HTTP/2 stream alone cannot interrupt a blocked socket write.
+		HTTP2: &http.HTTP2Config{WriteByteTimeout: upstreamHTTP2WriteTimeout},
 	}
 	return &httputil.ReverseProxy{
-		Transport:     &inferenceTransport{Transport: transport, readIdleTimeout: upstreamReadIdleTimeout},
+		Transport: &inferenceTransport{
+			Transport:            transport,
+			responseStartTimeout: upstreamResponseStartTimeout,
+			readIdleTimeout:      upstreamReadIdleTimeout,
+		},
 		FlushInterval: -1,
 		ErrorLog:      config.Logger,
 		Rewrite: func(request *httputil.ProxyRequest) {
@@ -169,7 +179,7 @@ func rewriteInferenceRequest(request *httputil.ProxyRequest, config Config) {
 	request.Out.Host = config.Target.Host
 	request.Out.Trailer = nil
 	request.Out.TransferEncoding = nil
-	request.Out.Header = inferenceHeaders(request.In.Header)
+	request.Out.Header = inferenceHeaders(request.Out.Header)
 	if config.UpstreamToken != "" {
 		request.Out.Header.Set("Authorization", "Bearer "+config.UpstreamToken)
 	}
@@ -205,10 +215,17 @@ func (handler *inferenceHandler) ServeHTTP(writer http.ResponseWriter, request *
 	if !handler.prepareInferenceRequest(writer, request) {
 		return
 	}
-	handler.proxy.ServeHTTP(&inferenceResponseWriter{
+	response := &inferenceResponseWriter{
 		ResponseWriter: writer,
 		controller:     http.NewResponseController(writer),
-	}, request)
+	}
+	defer func() {
+		// net/http emits the terminating chunk and trailers after ServeHTTP returns.
+		if err := response.setWriteDeadline(time.Now().Add(localWriteTimeout)); err != nil {
+			handler.config.Logger.Printf("inference response finalization deadline failed: %q", err)
+		}
+	}()
+	handler.proxy.ServeHTTP(response, request)
 }
 
 func (handler *inferenceHandler) validateLocalClient(writer http.ResponseWriter, request *http.Request) bool {

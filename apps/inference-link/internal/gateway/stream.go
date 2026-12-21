@@ -10,12 +10,25 @@ import (
 
 type inferenceTransport struct {
 	*http.Transport
-	readIdleTimeout time.Duration
+	responseStartTimeout time.Duration
+	readIdleTimeout      time.Duration
 }
+
+var errUpstreamResponseStartTimeout = errors.New("timed out waiting for the inference gateway to start its response")
 
 func (transport *inferenceTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancel(request.Context())
+	// Stop this timer after headers arrive. A deadline on ctx itself would
+	// remain in effect during a healthy, long-running inference stream.
+	timer := time.AfterFunc(transport.responseStartTimeout, cancel)
 	response, err := transport.Transport.RoundTrip(request.WithContext(ctx))
+	if !timer.Stop() {
+		cancel()
+		if response != nil {
+			return nil, errors.Join(errUpstreamResponseStartTimeout, response.Body.Close())
+		}
+		return nil, errUpstreamResponseStartTimeout
+	}
 	if err != nil {
 		cancel()
 		return nil, err
