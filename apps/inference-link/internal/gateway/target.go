@@ -35,30 +35,59 @@ func ParseTarget(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, errTargetRequired
 	}
-	if target.Scheme != "http" && target.Scheme != "https" {
-		return nil, errTargetScheme
-	}
-	if target.Opaque != "" || target.Host == "" {
-		return nil, errTargetRequired
-	}
-	if target.User != nil {
-		return nil, errTargetCredentials
-	}
-	if target.Path != "" && target.Path != "/" || target.RawQuery != "" || target.Fragment != "" {
-		return nil, errTargetPath
-	}
-	if port := target.Port(); port != "" {
-		portNumber, err := strconv.Atoi(port)
-		if err != nil || portNumber < 1 || portNumber > 65535 {
-			return nil, errTargetInvalidPort
-		}
-	}
-	if !isTailnetHost(target.Hostname()) {
-		return nil, errTargetNotTailnet
+	if err := validateTargetURL(target); err != nil {
+		return nil, err
 	}
 	target.Path = ""
 	target.RawPath = ""
 	return target, nil
+}
+
+func validateTargetURL(target *url.URL) error {
+	if err := validateTargetScheme(target); err != nil {
+		return err
+	}
+	if err := validateTargetAuthority(target); err != nil {
+		return err
+	}
+	if err := validateTargetPort(target.Port()); err != nil {
+		return err
+	}
+	if !isTailnetHost(target.Hostname()) {
+		return errTargetNotTailnet
+	}
+	return nil
+}
+
+func validateTargetScheme(target *url.URL) error {
+	if target.Scheme != "http" && target.Scheme != "https" {
+		return errTargetScheme
+	}
+	return nil
+}
+
+func validateTargetAuthority(target *url.URL) error {
+	if target.Opaque != "" || target.Host == "" {
+		return errTargetRequired
+	}
+	if target.User != nil {
+		return errTargetCredentials
+	}
+	if target.Path != "" && target.Path != "/" || target.RawQuery != "" || target.Fragment != "" {
+		return errTargetPath
+	}
+	return nil
+}
+
+func validateTargetPort(rawPort string) error {
+	if rawPort == "" {
+		return nil
+	}
+	port, err := strconv.Atoi(rawPort)
+	if err != nil || port < 1 || port > 65535 {
+		return errTargetInvalidPort
+	}
+	return nil
 }
 
 // ValidateLoopbackListenAddress rejects wildcard, LAN, and public listeners.
@@ -106,14 +135,28 @@ func validMagicDNSName(host string) bool {
 		return false
 	}
 	for _, label := range labels {
-		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		if !validMagicDNSLabel(label) {
 			return false
-		}
-		for _, char := range label {
-			if !((char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') || char == '-') {
-				return false
-			}
 		}
 	}
 	return true
+}
+
+func validMagicDNSLabel(label string) bool {
+	if label == "" || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for _, char := range label {
+		if !isMagicDNSLabelCharacter(char) {
+			return false
+		}
+	}
+	return true
+}
+
+func isMagicDNSLabelCharacter(char rune) bool {
+	return (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') || char == '-'
 }

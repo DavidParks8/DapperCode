@@ -73,7 +73,15 @@ gateway or its configured model backends avoid retaining prompts.
 
 ## Build and test
 
-Requires Go 1.27.4 or newer. The dependency is pinned in `go.mod`.
+Requires Go 1.27.4 or newer. The dependency is pinned in `go.mod`. The test script also requires
+`golangci-lint` v2.16.0, matching CI; install that version using the
+[official installation instructions](https://golangci-lint.run/docs/welcome/install/) and ensure it
+is available on `PATH`.
+
+The test script runs `go test -cover`, `go vet`, and the configured static/security linters. Every Go
+package must reach at least 80% statement coverage, and `cyclop` rejects functions with complexity
+above 10. Per-package coverage profiles are written under the ignored `coverage/` directory.
+Go's built-in coverage metric is statement coverage; it does not measure condition-branch outcomes.
 
 On Windows PowerShell:
 

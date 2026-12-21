@@ -1,3 +1,4 @@
+// Package main runs the DapperCode Inference Link client.
 package main
 
 import (
@@ -7,9 +8,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
@@ -27,22 +30,57 @@ const (
 	defaultConcurrency   = 8
 )
 
-func main() {
-	if len(os.Args) == 2 && os.Args[1] == "generate-local-token" {
-		if err := writeLocalToken(); err != nil {
-			log.Printf("inference-link: %v", err)
-			os.Exit(1)
-		}
-		return
-	}
+type appOptions struct {
+	target                *url.URL
+	listenAddress         string
+	hostname              string
+	maxRequestBytes       int64
+	maxConcurrentRequests int
+	tailnetTag            string
+	localToken            string
+	upstreamToken         string
+}
 
-	if err := run(); err != nil {
+type tailnetNode interface {
+	Start() error
+	Close() error
+	Dial(context.Context, string, string) (net.Conn, error)
+}
+
+type appRuntime struct {
+	newTailnetNode func(stateDir, hostname, tailnetTag string) tailnetNode
+	listen         func(address string) (net.Listener, error)
+	notify         func() (context.Context, context.CancelFunc)
+	logger         *log.Logger
+	httpLogger     *log.Logger
+}
+
+func main() {
+	if err := runCLI(os.Args[1:], os.Stdout); err != nil {
 		log.Printf("inference-link: %v", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func runCLI(args []string, output io.Writer) error {
+	if len(args) == 1 && args[0] == "generate-local-token" {
+		return writeLocalToken(output)
+	}
+	return run(args)
+}
+
+func run(args []string) error {
+	options, err := parseOptions(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return runWithRuntime(options, systemRuntime())
+}
+
+func parseOptions(args []string) (appOptions, error) {
 	flags := flag.NewFlagSet("inference-link", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	targetValue := flags.String("target", os.Getenv("INFERENCE_LINK_TARGET"), "tailnet Agentgateway URL, for example https://gateway.example.ts.net:4000")
@@ -51,109 +89,132 @@ func run() error {
 	maxBodyBytes := flags.Int64("max-request-bytes", defaultMaxBodyBytes, "maximum inference request body size")
 	maxConcurrent := flags.Int("max-concurrent-requests", defaultConcurrency, "maximum in-flight inference requests")
 	tailnetTag := flags.String("tailnet-tag", os.Getenv("INFERENCE_LINK_TAILNET_TAG"), "optional admin-approved Tailscale tag for this app node")
-	if err := flags.Parse(os.Args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
+	if err := flags.Parse(args); err != nil {
+		return appOptions{}, err
 	}
 	if flags.NArg() != 0 {
-		return errors.New("unexpected positional arguments; see --help")
+		return appOptions{}, errors.New("unexpected positional arguments; see --help")
 	}
 
 	if *targetValue == "" {
-		return errors.New("--target or INFERENCE_LINK_TARGET is required")
+		return appOptions{}, errors.New("--target or INFERENCE_LINK_TARGET is required")
 	}
 	target, err := gateway.ParseTarget(*targetValue)
 	if err != nil {
+		return appOptions{}, err
+	}
+	options := appOptions{
+		target:                target,
+		listenAddress:         *listenAddress,
+		hostname:              *hostname,
+		maxRequestBytes:       *maxBodyBytes,
+		maxConcurrentRequests: *maxConcurrent,
+		tailnetTag:            *tailnetTag,
+		localToken:            os.Getenv("INFERENCE_LINK_LOCAL_TOKEN"),
+		upstreamToken:         os.Getenv("INFERENCE_LINK_UPSTREAM_TOKEN"),
+	}
+	if err := validateOptions(options); err != nil {
+		return appOptions{}, err
+	}
+	return options, nil
+}
+
+func validateOptions(options appOptions) error {
+	if err := gateway.ValidateLoopbackListenAddress(options.listenAddress); err != nil {
 		return err
 	}
-	if err := gateway.ValidateLoopbackListenAddress(*listenAddress); err != nil {
+	if err := validateRequestLimits(options.maxRequestBytes, options.maxConcurrentRequests); err != nil {
 		return err
 	}
-	if *maxBodyBytes <= 0 {
-		return errors.New("--max-request-bytes must be greater than zero")
-	}
-	if *maxConcurrent <= 0 {
-		return errors.New("--max-concurrent-requests must be greater than zero")
-	}
-	if *maxBodyBytes > defaultMaxBodyBytes {
-		return errors.New("--max-request-bytes cannot exceed 16 MiB")
-	}
-	if *maxConcurrent > defaultConcurrency {
-		return errors.New("--max-concurrent-requests cannot exceed 8")
-	}
-	if *tailnetTag != "" && !validTailnetTag(*tailnetTag) {
+	if options.tailnetTag != "" && !validTailnetTag(options.tailnetTag) {
 		return errors.New("--tailnet-tag must use the form tag:name with lowercase letters, numbers, or hyphens")
 	}
-	localToken := os.Getenv("INFERENCE_LINK_LOCAL_TOKEN")
-	if len(localToken) < 32 {
+	if len(options.localToken) < 32 {
 		return errors.New("INFERENCE_LINK_LOCAL_TOKEN must contain at least 32 characters; generate one with `inference-link generate-local-token`")
 	}
-	upstreamToken := os.Getenv("INFERENCE_LINK_UPSTREAM_TOKEN")
+	return nil
+}
 
-	stateDir, err := resolveStateDirectory()
+func validateRequestLimits(maxRequestBytes int64, maxConcurrentRequests int) error {
+	if maxRequestBytes <= 0 {
+		return errors.New("--max-request-bytes must be greater than zero")
+	}
+	if maxConcurrentRequests <= 0 {
+		return errors.New("--max-concurrent-requests must be greater than zero")
+	}
+	if maxRequestBytes > defaultMaxBodyBytes {
+		return errors.New("--max-request-bytes cannot exceed 16 MiB")
+	}
+	if maxConcurrentRequests > defaultConcurrency {
+		return errors.New("--max-concurrent-requests cannot exceed 8")
+	}
+	return nil
+}
+
+func runWithRuntime(options appOptions, runtime appRuntime) error {
+	node, err := startTailnetNode(options, runtime)
 	if err != nil {
 		return err
 	}
+	defer closeTailnetNode(node, runtime.logger)
+	return serveLocalAPI(options, node, runtime)
+}
+
+func startTailnetNode(options appOptions, runtime appRuntime) (tailnetNode, error) {
+	stateDir, err := resolveStateDirectory()
+	if err != nil {
+		return nil, err
+	}
 	if err := prepareStateDirectory(stateDir); err != nil {
-		return fmt.Errorf("create private tailnet state directory: %w", err)
+		return nil, fmt.Errorf("create private tailnet state directory: %w", err)
 	}
 
-	// This is an app-specific tailnet node. It never creates a system tunnel,
-	// interface, route, or tailnet listener for the inference API. tsnet still
-	// uses its own transport sockets for direct and relayed tailnet traffic.
-	// The build tag also removes logtail support from the Tailscale dependency.
-	logtail.Disable()
-	ts := &tsnet.Server{
-		Dir:      stateDir,
-		Hostname: *hostname,
-		UserLogf: log.Printf,
+	node := runtime.newTailnetNode(stateDir, options.hostname, options.tailnetTag)
+	if err := node.Start(); err != nil {
+		return nil, fmt.Errorf("start embedded tailnet node: %w", err)
 	}
-	if *tailnetTag != "" {
-		ts.AdvertiseTags = []string{*tailnetTag}
-	}
-	if err := ts.Start(); err != nil {
-		return fmt.Errorf("start embedded tailnet node: %w", err)
-	}
-	defer func() {
-		if err := ts.Close(); err != nil {
-			log.Printf("inference-link: close tailnet node: %v", err)
-		}
-	}()
+	return node, nil
+}
 
+func closeTailnetNode(node tailnetNode, logger *log.Logger) {
+	if err := node.Close(); err != nil {
+		logger.Printf("inference-link: close tailnet node: %v", err)
+	}
+}
+
+func serveLocalAPI(options appOptions, node tailnetNode, runtime appRuntime) error {
 	handler, err := gateway.NewHandler(gateway.Config{
-		Target:                target,
-		LocalToken:            localToken,
-		UpstreamToken:         upstreamToken,
-		MaxRequestBytes:       *maxBodyBytes,
-		MaxConcurrentRequests: *maxConcurrent,
-		Logger:                log.Default(),
-	}, ts.Dial)
+		Target:                options.target,
+		LocalToken:            options.localToken,
+		UpstreamToken:         options.upstreamToken,
+		MaxRequestBytes:       options.maxRequestBytes,
+		MaxConcurrentRequests: options.maxConcurrentRequests,
+		Logger:                runtime.logger,
+	}, node.Dial)
 	if err != nil {
 		return fmt.Errorf("configure inference API: %w", err)
 	}
 
-	listener, err := net.Listen("tcp", *listenAddress)
+	listener, err := runtime.listen(options.listenAddress)
 	if err != nil {
 		return fmt.Errorf("listen on loopback: %w", err)
 	}
-	defer listener.Close()
+	defer closeLocalListener(listener, runtime.logger)
 
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
-		ErrorLog:          log.New(os.Stderr, "inference-link-http: ", log.LstdFlags),
+		ErrorLog:          runtime.httpLogger,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
+	ctx, stop := runtime.notify()
 	defer stop()
 
-	log.Printf("inference-link listening at http://%s/v1", listener.Addr())
-	log.Printf("inference target: %s://%s", target.Scheme, target.Host)
-	log.Printf("inference request and response bodies are not logged")
+	runtime.logger.Printf("inference-link listening at http://%s/v1", listener.Addr())
+	runtime.logger.Printf("inference target configured (scheme=%s)", options.target.Scheme)
+	runtime.logger.Printf("inference request and response bodies are not logged")
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- server.Serve(listener)
@@ -175,11 +236,50 @@ func run() error {
 	}
 }
 
+func closeLocalListener(listener net.Listener, logger *log.Logger) {
+	if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		logger.Printf("inference-link: close local listener: %v", err)
+	}
+}
+
+func systemRuntime() appRuntime {
+	return appRuntime{
+		newTailnetNode: func(stateDir, hostname, tailnetTag string) tailnetNode {
+			// This is an app-specific tailnet node. It never creates a system tunnel,
+			// interface, route, or tailnet listener for the inference API. tsnet still
+			// uses its own transport sockets for direct and relayed tailnet traffic.
+			// The build tag also removes logtail support from the Tailscale dependency.
+			logtail.Disable()
+			node := &tsnet.Server{Dir: stateDir, Hostname: hostname, UserLogf: log.Printf}
+			if tailnetTag != "" {
+				node.AdvertiseTags = []string{tailnetTag}
+			}
+			return node
+		},
+		listen: func(address string) (net.Listener, error) {
+			return (&net.ListenConfig{}).Listen(context.Background(), "tcp", address)
+		},
+		notify: func() (context.Context, context.CancelFunc) {
+			return signal.NotifyContext(context.Background(), shutdownSignals()...)
+		},
+		logger:     log.Default(),
+		httpLogger: log.New(os.Stderr, "inference-link-http: ", log.LstdFlags),
+	}
+}
+
 func defaultHostname() string {
 	name, err := os.Hostname()
+	return sanitizeHostname(name, err)
+}
+
+func sanitizeHostname(name string, err error) string {
 	if err != nil || name == "" {
 		return "inference-link-client"
 	}
+	return normalizeHostname(name)
+}
+
+func normalizeHostname(name string) string {
 	var result strings.Builder
 	result.WriteString("inference-link-")
 	lastHyphen := false
@@ -187,15 +287,25 @@ func defaultHostname() string {
 		if result.Len() >= 55 {
 			break
 		}
-		if char >= 'a' && char <= 'z' || char >= '0' && char <= '9' {
-			result.WriteRune(char)
-			lastHyphen = false
-		} else if !lastHyphen && result.Len() > len("inference-link-") {
-			result.WriteByte('-')
-			lastHyphen = true
-		}
+		lastHyphen = appendHostnameCharacter(&result, lastHyphen, char)
 	}
 	return strings.TrimRight(result.String(), "-")
+}
+
+func appendHostnameCharacter(result *strings.Builder, lastHyphen bool, char rune) bool {
+	if isHostnameAlphaNumeric(char) {
+		result.WriteRune(char)
+		return false
+	}
+	if lastHyphen || result.Len() <= len("inference-link-") {
+		return lastHyphen
+	}
+	result.WriteByte('-')
+	return true
+}
+
+func isHostnameAlphaNumeric(char rune) bool {
+	return (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9')
 }
 
 var validTagName = regexp.MustCompile(`^tag:[a-z0-9-]+$`)
@@ -204,11 +314,11 @@ func validTailnetTag(tag string) bool {
 	return validTagName.MatchString(tag)
 }
 
-func writeLocalToken() error {
+func writeLocalToken(output io.Writer) error {
 	var token [32]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return fmt.Errorf("generate local API token: %w", err)
 	}
-	_, err := fmt.Println(base64.RawURLEncoding.EncodeToString(token[:]))
+	_, err := fmt.Fprintln(output, base64.RawURLEncoding.EncodeToString(token[:]))
 	return err
 }

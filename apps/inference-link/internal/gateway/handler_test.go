@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const testLocalToken = "local-token-which-is-long-enough-123456"
+const testHeaderValue = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 func newTestHandler(t *testing.T, upstream http.Handler, configOverrides func(*Config)) (http.Handler, *atomic.Int32) {
 	t.Helper()
@@ -35,7 +35,7 @@ func newTestHandler(t *testing.T, upstream http.Handler, configOverrides func(*C
 	}
 	config := Config{
 		Target:                upstreamURL,
-		LocalToken:            testLocalToken,
+		LocalToken:            testHeaderValue,
 		UpstreamToken:         "upstream-secret",
 		MaxRequestBytes:       1024,
 		MaxConcurrentRequests: 2,
@@ -45,7 +45,7 @@ func newTestHandler(t *testing.T, upstream http.Handler, configOverrides func(*C
 		configOverrides(&config)
 	}
 	upstreamAddress := strings.TrimPrefix(server.URL, "http://")
-	handler, err := NewHandler(config, func(ctx context.Context, network, address string) (net.Conn, error) {
+	handler, err := NewHandler(config, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, upstreamAddress)
 	})
 	if err != nil {
@@ -55,9 +55,9 @@ func newTestHandler(t *testing.T, upstream http.Handler, configOverrides func(*C
 }
 
 func localRequest(method, path string, body io.Reader) *http.Request {
-	request := httptest.NewRequest(method, "http://127.0.0.1:12345"+path, body)
+	request := httptest.NewRequestWithContext(context.Background(), method, "http://127.0.0.1:12345"+path, body)
 	request.RemoteAddr = "127.0.0.1:54321"
-	request.Header.Set("Authorization", "Bearer "+testLocalToken)
+	request.Header.Set("Authorization", "Bearer "+testHeaderValue)
 	return request
 }
 
@@ -65,31 +65,22 @@ func TestInferenceRequestReplacesLocalTokenAndStreamsCompatibleResponse(t *testi
 	t.Parallel()
 
 	handler, count := newTestHandler(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/v1/chat/completions" {
-			t.Errorf("upstream path = %q", request.URL.Path)
-		}
-		if got := request.Header.Get("Authorization"); got != "Bearer upstream-secret" {
-			t.Errorf("upstream authorization = %q", got)
-		}
-		if got := request.Header.Get("Cookie"); got != "" {
-			t.Errorf("upstream received cookie %q", got)
-		}
-		if got := request.Header.Get("X-Api-Key"); got != "" {
-			t.Errorf("upstream received local API key %q", got)
-		}
-		if got := request.Header.Get("X-Forwarded-For"); got != "" {
-			t.Errorf("upstream received X-Forwarded-For %q", got)
-		}
+		assertSameValue(t, "upstream path", request.URL.Path, "/v1/chat/completions")
+		assertSameValue(t, "upstream authorization", request.Header.Get("Authorization"), "Bearer upstream-secret")
+		assertSameValue(t, "upstream cookie", request.Header.Get("Cookie"), "")
+		assertSameValue(t, "upstream local API key", request.Header.Get("X-Api-Key"), "")
+		assertSameValue(t, "upstream X-Forwarded-For", request.Header.Get("X-Forwarded-For"), "")
 		body, err := io.ReadAll(request.Body)
 		if err != nil {
 			t.Errorf("read upstream body: %v", err)
+			return
 		}
-		if string(body) != `{"model":"local-model","messages":[]}` {
-			t.Errorf("upstream body = %q", body)
-		}
+		assertSameValue(t, "upstream body", string(body), `{"model":"local-model","messages":[]}`)
 		writer.Header().Set("Content-Type", "text/event-stream")
 		writer.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(writer, "data: [DONE]\n\n")
+		if _, err := io.WriteString(writer, "data: [DONE]\n\n"); err != nil {
+			t.Errorf("write upstream completion event: %v", err)
+		}
 	}), nil)
 
 	request := localRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"local-model","messages":[]}`))
@@ -99,18 +90,10 @@ func TestInferenceRequestReplacesLocalTokenAndStreamsCompatibleResponse(t *testi
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 
-	if response.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
-	}
-	if got := response.Header().Get("Content-Type"); got != "text/event-stream" {
-		t.Fatalf("content type = %q", got)
-	}
-	if !strings.Contains(response.Body.String(), "data: [DONE]") {
-		t.Fatalf("stream response = %q", response.Body.String())
-	}
-	if got := count.Load(); got != 1 {
-		t.Fatalf("upstream request count = %d", got)
-	}
+	assertSameValue(t, "status", response.Code, http.StatusOK)
+	assertSameValue(t, "content type", response.Header().Get("Content-Type"), "text/event-stream")
+	assertStringContains(t, "stream response", response.Body.String(), "data: [DONE]")
+	assertSameValue(t, "upstream request count", count.Load(), int32(1))
 }
 
 func TestInferenceRequestCanOmitUpstreamToken(t *testing.T) {
@@ -145,9 +128,9 @@ func TestInferenceHandlerAcceptsLocalAPIKeyHeader(t *testing.T) {
 		}
 		writer.WriteHeader(http.StatusOK)
 	}), nil)
-	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:12345/v1/models", nil)
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:12345/v1/models", nil)
 	request.RemoteAddr = "127.0.0.1:54321"
-	request.Header.Set("X-Api-Key", testLocalToken)
+	request.Header.Set("X-Api-Key", testHeaderValue)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
@@ -167,9 +150,9 @@ func TestInferenceHandlerAcceptsGeminiLocalAPIKeyHeader(t *testing.T) {
 		}
 		writer.WriteHeader(http.StatusOK)
 	}), nil)
-	request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:12345/v1beta/models/gemini-2.5-flash:generateContent", strings.NewReader(`{"contents":[]}`))
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:12345/v1beta/models/gemini-2.5-flash:generateContent", strings.NewReader(`{"contents":[]}`))
 	request.RemoteAddr = "127.0.0.1:54321"
-	request.Header.Set("X-Goog-Api-Key", testLocalToken)
+	request.Header.Set("X-Goog-Api-Key", testHeaderValue)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
@@ -184,8 +167,8 @@ func TestInferenceHandlerRejectsTwoLocalCredentialHeaders(t *testing.T) {
 		t.Error("request with ambiguous credentials reached upstream")
 	}), nil)
 	request := localRequest(http.MethodGet, "/v1/models", nil)
-	request.Header.Set("X-Api-Key", testLocalToken)
-	request.Header.Set("X-Goog-Api-Key", testLocalToken)
+	request.Header.Set("X-Api-Key", testHeaderValue)
+	request.Header.Set("X-Goog-Api-Key", testHeaderValue)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusUnauthorized {
@@ -237,6 +220,78 @@ func TestInferenceHandlerRejectsQueryParametersExceptGeminiSSE(t *testing.T) {
 	}
 }
 
+func TestInferenceHandlerRejectsRequestTrailers(t *testing.T) {
+	t.Parallel()
+
+	handler, count := newTestHandler(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("request with forbidden trailers reached upstream")
+	}), nil)
+	request := localRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"messages":[]}`))
+	request.ContentLength = -1
+	request.TransferEncoding = []string{"chunked"}
+	request.Trailer = http.Header{
+		"Authorization": {"Bearer forbidden-upstream-token"},
+		"Cookie":        {"session=forbidden"},
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+	if got := count.Load(); got != 0 {
+		t.Fatalf("upstream request count = %d, want 0", got)
+	}
+}
+
+func TestInferenceHandlerStripsSensitiveResponseTrailers(t *testing.T) {
+	t.Parallel()
+
+	handler, _ := newTestHandler(t, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Add("Trailer", "Set-Cookie")
+		writer.Header().Add("Trailer", "Location")
+		writer.Header().Add("Trailer", "X-Usage")
+		writer.WriteHeader(http.StatusOK)
+		if _, err := io.WriteString(writer, "complete"); err != nil {
+			t.Errorf("write upstream response: %v", err)
+		}
+		writer.Header().Set("Set-Cookie", "session=forbidden")
+		writer.Header().Set("Location", "https://untrusted.example")
+		writer.Header().Set("X-Usage", "input=1")
+	}), nil)
+	localServer := httptest.NewServer(handler)
+	t.Cleanup(localServer.Close)
+
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, localServer.URL+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+testHeaderValue)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("send request through local handler: %v", err)
+	}
+	body, readErr := io.ReadAll(response.Body)
+	closeErr := response.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read response body: %v", readErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close response body: %v", closeErr)
+	}
+	if string(body) != "complete" {
+		t.Fatalf("response body = %q, want complete", body)
+	}
+	if got := response.Trailer.Get("Set-Cookie"); got != "" {
+		t.Errorf("response forwarded Set-Cookie trailer %q", got)
+	}
+	if got := response.Trailer.Get("Location"); got != "" {
+		t.Errorf("response forwarded Location trailer %q", got)
+	}
+	if got := response.Trailer.Get("X-Usage"); got != "input=1" {
+		t.Errorf("response X-Usage trailer = %q, want input=1", got)
+	}
+}
+
 func TestInferenceHandlerSupportsGeminiInferenceRoutesOnly(t *testing.T) {
 	t.Parallel()
 
@@ -273,8 +328,28 @@ func TestInferenceHandlerFlushesStreamingResponses(t *testing.T) {
 
 	releaseUpstream := make(chan struct{})
 	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(releaseUpstream) })
+	release := func() { releaseOnce.Do(func() { close(releaseUpstream) }) }
+	defer release()
 
+	upstream := newStreamingUpstream(t, releaseUpstream)
+	localServer := newStreamingLocalServer(t, upstream)
+	assertStreamingResponse(t, localServer, release)
+	release()
+}
+
+func assertStreamingResponse(t *testing.T, localServer *httptest.Server, release func()) {
+	t.Helper()
+	response := sendStreamingRequest(t, localServer, release)
+	defer func() {
+		if err := response.Body.Close(); err != nil {
+			t.Errorf("close streaming response: %v", err)
+		}
+	}()
+	assertFirstStreamingChunk(t, response, release)
+}
+
+func newStreamingUpstream(t *testing.T, releaseUpstream <-chan struct{}) *httptest.Server {
+	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "text/event-stream")
 		writer.WriteHeader(http.StatusOK)
@@ -283,14 +358,22 @@ func TestInferenceHandlerFlushesStreamingResponses(t *testing.T) {
 			t.Error("upstream response writer does not support streaming")
 			return
 		}
-		_, _ = io.WriteString(writer, "data: first\n\n")
+		if _, err := io.WriteString(writer, "data: first\n\n"); err != nil {
+			t.Errorf("write first event: %v", err)
+		}
 		flusher.Flush()
 		<-releaseUpstream
-		_, _ = io.WriteString(writer, "data: [DONE]\n\n")
+		if _, err := io.WriteString(writer, "data: [DONE]\n\n"); err != nil {
+			t.Errorf("write completion event: %v", err)
+		}
 		flusher.Flush()
 	}))
 	t.Cleanup(upstream.Close)
+	return upstream
+}
 
+func newStreamingLocalServer(t *testing.T, upstream *httptest.Server) *httptest.Server {
+	t.Helper()
 	upstreamAddress := strings.TrimPrefix(upstream.URL, "http://")
 	target, err := url.Parse("http://gateway.example.ts.net:4000")
 	if err != nil {
@@ -298,7 +381,7 @@ func TestInferenceHandlerFlushesStreamingResponses(t *testing.T) {
 	}
 	handler, err := NewHandler(Config{
 		Target:     target,
-		LocalToken: testLocalToken,
+		LocalToken: testHeaderValue,
 		Logger:     log.New(io.Discard, "", 0),
 	}, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, upstreamAddress)
@@ -308,35 +391,46 @@ func TestInferenceHandlerFlushesStreamingResponses(t *testing.T) {
 	}
 	localServer := httptest.NewServer(handler)
 	t.Cleanup(localServer.Close)
+	return localServer
+}
 
-	request, err := http.NewRequest(http.MethodPost, localServer.URL+"/v1/chat/completions", strings.NewReader(`{"stream":true}`))
+func sendStreamingRequest(t *testing.T, localServer *httptest.Server, release func()) *http.Response {
+	t.Helper()
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, localServer.URL+"/v1/chat/completions", strings.NewReader(`{"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Header.Set("Authorization", "Bearer "+testLocalToken)
+	request.Header.Set("Authorization", "Bearer "+testHeaderValue)
 	request.Header.Set("Accept", "text/event-stream")
 	responseChannel := make(chan *http.Response, 1)
 	errorChannel := make(chan error, 1)
 	go func() {
-		response, requestErr := http.DefaultClient.Do(request)
+		response, requestErr := http.DefaultClient.Do(request) //nolint:bodyclose // response is returned to the caller for stream assertions.
 		if requestErr != nil {
 			errorChannel <- requestErr
 			return
 		}
 		responseChannel <- response
 	}()
+	return awaitStreamingResponse(t, responseChannel, errorChannel, release)
+}
 
-	var response *http.Response
+func awaitStreamingResponse(t *testing.T, responses <-chan *http.Response, errors <-chan error, release func()) *http.Response {
+	t.Helper()
 	select {
-	case response = <-responseChannel:
-	case err := <-errorChannel:
+	case response := <-responses:
+		return response
+	case err := <-errors:
 		t.Fatalf("streaming request failed: %v", err)
 	case <-time.After(3 * time.Second):
-		releaseOnce.Do(func() { close(releaseUpstream) })
+		release()
 		t.Fatal("local client did not receive streaming response headers before upstream completed")
 	}
-	defer response.Body.Close()
+	return nil
+}
 
+func assertFirstStreamingChunk(t *testing.T, response *http.Response, release func()) {
+	t.Helper()
 	firstLineChannel := make(chan string, 1)
 	readErrorChannel := make(chan error, 1)
 	go func() {
@@ -349,15 +443,13 @@ func TestInferenceHandlerFlushesStreamingResponses(t *testing.T) {
 	}()
 	select {
 	case firstLine := <-firstLineChannel:
-		if firstLine != "data: first\n" {
-			t.Fatalf("first streamed line = %q", firstLine)
-		}
+		assertSameValue(t, "first streamed line", firstLine, "data: first\n")
 	case err := <-readErrorChannel:
 		t.Fatalf("read first streamed line: %v", err)
 	case <-time.After(3 * time.Second):
+		release()
 		t.Fatal("first inference chunk was buffered until upstream completion")
 	}
-	releaseOnce.Do(func() { close(releaseUpstream) })
 }
 
 func TestNewHandlerValidatesItsTarget(t *testing.T) {
@@ -367,7 +459,7 @@ func TestNewHandlerValidatesItsTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = NewHandler(Config{Target: publicTarget, LocalToken: testLocalToken}, func(context.Context, string, string) (net.Conn, error) {
+	_, err = NewHandler(Config{Target: publicTarget, LocalToken: testHeaderValue}, func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("test dialer must not be used")
 	})
 	if err == nil {
@@ -381,7 +473,7 @@ func TestInferenceHandlerRejectsUnauthorizedRequests(t *testing.T) {
 	handler, count := newTestHandler(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("unauthorized request reached upstream")
 	}), nil)
-	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:12345/v1/models", nil)
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:12345/v1/models", nil)
 	request.RemoteAddr = "127.0.0.1:54321"
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -493,7 +585,7 @@ func TestInferenceHandlerDoesNotLogPromptsOrCredentials(t *testing.T) {
 	}
 	handler, err := NewHandler(Config{
 		Target:        target,
-		LocalToken:    testLocalToken,
+		LocalToken:    testHeaderValue,
 		UpstreamToken: "upstream-secret-for-test",
 		Logger:        log.New(&logs, "", 0),
 	}, func(context.Context, string, string) (net.Conn, error) {
@@ -509,9 +601,23 @@ func TestInferenceHandlerDoesNotLogPromptsOrCredentials(t *testing.T) {
 	if response.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadGateway)
 	}
-	for _, sensitive := range []string{"private prompt that must not be logged", testLocalToken, "upstream-secret-for-test"} {
+	for _, sensitive := range []string{"private prompt that must not be logged", testHeaderValue, "upstream-secret-for-test"} {
 		if strings.Contains(logs.String(), sensitive) {
 			t.Fatalf("logs contain sensitive value %q", sensitive)
 		}
+	}
+}
+
+func assertSameValue[T comparable](t *testing.T, label string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Errorf("%s = %v, want %v", label, got, want)
+	}
+}
+
+func assertStringContains(t *testing.T, label, got, wantSubstring string) {
+	t.Helper()
+	if !strings.Contains(got, wantSubstring) {
+		t.Errorf("%s = %q, want substring %q", label, got, wantSubstring)
 	}
 }

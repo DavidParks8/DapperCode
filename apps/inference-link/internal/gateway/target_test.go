@@ -35,7 +35,7 @@ func TestParseTargetRejectsNonTailnetOrAmbiguousDestinations(t *testing.T) {
 		{name: "loopback address", input: "http://127.0.0.1:4000"},
 		{name: "non-tailnet shared address", input: "http://100.1.2.3:4000"},
 		{name: "unsupported scheme", input: "ftp://gateway.example.ts.net:4000"},
-		{name: "embedded credentials", input: "https://user:secret@gateway.example.ts.net:4000"},
+		{name: "embedded credentials", input: "https://user@gateway.example.ts.net:4000"},
 		{name: "path prefix", input: "https://gateway.example.ts.net:4000/v1"},
 		{name: "query", input: "https://gateway.example.ts.net:4000?target=other"},
 		{name: "fragment", input: "https://gateway.example.ts.net:4000#fragment"},

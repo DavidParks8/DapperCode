@@ -162,10 +162,13 @@ pnpm --filter @dappercode/mobile run test
 Inference Link changes (from `apps/inference-link`):
 
 ```bash
-go test -tags ts_omit_logtail ./...
+go test -tags ts_omit_logtail -cover ./...
 go vet -tags ts_omit_logtail ./...
+golangci-lint run
 go build -tags ts_omit_logtail -trimpath ./cmd/inference-link
 ```
+
+The Inference Link test scripts enforce at least 80% statement coverage in every Go package.
 
 Mobile layout or navigation changes also need the end-to-end layout suite, which measures real
 on-screen geometry through the production Rust bridge and a deterministic ACP fixture:

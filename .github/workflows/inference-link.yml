@@ -44,18 +44,29 @@ jobs:
           cache: true
           cache-dependency-path: apps/inference-link/go.sum
 
-      - name: Check module files
-        run: go mod tidy -diff
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16.0
+          working-directory: apps/inference-link
+          install-only: true
+        env:
+          CGO_ENABLED: '0'
 
-      - name: Test
-        run: go test -tags ts_omit_logtail ./...
+      - name: Verify golangci-lint installation
+        run: golangci-lint version
+
+      - name: Test, coverage, vet, and lint (Windows)
+        if: runner.os == 'Windows'
+        run: .\scripts\test.ps1
+
+      - name: Test, coverage, vet, and lint (Unix)
+        if: runner.os != 'Windows'
+        run: sh ./scripts/test.sh
 
       - name: Test race detector on Linux
         if: runner.os == 'Linux'
         run: go test -race -tags ts_omit_logtail ./...
-
-      - name: Vet
-        run: go vet -tags ts_omit_logtail ./...
 
       - name: Build
         run: go build -tags ts_omit_logtail -trimpath ./cmd/inference-link

@@ -35,10 +35,13 @@ For `apps/inference-link`, run from that directory:
 
 ```bash
 go mod tidy -diff
-go test -tags ts_omit_logtail ./...
+go test -tags ts_omit_logtail -cover ./...
 go vet -tags ts_omit_logtail ./...
+golangci-lint run
 go build -tags ts_omit_logtail -trimpath ./cmd/inference-link
 ```
+
+The Inference Link test scripts enforce at least 80% statement coverage in every Go package.
 
 `pnpm run duplicates:check` validates authored mobile and native source separately. Generated
 artifacts and dedicated test files/directories are excluded; inline Rust unit tests remain subject

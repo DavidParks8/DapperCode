@@ -1,3 +1,4 @@
+// Package gateway provides the fixed-target, inference-only local API handler.
 package gateway
 
 import (
@@ -50,8 +51,10 @@ var allowedInferenceRoutes = map[string]map[string]struct{}{
 	},
 }
 
+// DialContextFunc matches the context-aware dialer required by the gateway transport.
 type DialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
+// Config contains the fixed target and security limits for the inference handler.
 type Config struct {
 	Target                *url.URL
 	LocalToken            string
@@ -61,37 +64,66 @@ type Config struct {
 	Logger                *log.Logger
 }
 
+// NewHandler creates a loopback inference proxy restricted to the configured tailnet target.
 func NewHandler(config Config, dialContext DialContextFunc) (http.Handler, error) {
-	if config.Target == nil {
-		return nil, errors.New("tailnet Agentgateway target is required")
-	}
-	validatedTarget, err := ParseTarget(config.Target.String())
+	config, err := normalizeConfig(config, dialContext)
 	if err != nil {
 		return nil, err
 	}
+	return &inferenceHandler{
+		config:    config,
+		proxy:     newInferenceReverseProxy(config, dialContext),
+		semaphore: make(chan struct{}, config.MaxConcurrentRequests),
+	}, nil
+}
+
+func normalizeConfig(config Config, dialContext DialContextFunc) (Config, error) {
+	if config.Target == nil {
+		return Config{}, errors.New("tailnet Agentgateway target is required")
+	}
+	validatedTarget, err := ParseTarget(config.Target.String())
+	if err != nil {
+		return Config{}, err
+	}
 	config.Target = validatedTarget
 	if len(config.LocalToken) < 32 {
-		return nil, errors.New("local API token must contain at least 32 characters")
+		return Config{}, errors.New("local API token must contain at least 32 characters")
 	}
 	if dialContext == nil {
-		return nil, errors.New("tailnet dialer is required")
+		return Config{}, errors.New("tailnet dialer is required")
 	}
+	if err := normalizeRequestLimits(&config); err != nil {
+		return Config{}, err
+	}
+	if config.Logger == nil {
+		config.Logger = log.Default()
+	}
+	return config, nil
+}
+
+func normalizeRequestLimits(config *Config) error {
 	if config.MaxRequestBytes <= 0 {
 		config.MaxRequestBytes = defaultMaxRequestBytes
 	}
 	if config.MaxRequestBytes > maximumRequestBytes {
-		return nil, errors.New("maximum request body size cannot exceed 16 MiB")
+		return errors.New("maximum request body size cannot exceed 16 MiB")
 	}
 	if config.MaxConcurrentRequests <= 0 {
 		config.MaxConcurrentRequests = defaultMaxConcurrentRequests
 	}
 	if config.MaxConcurrentRequests > maximumConcurrentRequests {
-		return nil, errors.New("maximum concurrent requests cannot exceed 8")
+		return errors.New("maximum concurrent requests cannot exceed 8")
 	}
-	if config.Logger == nil {
-		config.Logger = log.Default()
-	}
+	return nil
+}
 
+type inferenceHandler struct {
+	config    Config
+	proxy     *httputil.ReverseProxy
+	semaphore chan struct{}
+}
+
+func newInferenceReverseProxy(config Config, dialContext DialContextFunc) *httputil.ReverseProxy {
 	transport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           dialContext,
@@ -103,93 +135,163 @@ func NewHandler(config Config, dialContext DialContextFunc) (http.Handler, error
 		ResponseHeaderTimeout: 0,
 		ForceAttemptHTTP2:     true,
 	}
-	reverseProxy := &httputil.ReverseProxy{
+	return &httputil.ReverseProxy{
 		Transport:     transport,
 		FlushInterval: -1,
 		Rewrite: func(request *httputil.ProxyRequest) {
-			request.SetURL(config.Target)
-			request.Out.Host = config.Target.Host
-			request.Out.Header = inferenceHeaders(request.In.Header)
-			if config.UpstreamToken != "" {
-				request.Out.Header.Set("Authorization", "Bearer "+config.UpstreamToken)
-			}
+			rewriteInferenceRequest(request, config)
 		},
-		ModifyResponse: func(response *http.Response) error {
-			if response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest {
-				return errors.New("upstream redirects are not allowed")
-			}
-			response.Header.Del("Set-Cookie")
-			response.Header.Del("Location")
-			return nil
-		},
+		ModifyResponse: modifyInferenceResponse,
 		ErrorHandler: func(writer http.ResponseWriter, request *http.Request, err error) {
-			config.Logger.Printf("inference upstream request failed: path=%s error=%v", request.URL.Path, err)
-			writeAPIError(writer, http.StatusBadGateway, "inference gateway unavailable")
+			handleInferenceProxyError(writer, request, err, config.Logger)
 		},
 	}
+}
 
-	semaphore := make(chan struct{}, config.MaxConcurrentRequests)
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if !isLoopbackRemote(request.RemoteAddr) || !isLoopbackHost(request.Host) {
-			writeAPIError(writer, http.StatusForbidden, "loopback clients only")
-			return
-		}
-		if request.Header.Get("Origin") != "" {
-			writeAPIError(writer, http.StatusForbidden, "browser-origin requests are not supported")
-			return
-		}
-		if !hasLocalToken(request.Header, config.LocalToken) {
-			writer.Header().Set("WWW-Authenticate", "Bearer")
-			writeAPIError(writer, http.StatusUnauthorized, "valid local bearer token required")
-			return
-		}
-		if request.URL.Opaque != "" || request.URL.RawPath != "" {
-			writeAPIError(writer, http.StatusNotFound, "inference route not allowed")
-			return
-		}
-		if !allowedQuery(request.URL.Path, request.URL.RawQuery) {
-			writeAPIError(writer, http.StatusBadRequest, "query parameters are not allowed on this inference route")
-			return
-		}
-		if request.Header.Get("Upgrade") != "" || hasConnectionUpgrade(request.Header.Get("Connection")) {
-			writeAPIError(writer, http.StatusBadRequest, "protocol upgrades are not supported")
-			return
-		}
-		if !allowedMethod(request.Method, request.URL.Path) {
-			if allowedInferencePath(request.URL.Path) {
-				writeAPIError(writer, http.StatusMethodNotAllowed, "method not allowed for inference route")
-				return
-			}
-			writeAPIError(writer, http.StatusNotFound, "inference route not allowed")
-			return
-		}
-		select {
-		case semaphore <- struct{}{}:
-			defer func() { <-semaphore }()
-		case <-request.Context().Done():
-			return
-		default:
-			writeAPIError(writer, http.StatusTooManyRequests, "inference request limit reached")
-			return
-		}
+func rewriteInferenceRequest(request *httputil.ProxyRequest, config Config) {
+	request.SetURL(config.Target)
+	request.Out.Host = config.Target.Host
+	request.Out.Trailer = nil
+	request.Out.TransferEncoding = nil
+	request.Out.Header = inferenceHeaders(request.In.Header)
+	if config.UpstreamToken != "" {
+		request.Out.Header.Set("Authorization", "Bearer "+config.UpstreamToken)
+	}
+}
 
-		if request.Method == http.MethodGet {
-			if request.ContentLength != 0 || len(request.TransferEncoding) > 0 {
-				writeAPIError(writer, http.StatusBadRequest, "GET request bodies are not supported")
-				return
-			}
-		} else if err := readBoundedBody(writer, request, config.MaxRequestBytes); err != nil {
-			var maxBytesError *http.MaxBytesError
-			if errors.As(err, &maxBytesError) {
-				writeAPIError(writer, http.StatusRequestEntityTooLarge, "inference request body exceeds configured limit")
-				return
-			}
-			writeAPIError(writer, http.StatusBadRequest, "could not read inference request body")
-			return
-		}
+func modifyInferenceResponse(response *http.Response) error {
+	if response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest {
+		return errors.New("upstream redirects are not allowed")
+	}
+	response.Header.Del("Set-Cookie")
+	response.Header.Del("Location")
+	response.Trailer.Del("Set-Cookie")
+	response.Trailer.Del("Location")
+	if response.Body != nil {
+		response.Body = &responseTrailerSanitizer{ReadCloser: response.Body, response: response}
+	}
+	return nil
+}
 
-		reverseProxy.ServeHTTP(writer, request)
-	}), nil
+func handleInferenceProxyError(writer http.ResponseWriter, request *http.Request, err error, logger *log.Logger) {
+	logger.Printf("inference upstream request failed: path=%s error=%v", request.URL.Path, err)
+	writeAPIError(writer, http.StatusBadGateway, "inference gateway unavailable")
+}
+
+func (handler *inferenceHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	if !handler.validateLocalClient(writer, request) {
+		return
+	}
+	if !handler.validateInferenceRoute(writer, request) {
+		return
+	}
+	if !handler.acquireRequestSlot(writer, request) {
+		return
+	}
+	defer func() { <-handler.semaphore }()
+	if !handler.prepareInferenceRequest(writer, request) {
+		return
+	}
+	handler.proxy.ServeHTTP(writer, request)
+}
+
+func (handler *inferenceHandler) validateLocalClient(writer http.ResponseWriter, request *http.Request) bool {
+	if !isLoopbackRemote(request.RemoteAddr) || !isLoopbackHost(request.Host) {
+		writeAPIError(writer, http.StatusForbidden, "loopback clients only")
+		return false
+	}
+	if request.Header.Get("Origin") != "" {
+		writeAPIError(writer, http.StatusForbidden, "browser-origin requests are not supported")
+		return false
+	}
+	if !hasLocalToken(request.Header, handler.config.LocalToken) {
+		writer.Header().Set("WWW-Authenticate", "Bearer")
+		writeAPIError(writer, http.StatusUnauthorized, "valid local bearer token required")
+		return false
+	}
+	return true
+}
+
+func (handler *inferenceHandler) validateInferenceRoute(writer http.ResponseWriter, request *http.Request) bool {
+	if request.URL.Opaque != "" || request.URL.RawPath != "" {
+		writeAPIError(writer, http.StatusNotFound, "inference route not allowed")
+		return false
+	}
+	if !allowedQuery(request.URL.Path, request.URL.RawQuery) {
+		writeAPIError(writer, http.StatusBadRequest, "query parameters are not allowed on this inference route")
+		return false
+	}
+	if request.Header.Get("Upgrade") != "" || hasConnectionUpgrade(request.Header.Get("Connection")) {
+		writeAPIError(writer, http.StatusBadRequest, "protocol upgrades are not supported")
+		return false
+	}
+	if !allowedMethod(request.Method, request.URL.Path) {
+		writeMethodError(writer, request.URL.Path)
+		return false
+	}
+	return true
+}
+
+func writeMethodError(writer http.ResponseWriter, path string) {
+	if allowedInferencePath(path) {
+		writeAPIError(writer, http.StatusMethodNotAllowed, "method not allowed for inference route")
+		return
+	}
+	writeAPIError(writer, http.StatusNotFound, "inference route not allowed")
+}
+
+func (handler *inferenceHandler) acquireRequestSlot(writer http.ResponseWriter, request *http.Request) bool {
+	select {
+	case handler.semaphore <- struct{}{}:
+		return true
+	case <-request.Context().Done():
+		return false
+	default:
+		writeAPIError(writer, http.StatusTooManyRequests, "inference request limit reached")
+		return false
+	}
+}
+
+func (handler *inferenceHandler) prepareInferenceRequest(writer http.ResponseWriter, request *http.Request) bool {
+	if request.Method == http.MethodGet {
+		if request.ContentLength != 0 || len(request.TransferEncoding) > 0 {
+			writeAPIError(writer, http.StatusBadRequest, "GET request bodies are not supported")
+			return false
+		}
+	} else if err := readBoundedBody(writer, request, handler.config.MaxRequestBytes); err != nil {
+		writeBodyReadError(writer, err)
+		return false
+	}
+	if len(request.Trailer) > 0 {
+		writeAPIError(writer, http.StatusBadRequest, "request trailers are not supported")
+		return false
+	}
+	request.Trailer = nil
+	request.TransferEncoding = nil
+	return true
+}
+
+func writeBodyReadError(writer http.ResponseWriter, err error) {
+	var maxBytesError *http.MaxBytesError
+	if errors.As(err, &maxBytesError) {
+		writeAPIError(writer, http.StatusRequestEntityTooLarge, "inference request body exceeds configured limit")
+		return
+	}
+	writeAPIError(writer, http.StatusBadRequest, "could not read inference request body")
+}
+
+type responseTrailerSanitizer struct {
+	io.ReadCloser
+	response *http.Response
+}
+
+func (body *responseTrailerSanitizer) Read(buffer []byte) (int, error) {
+	read, err := body.ReadCloser.Read(buffer)
+	if errors.Is(err, io.EOF) {
+		body.response.Trailer.Del("Set-Cookie")
+		body.response.Trailer.Del("Location")
+	}
+	return read, err
 }
 
 func inferenceHeaders(source http.Header) http.Header {
@@ -329,7 +431,9 @@ func isLoopbackHost(host string) bool {
 func readBoundedBody(writer http.ResponseWriter, request *http.Request, limit int64) error {
 	if request.ContentLength > limit {
 		if request.Body != nil {
-			_ = request.Body.Close()
+			if closeErr := request.Body.Close(); closeErr != nil {
+				return errors.Join(&http.MaxBytesError{Limit: limit}, closeErr)
+			}
 		}
 		return &http.MaxBytesError{Limit: limit}
 	}
@@ -354,12 +458,14 @@ func readBoundedBody(writer http.ResponseWriter, request *http.Request, limit in
 func writeAPIError(writer http.ResponseWriter, statusCode int, message string) {
 	writer.Header().Set("Content-Type", "application/json")
 	writer.WriteHeader(statusCode)
-	_ = json.NewEncoder(writer).Encode(apiErrorEnvelope{
+	if err := json.NewEncoder(writer).Encode(apiErrorEnvelope{
 		Error: apiError{
 			Message: message,
 			Type:    "inference_link_error",
 		},
-	})
+	}); err != nil {
+		return
+	}
 }
 
 type apiErrorEnvelope struct {
