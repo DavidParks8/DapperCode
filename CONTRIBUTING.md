@@ -7,6 +7,7 @@ Read [README.md](README.md), [setup and operations](docs/setup-and-operations.md
 
 - `apps/mobile`: Expo React Native client
 - `apps/desktop`: Rust operator and native platform shells
+- `apps/inference-link`: standalone Go inference client using an embedded userspace Tailscale node
 - `services/rust-bridge`: authenticated Rust bridge
 - `scripts`: development and artifact automation
 
@@ -28,6 +29,15 @@ pnpm run lint
 pnpm run duplicates:check
 pnpm run typecheck
 pnpm run test
+```
+
+For `apps/inference-link`, run from that directory:
+
+```bash
+go mod tidy -diff
+go test -tags ts_omit_logtail ./...
+go vet -tags ts_omit_logtail ./...
+go build -tags ts_omit_logtail -trimpath ./cmd/inference-link
 ```
 
 `pnpm run duplicates:check` validates authored mobile and native source separately. Generated

@@ -6,6 +6,7 @@ DapperCode controls ACP-compatible coding agents from a phone.
 
 - `apps/mobile`: Expo React Native client
 - `apps/desktop`: Rust operator plus native desktop shells
+- `apps/inference-link`: standalone Go inference client with an embedded `tsnet` node
 - `services/rust-bridge`: authenticated ACP bridge and host services
 - `scripts`: development, bundle, contract, version, and coverage automation
 
@@ -58,6 +59,16 @@ distributions.
 
 `MainScreen.tsx` is large; edit it surgically.
 
+### Inference Link
+
+- `apps/inference-link/cmd/inference-link`: standalone client entrypoint.
+- `apps/inference-link/internal/gateway`: fixed-target, inference-route-only localhost proxy.
+- `apps/inference-link` is independent of the DapperCode ACP bridge and desktop operator.
+- The client must bind only to loopback, dial only its validated tailnet Agentgateway target, and
+  never become a generic HTTP/SOCKS/TCP proxy. Keep `ts_omit_logtail` enabled in tests and builds.
+- Tailnet state stays in the OS per-user application-data directory; tokens must not be checked in,
+  logged, or passed as command-line arguments.
+
 ## Primary Commands
 
 ```bash
@@ -85,8 +96,11 @@ Do not automatically restart a user bridge during debugging unless explicitly re
 - Keep bridge contract changes mirrored in Rust, mobile types/client, fixtures, tests, and docs.
 - Setup/lifecycle changes belong under `apps/desktop/crates/core` and native shell directories, not package scripts.
 - Never add a Node bridge package, JavaScript operator fallback, or bridge update RPC.
-- Never write app-owned configuration or state into a user repository; it belongs in the central data
-  directory (`DAPPERCODE_DATA_DIR` overrides it for tests).
+- Inference Link route additions require explicit allowlist entries and regression tests; never
+  expose arbitrary targets, general proxying, subnet routes, or prompt/body logging.
+- Never write app-owned configuration or state into a user repository. DapperCode-owned state belongs
+  in the central data directory (`DAPPERCODE_DATA_DIR` overrides it for tests); Inference Link's
+  `tsnet` identity belongs in its OS per-user application-data directory.
 - Preserve the central data directory, keychain entries, bridge logs, and user-installed agent state.
 - Bridge ports are allocated per workspace, never hard-coded, so parallel worktrees keep working.
 - Shell-wide cross-component mobile state lives in `apps/mobile/src/shell/state` as jotai atoms;
@@ -143,6 +157,14 @@ Mobile changes:
 pnpm --filter @dappercode/mobile run lint
 pnpm --filter @dappercode/mobile run typecheck
 pnpm --filter @dappercode/mobile run test
+```
+
+Inference Link changes (from `apps/inference-link`):
+
+```bash
+go test -tags ts_omit_logtail ./...
+go vet -tags ts_omit_logtail ./...
+go build -tags ts_omit_logtail -trimpath ./cmd/inference-link
 ```
 
 Mobile layout or navigation changes also need the end-to-end layout suite, which measures real

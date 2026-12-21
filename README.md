@@ -10,6 +10,8 @@ the public internet.
 ## Product Layout
 
 - `apps/desktop`: Rust `dappercode` operator plus native macOS and Windows shells
+- `apps/inference-link`: standalone, localhost-only inference client using an embedded
+  userspace Tailscale node
 - `services/rust-bridge`: Axum bridge and ACP process manager
 - `apps/mobile`: Expo and React Native client
 - `contracts`: versioned bridge RPC fixtures
@@ -93,6 +95,15 @@ runtime. Active browser previews keep per-workspace origins rather than sharing 
 Admitted runs survive mobile disconnects; idle workers are retired conservatively after a grace
 period, while queued work, active runs, approvals, user input, steers, previews, and reconnect replay
 keep their worker alive.
+
+## Inference Link
+
+Inference Link is a separate, least-privilege client for an existing Tailscale tailnet. It embeds
+Tailscale's Go `tsnet` userspace stack, exposes inference-only API routes on loopback, and dials one
+configured tailnet Agentgateway endpoint. It does not create a system VPN interface, change system
+routes, or provide general-purpose proxying. See
+[`apps/inference-link/README.md`](apps/inference-link/README.md) for its network boundary, security
+model, build instructions, and review checklist.
 
 ## Rust Operator
 

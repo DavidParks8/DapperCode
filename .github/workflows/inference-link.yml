@@ -1,0 +1,61 @@
+name: Inference Link
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - apps/inference-link/**
+      - .github/workflows/inference-link.yml
+  pull_request:
+    branches:
+      - main
+    paths:
+      - apps/inference-link/**
+      - .github/workflows/inference-link.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-26
+    defaults:
+      run:
+        working-directory: apps/inference-link
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: true
+          cache-dependency-path: apps/inference-link/go.sum
+
+      - name: Check module files
+        run: go mod tidy -diff
+
+      - name: Test
+        run: go test -tags ts_omit_logtail ./...
+
+      - name: Test race detector on Linux
+        if: runner.os == 'Linux'
+        run: go test -race -tags ts_omit_logtail ./...
+
+      - name: Vet
+        run: go vet -tags ts_omit_logtail ./...
+
+      - name: Build
+        run: go build -tags ts_omit_logtail -trimpath ./cmd/inference-link

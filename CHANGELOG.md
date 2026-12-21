@@ -6,6 +6,9 @@ All notable DapperCode changes are documented here.
 
 ### Added
 
+- Added DapperCode Inference Link, a separate Go client that embeds Tailscale's userspace `tsnet`
+  node, exposes a bounded inference-only API on loopback, and forwards to one configured tailnet
+  Agentgateway endpoint without installing a system VPN or changing host routes.
 - On-device (local) inference gains the **Nanbeige4.3** family (**Nanbeige4.3 3B** in **Q4_K_M**,
   **Q6_K**, and **Q8_0**): pinned public GGUFs from `Nanbeige/Nanbeige4.3-3B-GGUF` at revision
   `fe50591c889c2beeb957f0bc39a9bec23783846f` (Apache-2.0; BF16 sibling excluded) with looped-layer
