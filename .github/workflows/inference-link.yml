@@ -45,7 +45,7 @@ jobs:
           cache-dependency-path: apps/inference-link/go.sum
 
       - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@v10
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: v2.16.0
           working-directory: apps/inference-link
