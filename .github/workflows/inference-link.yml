@@ -1,0 +1,86 @@
+name: Inference Link
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - apps/inference-link/**
+      - .github/workflows/inference-link.yml
+  pull_request:
+    branches:
+      - main
+    paths:
+      - apps/inference-link/**
+      - .github/workflows/inference-link.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-26
+    defaults:
+      run:
+        working-directory: apps/inference-link
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: true
+          cache-dependency-path: apps/inference-link/go.sum
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: apps/inference-link
+          install-only: true
+        env:
+          CGO_ENABLED: '0'
+
+      - name: Verify golangci-lint installation
+        run: golangci-lint version
+
+      - name: Test, coverage, vet, and lint (Windows)
+        if: runner.os == 'Windows'
+        run: .\scripts\test.ps1
+
+      - name: Test, coverage, vet, and lint (Unix)
+        if: runner.os != 'Windows'
+        run: sh ./scripts/test.sh
+
+      - name: Test race detector on Linux
+        if: runner.os == 'Linux'
+        run: go test -race -tags ts_omit_logtail ./...
+
+      - name: Enforce Go branch coverage on Linux
+        if: runner.os == 'Linux'
+        env:
+          CGO_ENABLED: '0'
+          GOFLAGS: -tags=ts_omit_logtail
+        run: |
+          go run github.com/shrydev2020/gomcdc/v2@v2.1.1 test \
+            --coverage=decision,switch-clause-body,select-clause-body --strict \
+            --fail-under-decision=80 --fail-under-switch-clause-body=80 \
+            --fail-under-select-clause-body=80 --output=coverage/branches.txt ./...
+          sed -n '/^Summary:$/,/^Package:/p' coverage/branches.txt
+
+      - name: Build
+        env:
+          CGO_ENABLED: '0'
+        run: go build -tags ts_omit_logtail -trimpath ./cmd/inference-link
