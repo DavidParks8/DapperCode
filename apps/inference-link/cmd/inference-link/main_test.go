@@ -15,8 +15,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"tailscale.com/tsnet"
 )
 
 const testHeaderValue = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -161,6 +159,13 @@ func TestRunCLIWritesA32ByteLocalCredential(t *testing.T) {
 	}
 }
 
+func TestRunCLIRejectsUnknownFlag(t *testing.T) {
+	err := runCLI([]string{"--unknown"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+		t.Fatalf("unexpected CLI error: %v", err)
+	}
+}
+
 func TestWriteLocalTokenReportsWriterErrors(t *testing.T) {
 	if err := writeLocalToken(failingWriter{}); err == nil {
 		t.Fatal("writeLocalToken succeeded with a failing writer")
@@ -213,9 +218,9 @@ func TestSystemRuntimeCreatesConfiguredTailnetNode(t *testing.T) {
 	if runtime.newTailnetNode == nil || runtime.listen == nil || runtime.notify == nil || runtime.logger == nil || runtime.httpLogger == nil {
 		t.Fatal("system runtime has an incomplete dependency")
 	}
-	node, ok := runtime.newTailnetNode(t.TempDir(), "inference-link-test", "tag:inference-client").(*tsnet.Server)
+	node, ok := runtime.newTailnetNode(t.TempDir(), "inference-link-test", "tag:inference-client").(*strictTailnetNode)
 	if !ok {
-		t.Fatal("system runtime did not create a tsnet.Server")
+		t.Fatal("system runtime did not create a tailnet-only node")
 	}
 	if node.Hostname != "inference-link-test" || len(node.AdvertiseTags) != 1 || node.AdvertiseTags[0] != "tag:inference-client" {
 		t.Fatalf("tailnet node configuration = hostname %q, tags %v", node.Hostname, node.AdvertiseTags)
@@ -318,6 +323,40 @@ func TestRunWithRuntimeReportsTailnetAndListenerFailures(t *testing.T) {
 			t.Fatalf("run error = %v, want serve failure", err)
 		}
 	})
+}
+
+func TestRunRejectsDuplicateBeforeStartingTailnetNode(t *testing.T) {
+	stateDir := configureTestStateRoot(t, t.TempDir())
+	if err := prepareStateDirectory(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockStateDirectory(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeTailnetResource(lock, log.Default(), "test lock") })
+	node := &testTailnetNode{}
+	runtime := testRuntime(node, func(string) (net.Listener, error) {
+		return nil, errors.New("test listener unavailable")
+	})
+	options := validAppOptions(t)
+	err = runWithRuntime(options, runtime)
+	if err == nil || !strings.Contains(err.Error(), "another Inference Link process") || node.started {
+		t.Fatalf("duplicate launch: started=%t, err=%v", node.started, err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := runWithRuntime(options, runtime); err == nil || !node.started || !node.closed {
+		t.Fatalf("launch after release: started=%t, closed=%t, err=%v", node.started, node.closed, err)
+	}
+}
+
+func TestStateLockReportsUnavailableDirectory(t *testing.T) {
+	t.Parallel()
+	if _, err := lockStateDirectory(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("locking an unavailable state directory succeeded")
+	}
 }
 
 type testTailnetNode struct {

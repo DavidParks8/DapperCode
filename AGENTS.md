@@ -169,6 +169,8 @@ go build -tags ts_omit_logtail -trimpath ./cmd/inference-link
 ```
 
 The Inference Link test scripts enforce at least 80% statement coverage in every Go package.
+Linux CI also enforces 80% coverage for decision outcomes, switch clauses, and select clauses
+using the branch coverage command in `apps/inference-link/README.md`.
 
 Mobile layout or navigation changes also need the end-to-end layout suite, which measures real
 on-screen geometry through the production Rust bridge and a deterministic ACP fixture:

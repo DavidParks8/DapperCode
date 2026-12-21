@@ -7,6 +7,7 @@ github.com/fxamacker/cbor/v2,https://github.com/fxamacker/cbor/blob/v2.9.3/LICEN
 github.com/gaissmai/bart,https://github.com/gaissmai/bart/blob/v0.29.0/LICENSE,MIT
 github.com/go-json-experiment/json,https://github.com/go-json-experiment/json/blob/c27c302e5fc3/LICENSE,BSD-3-Clause
 github.com/godbus/dbus/v5,https://github.com/godbus/dbus/blob/v5.2.2/LICENSE,BSD-2-Clause
+github.com/gofrs/flock,https://github.com/gofrs/flock/blob/v0.13.2/LICENSE,BSD-3-Clause
 github.com/golang/groupcache/lru,https://github.com/golang/groupcache/blob/2c02b8208cf8/LICENSE,Apache-2.0
 github.com/google/btree,https://github.com/google/btree/blob/v1.1.3/LICENSE,Apache-2.0
 github.com/hdevalence/ed25519consensus,https://github.com/hdevalence/ed25519consensus/blob/v0.2.0/LICENSE,BSD-3-Clause

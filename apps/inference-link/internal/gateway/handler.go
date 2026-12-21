@@ -21,10 +21,15 @@ import (
 )
 
 const (
-	defaultMaxRequestBytes       int64 = 16 << 20
-	defaultMaxConcurrentRequests       = 8
-	maximumRequestBytes          int64 = defaultMaxRequestBytes
-	maximumConcurrentRequests          = defaultMaxConcurrentRequests
+	defaultMaxRequestBytes        int64 = 16 << 20
+	defaultMaxConcurrentRequests        = 8
+	maximumRequestBytes           int64 = defaultMaxRequestBytes
+	maximumConcurrentRequests           = defaultMaxConcurrentRequests
+	upstreamDialTimeout                 = 15 * time.Second
+	upstreamTLSHandshakeTimeout         = 10 * time.Second
+	upstreamResponseHeaderTimeout       = 2 * time.Minute
+	upstreamReadIdleTimeout             = 2 * time.Minute
+	localWriteTimeout                   = 30 * time.Second
 )
 
 var allowedInferenceRoutes = map[string]map[string]struct{}{
@@ -126,18 +131,20 @@ type inferenceHandler struct {
 func newInferenceReverseProxy(config Config, dialContext DialContextFunc) *httputil.ReverseProxy {
 	transport := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           dialContext,
+		DialContext:           boundedUpstreamDial(dialContext, upstreamDialTimeout),
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:   upstreamTLSHandshakeTimeout,
 		MaxIdleConns:          config.MaxConcurrentRequests,
 		MaxIdleConnsPerHost:   config.MaxConcurrentRequests,
 		MaxConnsPerHost:       config.MaxConcurrentRequests,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 0,
+		ResponseHeaderTimeout: upstreamResponseHeaderTimeout,
 		ForceAttemptHTTP2:     true,
 	}
 	return &httputil.ReverseProxy{
-		Transport:     transport,
+		Transport:     &inferenceTransport{Transport: transport, readIdleTimeout: upstreamReadIdleTimeout},
 		FlushInterval: -1,
+		ErrorLog:      config.Logger,
 		Rewrite: func(request *httputil.ProxyRequest) {
 			rewriteInferenceRequest(request, config)
 		},
@@ -145,6 +152,15 @@ func newInferenceReverseProxy(config Config, dialContext DialContextFunc) *httpu
 		ErrorHandler: func(writer http.ResponseWriter, request *http.Request, err error) {
 			handleInferenceProxyError(writer, request, err, config.Logger)
 		},
+	}
+}
+
+func boundedUpstreamDial(dial DialContextFunc, timeout time.Duration) DialContextFunc {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		// http.Transport may detach dialing from the originating request's deadline.
+		dialCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return dial(dialCtx, network, address)
 	}
 }
 
@@ -167,14 +183,11 @@ func modifyInferenceResponse(response *http.Response) error {
 	response.Header.Del("Location")
 	response.Trailer.Del("Set-Cookie")
 	response.Trailer.Del("Location")
-	if response.Body != nil {
-		response.Body = &responseTrailerSanitizer{ReadCloser: response.Body, response: response}
-	}
 	return nil
 }
 
 func handleInferenceProxyError(writer http.ResponseWriter, request *http.Request, err error, logger *log.Logger) {
-	logger.Printf("inference upstream request failed: path=%s error=%v", request.URL.Path, err)
+	logger.Printf("inference upstream request failed: path=%q error=%q", request.URL.EscapedPath(), err)
 	writeAPIError(writer, http.StatusBadGateway, "inference gateway unavailable")
 }
 
@@ -192,7 +205,10 @@ func (handler *inferenceHandler) ServeHTTP(writer http.ResponseWriter, request *
 	if !handler.prepareInferenceRequest(writer, request) {
 		return
 	}
-	handler.proxy.ServeHTTP(writer, request)
+	handler.proxy.ServeHTTP(&inferenceResponseWriter{
+		ResponseWriter: writer,
+		controller:     http.NewResponseController(writer),
+	}, request)
 }
 
 func (handler *inferenceHandler) validateLocalClient(writer http.ResponseWriter, request *http.Request) bool {
@@ -278,20 +294,6 @@ func writeBodyReadError(writer http.ResponseWriter, err error) {
 		return
 	}
 	writeAPIError(writer, http.StatusBadRequest, "could not read inference request body")
-}
-
-type responseTrailerSanitizer struct {
-	io.ReadCloser
-	response *http.Response
-}
-
-func (body *responseTrailerSanitizer) Read(buffer []byte) (int, error) {
-	read, err := body.ReadCloser.Read(buffer)
-	if errors.Is(err, io.EOF) {
-		body.response.Trailer.Del("Set-Cookie")
-		body.response.Trailer.Del("Location")
-	}
-	return read, err
 }
 
 func inferenceHeaders(source http.Header) http.Header {

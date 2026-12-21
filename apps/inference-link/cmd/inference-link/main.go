@@ -15,11 +15,13 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/DavidParks8/DapperCode/apps/inference-link/internal/gateway"
+	"github.com/gofrs/flock"
 	"tailscale.com/logtail"
 	"tailscale.com/tsnet"
 )
@@ -152,33 +154,42 @@ func validateRequestLimits(maxRequestBytes int64, maxConcurrentRequests int) err
 }
 
 func runWithRuntime(options appOptions, runtime appRuntime) error {
-	node, err := startTailnetNode(options, runtime)
+	stateDir, err := resolveStateDirectory()
 	if err != nil {
 		return err
 	}
-	defer closeTailnetNode(node, runtime.logger)
-	return serveLocalAPI(options, node, runtime)
-}
-
-func startTailnetNode(options appOptions, runtime appRuntime) (tailnetNode, error) {
-	stateDir, err := resolveStateDirectory()
-	if err != nil {
-		return nil, err
-	}
 	if err := prepareStateDirectory(stateDir); err != nil {
-		return nil, fmt.Errorf("create private tailnet state directory: %w", err)
+		return fmt.Errorf("create private tailnet state directory: %w", err)
 	}
+	lock, err := lockStateDirectory(stateDir)
+	if err != nil {
+		return err
+	}
+	defer closeTailnetResource(lock, runtime.logger, "tailnet state lock")
 
 	node := runtime.newTailnetNode(stateDir, options.hostname, options.tailnetTag)
 	if err := node.Start(); err != nil {
-		return nil, fmt.Errorf("start embedded tailnet node: %w", err)
+		return fmt.Errorf("start embedded tailnet node: %w", err)
 	}
-	return node, nil
+	defer closeTailnetResource(node, runtime.logger, "tailnet node")
+	return serveLocalAPI(options, node, runtime)
 }
 
-func closeTailnetNode(node tailnetNode, logger *log.Logger) {
-	if err := node.Close(); err != nil {
-		logger.Printf("inference-link: close tailnet node: %v", err)
+func lockStateDirectory(stateDir string) (*flock.Flock, error) {
+	lock := flock.New(filepath.Join(stateDir, "inference-link.lock"))
+	locked, err := lock.TryLock()
+	if err != nil {
+		return nil, fmt.Errorf("lock tailnet state directory: %w", err)
+	}
+	if !locked {
+		return nil, errors.New("another Inference Link process is using this tailnet state directory")
+	}
+	return lock, nil
+}
+
+func closeTailnetResource(resource io.Closer, logger *log.Logger, name string) {
+	if err := resource.Close(); err != nil {
+		logger.Printf("inference-link: close %s: %v", name, err)
 	}
 }
 
@@ -204,6 +215,7 @@ func serveLocalAPI(options appOptions, node tailnetNode, runtime appRuntime) err
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       45 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          runtime.httpLogger,
@@ -254,7 +266,7 @@ func systemRuntime() appRuntime {
 			if tailnetTag != "" {
 				node.AdvertiseTags = []string{tailnetTag}
 			}
-			return node
+			return &strictTailnetNode{Server: node}
 		},
 		listen: func(address string) (net.Listener, error) {
 			return (&net.ListenConfig{}).Listen(context.Background(), "tcp", address)

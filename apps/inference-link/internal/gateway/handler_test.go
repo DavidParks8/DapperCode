@@ -66,6 +66,7 @@ func TestInferenceRequestReplacesLocalTokenAndStreamsCompatibleResponse(t *testi
 
 	handler, count := newTestHandler(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		assertSameValue(t, "upstream path", request.URL.Path, "/v1/chat/completions")
+		assertSameValue(t, "upstream host", request.Host, "gateway.example.ts.net:4000")
 		assertSameValue(t, "upstream authorization", request.Header.Get("Authorization"), "Bearer upstream-secret")
 		assertSameValue(t, "upstream cookie", request.Header.Get("Cookie"), "")
 		assertSameValue(t, "upstream local API key", request.Header.Get("X-Api-Key"), "")
@@ -467,6 +468,84 @@ func TestNewHandlerValidatesItsTarget(t *testing.T) {
 	}
 }
 
+func TestNewHandlerRejectsInvalidConfiguration(t *testing.T) {
+	t.Parallel()
+	target, err := ParseTarget("https://gateway.example.ts.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("test dialer must not be used")
+	}
+	tests := []struct {
+		name   string
+		config Config
+		dial   DialContextFunc
+	}{
+		{name: "missing target", config: Config{LocalToken: testHeaderValue}, dial: dial},
+		{name: "missing token", config: Config{Target: target}, dial: dial},
+		{name: "missing dialer", config: Config{Target: target, LocalToken: testHeaderValue}},
+		{name: "body cap too high", config: Config{Target: target, LocalToken: testHeaderValue, MaxRequestBytes: maximumRequestBytes + 1}, dial: dial},
+		{name: "concurrency cap too high", config: Config{Target: target, LocalToken: testHeaderValue, MaxConcurrentRequests: maximumConcurrentRequests + 1}, dial: dial},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := NewHandler(test.config, test.dial); err == nil {
+				t.Fatal("NewHandler accepted invalid configuration")
+			}
+		})
+	}
+}
+
+func TestUpstreamDialHasItsOwnDeadline(t *testing.T) {
+	t.Parallel()
+	dial := boundedUpstreamDial(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			return nil, errors.New("dialer received no deadline")
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}, 10*time.Millisecond)
+	if _, err := dial(t.Context(), "tcp", "gateway.example.ts.net:443"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("dial error = %v, want deadline exceeded", err)
+	}
+}
+
+func TestResponseHeaderTimeoutReleasesRequestSlot(t *testing.T) {
+	t.Parallel()
+	finishUpstream := make(chan struct{})
+	defer close(finishUpstream)
+	handler, _ := newTestHandler(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/v1/chat/completions" {
+			<-finishUpstream
+			return
+		}
+		writer.WriteHeader(http.StatusOK)
+	}), func(config *Config) { config.MaxConcurrentRequests = 1 })
+	proxyHandler, ok := handler.(*inferenceHandler)
+	if !ok {
+		t.Fatal("unexpected handler type")
+	}
+	transport, ok := proxyHandler.proxy.Transport.(*inferenceTransport)
+	if !ok || transport.ResponseHeaderTimeout <= 0 || transport.TLSHandshakeTimeout <= 0 {
+		t.Fatal("the upstream transport must bound header and handshake waits")
+	}
+	transport.ResponseHeaderTimeout = 100 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	response := httptest.NewRecorder()
+	request := localRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)).WithContext(ctx)
+	handler.ServeHTTP(response, request)
+	assertSameValue(t, "timeout response", response.Code, http.StatusBadGateway)
+	if ctx.Err() != nil {
+		t.Fatal("request deadline elapsed before the upstream header timeout")
+	}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, localRequest(http.MethodGet, "/v1/models", nil))
+	assertSameValue(t, "next request", response.Code, http.StatusOK)
+}
+
 func TestInferenceHandlerRejectsUnauthorizedRequests(t *testing.T) {
 	t.Parallel()
 
@@ -516,6 +595,81 @@ func TestInferenceHandlerRestrictsRoutesAndMethods(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInferenceHandlerRejectsInvalidRequestMetadata(t *testing.T) {
+	t.Parallel()
+	handler, count := newTestHandler(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("invalid request reached upstream")
+	}), nil)
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		update func(*http.Request)
+		status int
+	}{
+		{name: "encoded path", method: http.MethodGet, path: "/v1/%6dodels", status: http.StatusNotFound},
+		{name: "upgrade", method: http.MethodGet, path: "/v1/models", update: func(r *http.Request) {
+			r.Header.Set("Connection", "upgrade")
+		}, status: http.StatusBadRequest},
+		{name: "GET body", method: http.MethodGet, path: "/v1/models", update: func(r *http.Request) {
+			r.ContentLength = 1
+		}, status: http.StatusBadRequest},
+		{name: "duplicate credential", method: http.MethodGet, path: "/v1/models", update: func(r *http.Request) {
+			r.Header.Add("Authorization", "Bearer "+testHeaderValue)
+		}, status: http.StatusUnauthorized},
+		{name: "unsupported credential scheme", method: http.MethodGet, path: "/v1/models", update: func(r *http.Request) {
+			r.Header.Set("Authorization", "Basic "+testHeaderValue)
+		}, status: http.StatusUnauthorized},
+		{name: "missing Gemini operation", method: http.MethodPost, path: "/v1beta/models/gemini", status: http.StatusNotFound},
+		{name: "nested Gemini model", method: http.MethodPost, path: "/v1beta/models/subdir/gemini:countTokens", status: http.StatusNotFound},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			request := localRequest(test.method, test.path, nil)
+			if test.update != nil {
+				test.update(request)
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			assertSameValue(t, "status", response.Code, test.status)
+		})
+	}
+	t.Cleanup(func() { assertSameValue(t, "upstream request count", count.Load(), int32(0)) })
+}
+
+func TestLimitRejectsBusyRequestAndHonorsCancellation(t *testing.T) {
+	t.Parallel()
+	handler := &inferenceHandler{semaphore: make(chan struct{}, 1)}
+	request := localRequest(http.MethodGet, "/v1/models", nil)
+	if !handler.acquireRequestSlot(httptest.NewRecorder(), request) {
+		t.Fatal("first request was not admitted")
+	}
+	busy := httptest.NewRecorder()
+	if handler.acquireRequestSlot(busy, request) || busy.Code != http.StatusTooManyRequests {
+		t.Fatalf("busy request status = %d, want 429", busy.Code)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceled := httptest.NewRecorder()
+	if handler.acquireRequestSlot(canceled, request.WithContext(ctx)) || canceled.Body.Len() != 0 {
+		t.Fatal("canceled request was admitted or received a response")
+	}
+	<-handler.semaphore
+}
+
+func TestInferenceHandlerRejectsUpstreamRedirect(t *testing.T) {
+	t.Parallel()
+	handler, count := newTestHandler(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, "/v1/models", http.StatusTemporaryRedirect)
+	}), nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, localRequest(http.MethodGet, "/v1/models", nil))
+	assertSameValue(t, "status", response.Code, http.StatusBadGateway)
+	assertSameValue(t, "location", response.Header().Get("Location"), "")
+	assertSameValue(t, "upstream request count", count.Load(), int32(1))
 }
 
 func TestInferenceHandlerRejectsNonLoopbackAndBrowserRequests(t *testing.T) {

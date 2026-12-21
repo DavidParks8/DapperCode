@@ -8,7 +8,7 @@ try {
     $env:CGO_ENABLED = '0'
     go mod tidy -diff
     if ($LASTEXITCODE -ne 0) { throw "go mod tidy -diff failed with exit code $LASTEXITCODE" }
-    $packages = go list ./...
+    $packages = go list -tags ts_omit_logtail ./...
     if ($LASTEXITCODE -ne 0) { throw "go list failed with exit code $LASTEXITCODE" }
     if (@($packages).Count -eq 0) { throw 'go list returned no packages to test.' }
     New-Item -ItemType Directory -Force -Path 'coverage' | Out-Null

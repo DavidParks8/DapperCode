@@ -20,5 +20,6 @@ func prepareStateDirectory(path string) error {
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return err
 	}
+	// #nosec G302 -- The owner needs execute permission to traverse this private directory.
 	return os.Chmod(path, 0o700)
 }

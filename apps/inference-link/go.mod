@@ -2,7 +2,10 @@ module github.com/DavidParks8/DapperCode/apps/inference-link
 
 go 1.27.4
 
-require tailscale.com v1.106.7
+require (
+	github.com/gofrs/flock v0.13.2
+	tailscale.com v1.106.7
+)
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect

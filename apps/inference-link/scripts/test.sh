@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 CGO_ENABLED=0 go mod tidy -diff
-packages=$(CGO_ENABLED=0 go list ./...)
+packages=$(CGO_ENABLED=0 go list -tags ts_omit_logtail ./...)
 if [ -z "$packages" ]; then
   echo 'go list returned no packages to test.' >&2
   exit 1

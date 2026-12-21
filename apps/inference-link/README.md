@@ -29,7 +29,7 @@ OpenAI-compatible local client
         │ HTTP + local bearer token
         ▼
 127.0.0.1:12345  Inference Link
-        │ tsnet.Server.Dial; fixed tailnet destination only
+        │ embedded userspace TCP; fixed tailnet peer only
         ▼
 Existing tailnet ── direct Tailscale connection or encrypted DERP relay
         │
@@ -46,8 +46,9 @@ Agentgateway ── configured model backends
   tag; setting it locally does not grant access by itself.
 - Tailnet authorization is still required. Use a dedicated tag/ACL that permits this node to reach
   only the Agentgateway host and port. The app itself also pins the destination and rejects hosts
-  outside the Tailscale MagicDNS `.ts.net` suffix and Tailscale IP ranges. The tailnet ACL remains
-  the authoritative access control.
+   outside the Tailscale MagicDNS `.ts.net` suffix and Tailscale IP ranges. At dial time the client
+   matches the configured name or address against the embedded node's peer list. The tailnet ACL
+   remains the authoritative access control.
 - The local API binds to an explicit loopback IP only and requires a separate local bearer token.
   It does not listen on the LAN or tailnet. No CORS access is enabled.
 - Tailscale traffic is end-to-end encrypted. DERP may relay encrypted packets when a direct path is
@@ -61,8 +62,8 @@ Agentgateway ── configured model backends
 - The build disables Tailscale logtail support with `ts_omit_logtail`; the program also invokes
   `logtail.Disable()` before starting `tsnet`. Inference request/response bodies and authorization
   headers are never logged. Tailscale still needs its coordination and DERP network access.
-- The only outbound application destination is the configured Agentgateway URL, dialed through
-  `tsnet.Server.Dial`. The transport does not honor `HTTP_PROXY`/`HTTPS_PROXY`, and it does not
+- The only outbound application destination is the configured Agentgateway peer, reached through
+  the embedded userspace stack. The transport does not honor `HTTP_PROXY`/`HTTPS_PROXY`, and it does not
   forward cookies, client bearer tokens, proxy credentials, or forwarding headers.
 - The client does not configure Tailscale subnet routes, exit nodes, Funnel, or Tailscale Services.
   It is an inference client, not a general-purpose VPN or TCP forwarder.
@@ -81,7 +82,17 @@ is available on `PATH`.
 The test script runs `go test -cover`, `go vet`, and the configured static/security linters. Every Go
 package must reach at least 80% statement coverage, and `cyclop` rejects functions with complexity
 above 10. Per-package coverage profiles are written under the ignored `coverage/` directory.
-Go's built-in coverage metric is statement coverage; it does not measure condition-branch outcomes.
+
+Linux CI separately uses `gomcdc` to require at least 80% coverage for each of three metrics across
+the app: decision outcomes, switch clauses, and select clauses. To run that gate locally on Linux:
+
+```sh
+mkdir -p coverage
+CGO_ENABLED=0 GOFLAGS=-tags=ts_omit_logtail go run github.com/shrydev2020/gomcdc/v2@v2.1.1 test \
+  --coverage=decision,switch-clause-body,select-clause-body --strict \
+  --fail-under-decision=80 --fail-under-switch-clause-body=80 \
+  --fail-under-select-clause-body=80 --output=coverage/branches.txt ./...
+```
 
 On Windows PowerShell:
 
@@ -121,7 +132,8 @@ Start the app with the approved gateway hostname and port:
 
 If the app node is not enrolled, `tsnet` prints a Tailscale login URL. Open it and authorize this
 app-specific node in the existing tailnet. If device approval is enabled, an administrator must
-approve the node. Subsequent runs reuse its private per-user state directory.
+approve the node. Subsequent runs reuse its private per-user state directory. Only one instance can
+use that state directory at a time.
 
 Configure the endpoint root and local-key header to match the client SDK's path conventions:
 
@@ -135,13 +147,16 @@ Configure the endpoint root and local-key header to match the client SDK's path 
 For example, after the app is running:
 
 ```powershell
-curl.exe http://127.0.0.1:12345/v1/models `
-  -H "Authorization: Bearer $env:INFERENCE_LINK_LOCAL_TOKEN"
+Invoke-RestMethod 'http://127.0.0.1:12345/v1/models' `
+  -Headers @{ Authorization = "Bearer $env:INFERENCE_LINK_LOCAL_TOKEN" }
 ```
 
 The app's listen address, target host, target port, request-size cap, concurrency cap, and local
 token are all explicit or bounded. The default request cap is 16 MiB and concurrency is capped at
-eight; both limits can be lowered. Do not bind the local API to a LAN address. Revoke the
+eight; both limits can be lowered. Uploads have a 45-second deadline. Upstream dial, TLS handshake,
+and response headers have separate deadlines. During streaming, an idle upstream read is canceled
+after two minutes and local writes time out after 30 seconds; active streams have no total time
+limit. Do not bind the local API to a LAN address. Revoke the
 app-specific node from the tailnet admin console when it is no longer needed, and remove its local
 state directory to delete its stored node identity.
 
