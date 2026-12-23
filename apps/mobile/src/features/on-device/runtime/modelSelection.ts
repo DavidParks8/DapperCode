@@ -35,7 +35,11 @@ export class LocalModelSelection {
     }
     await this.residency.settled();
     const loaded = this.runtime.models.snapshot();
-    if (loaded.modelId !== id || (loaded.phase !== 'ready' && loaded.phase !== 'running')) {
+    if (
+      loaded.modelId !== id ||
+      (loaded.phase !== 'ready' && loaded.phase !== 'running') ||
+      (this.runtime.models.needsReload(id) && this.runtime.loop.snapshot().phase === 'idle')
+    ) {
       if (this.runtime.loop.snapshot().phase !== 'idle') {
         throw new Error(
           'A local conversation is running. Stop it or wait for it to finish before loading another model.',

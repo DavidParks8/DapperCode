@@ -1,6 +1,8 @@
 import { isRecord } from '@shared/records';
 import type { GitAccount } from '../auth/strategy';
 import type { LocalGitIdentity } from '../git/gitTools';
+import { DEFAULT_DORY_LOOPS, DORY_LOOP_ERROR, isDoryLoopCount } from '../models/catalog';
+import type { DoryLoopCount } from '../models/types';
 import { quarantineDocument } from './quarantine';
 import { validSkillRule, type LocalSkillRule } from './skillConfig';
 import type { LocalDocumentPort } from './threads';
@@ -9,6 +11,8 @@ export interface LocalPreferences {
   version: 1;
   workspaceId: string | null;
   modelId: string | null;
+  /** Dory 2.0 recurrent loops, 1–4; absent is the publisher's recommended 2. */
+  doryNumLoops?: DoryLoopCount;
   account: GitAccount | null;
   author: LocalGitIdentity | null;
   /**
@@ -134,6 +138,10 @@ export function parseStoredLocalPreferences(raw: string | null): StoredLocalPref
     }
     drafts[key] = draft;
   }
+  const doryNumLoops = value['doryNumLoops'];
+  if (doryNumLoops !== undefined && !isDoryLoopCount(doryNumLoops)) {
+    throw new Error(DORY_LOOP_ERROR);
+  }
   return {
     preferences: {
       version: 1,
@@ -141,6 +149,7 @@ export function parseStoredLocalPreferences(raw: string | null): StoredLocalPref
       modelId: nullable(value['modelId']),
       account: account(value['account']),
       author: author(value['author']),
+      ...(doryNumLoops === undefined ? {} : { doryNumLoops }),
       ...skillPreferences(value),
     },
     legacyDrafts: drafts,
@@ -169,6 +178,16 @@ export class LocalPreferencesStore {
 
   get(): LocalPreferences {
     return this.value;
+  }
+
+  doryNumLoops = (): DoryLoopCount => this.value.doryNumLoops ?? DEFAULT_DORY_LOOPS;
+
+  setDoryNumLoops(count: DoryLoopCount): Promise<void> {
+    if (!isDoryLoopCount(count)) {
+      return Promise.reject(new Error(DORY_LOOP_ERROR));
+    }
+    this.update({ doryNumLoops: count });
+    return this.save();
   }
 
   pendingLegacyDrafts(): Readonly<Record<string, string>> {
@@ -221,6 +240,9 @@ export class LocalPreferencesStore {
   }
 
   update(patch: Partial<LocalPreferences>): void {
+    if (patch.doryNumLoops !== undefined && !isDoryLoopCount(patch.doryNumLoops)) {
+      throw new Error(DORY_LOOP_ERROR);
+    }
     this.value = { ...this.value, ...patch };
     this.dirty = true;
     this.changed('value');

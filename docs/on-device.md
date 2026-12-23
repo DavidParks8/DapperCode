@@ -22,6 +22,8 @@ continue to use desktop agents.
    **Load** it. Loading also makes it the model new chats use. The page shows storage used and
    free, every queued or running download, and, under **In use**, which model is loaded and which
    one new chats use (they can differ, for example after **Unload**).
+   **Dory 2.0 loops** is available on this page and in the Dory family: choose 1–4 (default 2).
+   The next send reloads Dory when needed; an active run keeps its current setting.
    Downloads are pinned by revision, byte count, and SHA-256; unverified weights cannot be loaded.
    See [Model downloads](#model-downloads).
 3. Open the chat's workspace picker and choose **Clone repository** with an HTTPS URL (the name is
@@ -494,6 +496,7 @@ something does not exist. Like OpenCode, the agent searches without being asked:
 | ----------- | -------- | ----------------------------- | ------------------------------------------------------------------------------------------------------ |
 | Qwen3.5     | reminder | After the identity sentence   | Already searches readily; firmer or final rules made it search the web for workspace code and thrash.  |
 | Nanbeige4.3 | reminder | After the identity sentence   | Non-thinking mode searched in 10 of 10 seeds on both web prompts and kept project symbols local 10/10. |
+| Dory 2.0    | reminder | After the identity sentence   | Conservative default; real-model research routing has not yet been measured.                          |
 | Gemma 4     | reminder | After the identity sentence   | Already research-eager.                                                                                |
 | LFM3        | reminder | After the identity sentence   | Needs its reasoning on (below); then it searched in 9 of 10 seeds and never sent project symbols out.  |
 | Qwen3       | access   | After the identity sentence   | Otherwise told the user it had no access to the project or the web, and answered from memory.          |
@@ -503,8 +506,8 @@ The access guidance first tells the model that its tools can read the workspace 
 so it must call one instead of claiming it lacks access. The access and direct guidance also say to
 use workspace tools, never `web_search`, for this project's own files and symbols. These choices
 came from running the production `LocalModelSession`, agent loop, tools, and persistence against
-each catalog GGUF in `llama.node`, which shares `llama.rn`'s llama.cpp completion core, over several
-seeds. Re-measure on real models before changing the wording or position: a one-sentence change can
+the established catalog GGUFs in `llama.node`, which shares `llama.rn`'s llama.cpp completion core, over several
+seeds. Dory uses the reminder pending real-model measurement. Re-measure on real models before changing the wording or position: a one-sentence change can
 flip a family from never searching to leaking workspace code. Small models still sometimes explain
 configuration from memory without searching, and Gemma 4 tends to ask for code rather than read the
 workspace.
@@ -548,10 +551,29 @@ appear in the tool transcript and are returned to the model, with no silent offl
 
 ## Models and memory
 
-The family-first catalog includes **LFM3**, **Bonsai 2**, **Qwen3.5**, **Nanbeige4.3**, and **Gemma 4**, with pinned public GGUF
-variants. Qwen3.5 has 0.8B/2B choices across Q4, Q5, and Q8 formats plus a **4B Q4_K_M**; Nanbeige4.3 offers **3B** in Q4_K_M, Q6_K, and Q8_0; Gemma 4 exposes E2B Q4_0/Q8_0.
+The family-first catalog includes **LFM3**, **Bonsai 2**, **Qwen3.5**, **Nanbeige4.3**, **Dory 2.0**, and **Gemma 4**, with pinned public GGUF
+variants. Qwen3.5 has 0.8B/2B choices across Q4, Q5, and Q8 formats plus a **4B Q4_K_M**; Nanbeige4.3 offers **3B** in Q4_K_M, Q6_K, and Q8_0; Dory 2.0 offers **4B Q4_K_M**; Gemma 4 exposes E2B Q4_0/Q8_0.
 The original Qwen3 variants remain under **More families**, preserving existing downloads and chats.
 Catalog artifacts are immutable; arbitrary model URLs/imports are not supported.
+
+Dory 2.0 4B uses `maternion/Nemotron-Labs-Dory2.0-4B-GGUF`'s measured Q4_K_M packing
+(`NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf`, 2,763,146,464 bytes, SHA-256
+`a782d2bdb37387081cf9e2b94df92892eb7fcb6bcf78dc44162465c58e90b490`), pinned to revision
+`c03d41ae9472091488916d2a7d54158441ac4242`. The original NVIDIA model and this quant use
+[OpenMDW-1.1](https://openmdw.ai/license/1-1/); the model row links to the quant's source and
+license. It is English-only and text-only here; BF16 and the larger quants are not offered.
+**Dory 2.0 loops** controls the shared recurrent block: **1** minimizes compute per token, **2** is
+the publisher's recommended default, and **3–4** trade more compute for potentially higher reasoning
+accuracy. The choice is saved on this iPhone, also appears in the Dory family, and applies on the
+next send (an active turn keeps its current context). `last_loop` attention KV caching keeps the
+2 input, 3 recurrent and 1 output attention layers' FP16 KV fixed at 24,576 bytes/token for every
+loop count. The 512 MiB working reserve covers the four-loop recurrent state/graph; 128 MiB is
+budgeted for prompt-state snapshots. The 4,096-token minimum needs about 3.94 GB and an 8 GiB
+RAM-class floor; fresh headroom may grow to the native 262,144-token ceiling. Dory uses reasoning
+and NVIDIA's 1.0 temperature / 0.95 top-p sampling; child and summary rounds keep reasoning off.
+Its chat template also supplies the assistant boundary after a tool response. Native loop/KV
+metadata and the Metal shader are checked; full-weight iPhone inference and performance are not
+yet certified.
 
 Nanbeige4.3 uses Nanbeige's official **3B** text GGUFs (`Nanbeige/Nanbeige4.3-3B-GGUF`) in
 **Q4_K_M** (2,793,675,360 bytes, SHA-256
@@ -564,8 +586,7 @@ is not offered. Its `nanbeige` Looped Transformer architecture loops 22 physical
 and V → 180,224 bytes per token (`stateCacheBytes` 0, 384 MiB working reserve). At the 4,096-token
 minimum context that is ~4.34 GB for Q4_K_M (8 GiB RAM-class floor), ~5.27 GB for Q6_K (12 GiB
 floor), and ~5.98 GB for Q8_0 (12 GiB floor), scaling up to the native **524,288**-token (512K)
-ceiling when fresh headroom allows. Like Qwen3.5, it runs in fast non-thinking mode (`thinking`
-remains LFM3-only), and like LFM3 its chat template emits the assistant generation boundary after a
+ceiling when fresh headroom allows. Like Qwen3.5, it runs in fast non-thinking mode, and like LFM3 its chat template emits the assistant generation boundary after a
 tool response so history projection omits the synthetic empty assistant turn.
 
 Qwen3.5 **4B Q4_K_M** uses `ggml-org/Qwen3.5-4B-GGUF` `Qwen3.5-4B-Q4_K_M.gguf`, pinned to revision
@@ -577,7 +598,7 @@ bytes per token, plus a 128 MiB prompt-state budget and 384 MiB working reserve;
 at the 4,096-token minimum context, so admission requires an 8 GiB RAM class. Fresh app headroom
 selects a context up to the native 262,144-token maximum. Vision (`mmproj`), draft-head (`mtp`), and
 BF16 siblings are not offered. The app still applies `enable_thinking`; the catalog does not enable
-reasoning rounds (`thinking` remains LFM3-only).
+reasoning rounds for Qwen3.5.
 
 LFM3 uses Liquid AI's official **1.7B** text GGUFs in **Q4_K_M**, **Q5_K_M**, and **Q8_0**.
 Downloads are pinned to revision `cd0c74c575b5c416f3011b5b4c298077f26ca8c2` with publisher
@@ -593,7 +614,7 @@ license from Liquid AI. The model row links to the publisher's source and licens
 Liquid AI does not recommend this small model for complex agentic coding or multi-step reasoning;
 review its edits and keep approval prompts enabled.
 
-LFM3 is the only catalog family that runs with its reasoning on (`thinking` in the catalog): its
+LFM3 and Dory 2.0 run with reasoning on (`thinking` in the catalog). LFM3's
 model card makes reasoning the default and warns that disabling it is inconsistent. Measured with
 the production prompt and all 30 tool schemas over ten seeds in `llama.node` (the same llama.cpp
 b12211 core), reasoning-off LFM3 answered current library questions by inventing `skill` names or
@@ -622,10 +643,12 @@ precision levels. Unsupported packings cannot be downloaded or passed to inferen
 controller APIs. The app does not download draft heads or multimodal projectors; these models run
 text-only here.
 
-The maintained `llama.rn` engine is pinned to `0.13.0-rc.12` (llama.cpp b12445) for LFM3 architecture
-and tool-template support, retaining the Hadamard activation support needed by Bonsai 2 Q2_0.
-This is a pre-release binding and requires a rebuilt native app
-(on-device ABI 13). Old binaries fail with a rebuild message rather than attempting unsupported
+The maintained `llama.rn` engine is pinned to `0.13.0` (llama.cpp b13151). The pnpm patch retains
+the app's local inference fixes and backports Dory 2.0 support from
+[llama.cpp#32766](https://github.com/ggml-org/llama.cpp/pull/32766) at `957aeb2e512bf105175ef5992d61d4e1842c9755`,
+including its rectangular Gated DeltaProduct CPU/Metal kernels. It compiles the patched native
+source for iOS; upstream prebuilt binaries do not contain Dory. This requires a rebuilt native app
+(on-device ABI 14). Old binaries fail with a rebuild message rather than attempting unsupported
 inference through a JavaScript-only update.
 
 Compatibility uses physical RAM plus a fresh native app-memory-headroom measurement. A model's
@@ -637,7 +660,7 @@ includes weights, an FP16 KV cache at the model's minimum context (4,096 tokens)
 prompt-state budget of hybrid/sliding-window models, and a 384 MiB reserve. When fresh headroom
 allows, each load doubles the context from 4,096 through 8K, 16K, 32K and higher, up to the
 pinned GGUF's native limit: **40,960** for Qwen3, **131,072** for Gemma 4 E2B, **262,144**
-for Qwen3.5, Bonsai 2, and LFM3, and **524,288** for Nanbeige4.3. There is no global 16K cap and no extrapolated RoPE scaling.
+for Qwen3.5, Bonsai 2, LFM3, and Dory 2.0, and **524,288** for Nanbeige4.3. There is no global 16K cap and no extrapolated RoPE scaling.
 The complete estimate, including the larger KV cache, per-token compute-buffer growth (`3,072`
 bytes per token above 4,096 tokens at `n_ubatch = 256`), and reserve, must fit measured app
 headroom; marketed device RAM alone never enables a tier. Context loads pass `use_mmap: true` so

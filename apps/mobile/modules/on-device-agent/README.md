@@ -50,21 +50,22 @@ See [product setup and limitations](../../../../docs/on-device.md).
   expiration event (`onLocalRunExpired`) stops the turn. On the short budget the event fires once
   `backgroundReserve` (10 s) remains, while the task is still held; module destruction ends every
   activity.
-- The native ABI is versioned (currently 13: updated inference engine, local run activities, LFM3 inference, bounded glob/regex search, synchronous workspace
+- The native ABI is versioned (currently 14: Dory 2.0 inference and loop overrides, updated inference engine, local run activities, LFM3 inference, bounded glob/regex search, synchronous workspace
   cancellation, observed-revision coordinated patches, workspace rename/delete, change tokens, UI file
   rename/delete, fetch/pull, init, branch creation, discard, remote-aware status, typed errors,
   background model downloads, verification progress/cancellation, storage info, Git transfer
   progress events, and workspace size). An old binary is
   rejected before loading model variants that need the newer inference engine, including
-  LFM3's hybrid architecture and Bonsai 2's activation transforms.
+  LFM3's hybrid architecture, Bonsai 2's activation transforms, and Dory 2.0's looped architecture.
 - `scripts/build-git.mjs` builds pinned libgit2 1.9.7 for iOS arm64 and simulator arm64/x86_64.
   The source archive is SHA-256 verified. HTTPS uses SecureTransport; SSH, the CLI, and tests are
   excluded from the app library. Unmodified upstream notices (including bundled dependency
   licenses, llama.rn, and llama.cpp/ggml) are copied into the `OnDeviceAgentNotices` app resource bundle.
-- Inference uses pinned `llama.rn` 0.13.0-rc.12 (llama.cpp b12445), loaded only by the on-device feature.
-  This maintained pre-release supports LFM3's architecture/tool template and the upstream Hadamard
-  runtime needed by Bonsai 2 Q2_0 weights. Its install script
-  verifies the downloaded native artifacts. Android autolinking is disabled for this iOS-only
+- Inference uses pinned `llama.rn` 0.13.0 (llama.cpp b13151), loaded only by the on-device feature.
+  The pnpm patch backports Dory 2.0 from llama.cpp#32766 at `957aeb2e512bf105175ef5992d61d4e1842c9755`,
+  including rectangular Gated DeltaProduct CPU/Metal kernels, and exposes model metadata overrides.
+  The patched podspec compiles native source for iOS; the upstream prebuilt framework lacks Dory.
+  The maintained package also supports LFM3 and Bonsai 2 Q2_0. Android autolinking is disabled for this iOS-only
   feature so existing Android clients do not acquire an unused native runtime.
 - Authentication strategies live under `src/features/on-device/auth`; they do not implement Git
   operations or expose credentials to model tools.
@@ -152,19 +153,20 @@ reasoning for catalog models marked `thinking` (enabled formatting and completio
 output tokens so a budget never truncates reasoning). LFM3's gate also checks research routing over
 three seeds: project-symbol questions must use workspace tools on every seed (a privacy rule), and
 current library questions must call `web_search` on at least two of three (a measured rate, about 9
-in 10 host seeds). LFM3 and Nanbeige4.3 templates supply their own assistant generation boundary after a tool
+in 10 host seeds). LFM3, Nanbeige4.3, and Dory 2.0 templates supply their own assistant generation boundary after a tool
 result; the history projection must not insert the empty completed assistant turn needed by the
 older templates. The stopped-push continuation imports the production stopped-approval result, so
 the gate and the app cannot drift.
 
 All catalog models now size context from fresh app headroom, including the full KV estimate and
 reserve, rather than stopping at 8K/16K. Native GGUF ceilings are 40K for Qwen3, 128K for Gemma 4,
-256K for Qwen3.5, Bonsai 2, and LFM3, and 512K for Nanbeige4.3. A load chooses power-of-two tiers through that ceiling
+256K for Qwen3.5, Bonsai 2, LFM3, and Dory 2.0, and 512K for Nanbeige4.3. A load chooses power-of-two tiers through that ceiling
 (including Qwen3's final 40K tier); unload/reload re-measures. Existing 4K/8K compaction fixtures
 explicitly constrain memory so the larger catalog ceilings cannot silently bypass their assertions.
 The original Qwen3 entries and ABI-6 representatives of Bonsai 2, Qwen3.5,
 and Gemma 4 have passed the simulator gate, and LFM3 1.7B Q4_K_M passes it on ABI 11 (131,072-token
 context). Qwen3.5 2B Q4_K_M passes the gate on ABI 13. Prism-only Bonsai packings are explicitly unavailable.
+Dory 2.0 4B Q4_K_M is available from ABI 14, with a saved 1–4 loop setting (default 2).
 This is not proof
 of physical-iPhone Metal performance or measured phone RAM compatibility.
 

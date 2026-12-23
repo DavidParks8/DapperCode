@@ -1,7 +1,15 @@
 import catalog from './catalog.json';
-import type { LocalModelDefinition, LocalModelFamily } from './types';
+import type { DoryLoopCount, LocalModelDefinition, LocalModelFamily } from './types';
 
 export const LOCAL_MODEL_CATALOG: readonly LocalModelDefinition[] = catalog;
+export const DORY_MODEL_FAMILY = 'Dory 2.0';
+export const DORY_LOOP_COUNTS = [1, 2, 3, 4] as const satisfies readonly DoryLoopCount[];
+export const DEFAULT_DORY_LOOPS: DoryLoopCount = 2;
+export const DORY_LOOP_ERROR = 'Dory loops must be a whole number between 1 and 4.';
+
+export function isDoryLoopCount(value: unknown): value is DoryLoopCount {
+  return typeof value === 'number' && DORY_LOOP_COUNTS.some((count) => count === value);
+}
 
 export const LOCAL_MODEL_FAMILIES: readonly LocalModelFamily[] = [
   {
@@ -42,6 +50,15 @@ export const LOCAL_MODEL_FAMILIES: readonly LocalModelFamily[] = [
     icon: 'sparkles-outline',
     description:
       'Looped-transformer coding and tool-use models running in fast non-thinking mode, with up to 512K context.',
+    featured: true,
+  },
+  {
+    id: 'dory2.0',
+    name: DORY_MODEL_FAMILY,
+    publisher: 'NVIDIA Nemotron Labs',
+    icon: 'sparkles-outline',
+    description:
+      'A 4B reasoning model that repeats a shared block 1–4 times. Choose more loops for accuracy or fewer for speed.',
     featured: true,
   },
   {

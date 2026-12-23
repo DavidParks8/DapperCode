@@ -5,6 +5,7 @@ import { LOCAL_MODEL_CATALOG } from '../models/catalog';
 import { ModelDownloadController, type ModelDownloadSnapshot } from '../models/downloads';
 import { loadNativeModelContext } from '../models/engine';
 import { LocalModelSession } from '../models/session';
+import type { DoryLoopCount } from '../models/types';
 import type { OnDeviceNativeServices } from '../native/services.types';
 import type { LocalWorkspace } from '../workspaces/types';
 import { LocalAgentLoop } from './agentLoop';
@@ -132,10 +133,15 @@ export class OnDeviceRuntime {
       options.threadProgressDelayMs,
     );
     this.drafts = new LegacyDraftReader(native);
-    this.models = new LocalModelSession(native, loadNativeModelContext, () => {
-      this.emitter.coalesce('models');
-      this.runActivity.changed(true);
-    });
+    this.models = new LocalModelSession(
+      native,
+      loadNativeModelContext,
+      () => {
+        this.emitter.coalesce('models');
+        this.runActivity.changed(true);
+      },
+      () => this.doryNumLoops(),
+    );
     this.downloads = new ModelDownloadController(LOCAL_MODEL_CATALOG, native, () =>
       this.emitter.coalesce('downloads'),
     );
@@ -183,21 +189,13 @@ export class OnDeviceRuntime {
   preferences(): LocalPreferences {
     return this.settings.get();
   }
-  workspaces(): readonly LocalWorkspace[] {
-    return this.workspaceValues;
-  }
-  network(): OnDeviceReachability {
-    return this.networkMonitor.current();
-  }
-  authConfigured(): boolean {
-    return this.gitAccount.configured();
-  }
-  workspaceActivity(): string | null {
-    return this.workspaceOperationLabel;
-  }
-  workspaceBusy(): boolean {
-    return this.workspaceOperation !== null || this.loop.snapshot().phase !== 'idle';
-  }
+  doryNumLoops = (): DoryLoopCount => this.settings.doryNumLoops();
+  setDoryNumLoops = (count: DoryLoopCount): Promise<void> => this.settings.setDoryNumLoops(count);
+  workspaces = (): readonly LocalWorkspace[] => this.workspaceValues;
+  network = (): OnDeviceReachability => this.networkMonitor.current();
+  authConfigured = (): boolean => this.gitAccount.configured();
+  workspaceActivity = (): string | null => this.workspaceOperationLabel;
+  workspaceBusy = () => this.workspaceOperation !== null || this.loop.snapshot().phase !== 'idle';
 
   /** Throws a friendly `OnDeviceOfflineError` when the device is known to be offline. */
   requireNetwork(action: string): void {
@@ -311,10 +309,12 @@ export class OnDeviceRuntime {
   private async admitTurn(id: string, action: string): Promise<void> {
     await this.residency.settled();
     this.requireModelSelectionSettled();
-    await this.requireModelPresent(this.threads.find(id)?.modelId);
+    const modelId = this.threads.find(id)?.modelId;
+    await this.requireModelPresent(modelId);
     if (this.workspaceOperation || this.suspension || this.disposal) {
       throw new Error(`Wait for on-device operations to settle before ${action}.`);
     }
+    await this.residency.reloadIfNeeded(modelId);
   }
 
   initialize(): Promise<void> {

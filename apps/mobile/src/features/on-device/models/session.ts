@@ -1,25 +1,32 @@
 import type { CompletionParams, TokenData } from 'llama.rn';
 import type { OnDeviceNativeServices } from '../native/services.types';
-import { localModelDefinition, requireLocalModelRuntime } from './catalog';
+import {
+  DEFAULT_DORY_LOOPS,
+  DORY_MODEL_FAMILY,
+  localModelDefinition,
+  requireLocalModelRuntime,
+} from './catalog';
 import { generationTokenBudget, LocalContextFull } from './contextWindow';
-import type {
-  LocalContextLoader,
-  LocalInferenceBackend,
-  LocalModelMessage,
-  LocalModelReply,
-} from './engine';
+import type { LocalContextLoader, LocalModelMessage, LocalModelReply } from './engine';
 import {
   awaitStartedCompletion,
   checkActiveGeneration,
   completionParams,
   decodeFailed,
+  doryLoadOptions,
+  doryNeedsReload,
   EMPTY_MODEL_SESSION as EMPTY,
   formatGenerationPrompt,
   loadContextWithFallback,
+  localInferenceBackend,
+  localModelError,
+  localModelPartial,
   LocalModelInterrupted,
   normalizePromptProgress,
   prepareGenerationPrompt,
   readyModelSession,
+  requestForegroundUpgrade,
+  requestLocalRelocationStop,
   requestNativeStop,
   roundPredictBudget,
   roundThinks,
@@ -38,7 +45,7 @@ import {
   requireModelMemory,
   type ResidentModel,
 } from './memory';
-import type { LocalModelDefinition } from './types';
+import type { DoryLoopCount, LocalModelDefinition } from './types';
 import type { LocalSummaryCheckpoint } from './summary';
 
 export { LocalContextFull, LocalModelInterrupted };
@@ -59,6 +66,7 @@ export class LocalModelSession {
   private current: LoadedModel | null = null;
   private loading: Promise<void> | null = null;
   private loadingModelId: string | null = null;
+  private loadingDoryNumLoops: DoryLoopCount | undefined;
   private loadingEpoch = 0;
   private loadEpoch = 0;
   private generation: Generation | null = null;
@@ -76,6 +84,7 @@ export class LocalModelSession {
     >,
     private readonly loadContext: LocalContextLoader,
     private readonly changed: (value: LocalModelSessionSnapshot) => void,
+    private readonly doryNumLoops: () => DoryLoopCount = () => DEFAULT_DORY_LOOPS,
   ) {}
 
   snapshot(): LocalModelSessionSnapshot {
@@ -89,6 +98,11 @@ export class LocalModelSession {
       : null;
   }
 
+  /** A changed Dory setting only replaces an idle resident context; active turns keep theirs. */
+  needsReload(id: string): boolean {
+    return doryNeedsReload(this.current, id, this.doryNumLoops());
+  }
+
   /**
    * Records whether the app is in the foreground. The next completion recreates the context on
    * the backend that placement allows: GPU work submitted from the background fails natively.
@@ -97,7 +111,12 @@ export class LocalModelSession {
    */
   setPlacement(placement: LocalModelPlacement): void {
     this.placement = placement;
-    this.requestForegroundUpgrade();
+    requestForegroundUpgrade(
+      this.generation,
+      this.backend(),
+      () => this.setPromptProgress(null),
+      (generation) => void this.requestRelocationStop(generation),
+    );
   }
 
   load(id: string): Promise<void> {
@@ -107,7 +126,13 @@ export class LocalModelSession {
       );
     }
     const model = localModelDefinition(id);
-    if (this.loading && this.loadingEpoch === this.loadEpoch && this.loadingModelId === id) {
+    const doryNumLoops = model.family === DORY_MODEL_FAMILY ? this.doryNumLoops() : undefined;
+    if (
+      this.loading &&
+      this.loadingEpoch === this.loadEpoch &&
+      this.loadingModelId === id &&
+      this.loadingDoryNumLoops === doryNumLoops
+    ) {
       return this.loading;
     }
     // The latest request wins. A superseded or cancelled load still owns native memory until it
@@ -116,15 +141,17 @@ export class LocalModelSession {
     const epoch = ++this.loadEpoch;
     this.loadingEpoch = epoch;
     this.loadingModelId = id;
+    this.loadingDoryNumLoops = doryNumLoops;
     const promise = (async () => {
       if (previous) {
         await Promise.allSettled([previous]);
       }
-      await this.performLoad(model, epoch);
+      await this.performLoad(model, epoch, doryNumLoops);
     })().finally(() => {
       if (this.loading === promise) {
         this.loading = null;
         this.loadingModelId = null;
+        this.loadingDoryNumLoops = undefined;
       }
     });
     this.loading = promise;
@@ -179,7 +206,7 @@ export class LocalModelSession {
       await this.releaseCurrent();
       this.publish(EMPTY);
     } catch (error) {
-      this.publish({ phase: 'error', error: this.error(error).message });
+      this.publish({ phase: 'error', error: localModelError(error).message });
       throw error;
     } finally {
       this.unloading = false;
@@ -210,7 +237,7 @@ export class LocalModelSession {
         await requestNativeStop(generation.model.context);
       }
     } catch (error) {
-      generation.stopFailure = this.error(error);
+      generation.stopFailure = localModelError(error);
       this.publish({ phase: 'error', error: generation.stopFailure.message });
       throw error;
     }
@@ -235,7 +262,11 @@ export class LocalModelSession {
     }
   }
 
-  private async performLoad(model: LocalModelDefinition, epoch: number): Promise<void> {
+  private async performLoad(
+    model: LocalModelDefinition,
+    epoch: number,
+    doryNumLoops?: DoryLoopCount,
+  ): Promise<void> {
     let loaded: LoadedModel | null = null;
     try {
       this.checkLoad(epoch);
@@ -268,11 +299,17 @@ export class LocalModelSession {
         this.loadContext,
         model,
         file,
-        { contextTokens: modelContextTokens(model, memory), memory, backend },
+        {
+          contextTokens: modelContextTokens(model, memory),
+          memory,
+          backend,
+          ...doryLoadOptions(doryNumLoops),
+        },
         () => this.checkLoad(epoch),
         (progress) => !this.cancelled(epoch) && this.publish({ progress }),
       );
       loaded = { definition: model, file, context, contextTokens, backend, failed: false };
+      loaded.doryNumLoops = doryNumLoops;
       this.current = loaded;
       this.checkLoad(epoch);
       if (!context.isJinjaSupported()) {
@@ -293,7 +330,7 @@ export class LocalModelSession {
       this.publish({
         phase: 'error',
         modelId: model.id,
-        error: this.error(error).message,
+        error: localModelError(error).message,
         contextTokens: null,
       });
       throw error;
@@ -328,7 +365,7 @@ export class LocalModelSession {
       let streamed = false;
       return await this.complete(
         generation,
-        completionParams(prompt.formatted, budget, thinking),
+        completionParams(prompt.formatted, budget, thinking, generation.model.definition),
         (value) => {
           if (this.partial(generation, value, update)) {
             streamed = true;
@@ -393,7 +430,10 @@ export class LocalModelSession {
   ): Promise<LocalModelReply> {
     requireExecutionMemory(this.native.getMemoryInfo());
     checkActiveGeneration(generation);
-    return this.complete(generation, completionParams(prompt.formatted, outputTokens));
+    return this.complete(
+      generation,
+      completionParams(prompt.formatted, outputTokens, false, generation.model.definition),
+    );
   }
 
   /**
@@ -459,29 +499,10 @@ export class LocalModelSession {
     }
   }
 
-  private requestForegroundUpgrade(): void {
-    const generation = this.generation;
-    if (
-      !generation ||
-      generation.interrupted ||
-      generation.relocating ||
-      !generation.completing ||
-      generation.relocateRequested ||
-      generation.model.backend !== 'cpu' ||
-      this.backend() !== 'gpu'
-    ) {
-      return;
-    }
-    generation.relocateRequested = true;
-    this.setPromptProgress(null);
-    void this.requestRelocationStop(generation);
-  }
-
   private requestRelocationStop(generation: Generation): Promise<void> {
-    return requestNativeStop(generation.model.context).catch((error: unknown) => {
-      generation.stopFailure = this.error(error);
+    return requestLocalRelocationStop(generation, (error) => {
       if (this.generation === generation && !this.disposed) {
-        this.publish({ phase: 'error', error: generation.stopFailure.message });
+        this.publish({ phase: 'error', error: error.message });
       }
     });
   }
@@ -504,7 +525,12 @@ export class LocalModelSession {
       const context = await this.loadContext(
         previous.definition,
         previous.file,
-        { contextTokens: previous.contextTokens, memory, backend },
+        {
+          contextTokens: previous.contextTokens,
+          memory,
+          backend,
+          ...doryLoadOptions(previous.doryNumLoops),
+        },
         () => undefined,
       );
       const relocated: LoadedModel = { ...previous, context, backend, failed: false };
@@ -517,7 +543,7 @@ export class LocalModelSession {
         this.publish(
           generation.interrupted
             ? EMPTY
-            : { phase: 'error', error: this.error(error).message, contextTokens: null },
+            : { phase: 'error', error: localModelError(error).message, contextTokens: null },
         );
       }
       throw error;
@@ -526,16 +552,10 @@ export class LocalModelSession {
     }
   }
 
-  private backend(): LocalInferenceBackend {
-    // Simulator contexts already run on the CPU and never move.
-    return this.simulator || this.placement === 'background' ? 'cpu' : 'gpu';
-  }
+  private backend = () => localInferenceBackend(this.simulator, this.placement);
 
-  private setPromptProgress(next: number | null): void {
-    if (this.value.promptProgress !== next) {
-      this.publish({ promptProgress: next });
-    }
-  }
+  private setPromptProgress = (next: number | null) =>
+    this.value.promptProgress === next ? undefined : this.publish({ promptProgress: next });
 
   private promptProgress(generation: Generation, value: number): void {
     const active =
@@ -553,22 +573,14 @@ export class LocalModelSession {
     value: TokenData,
     update: (value: LocalModelUpdate) => void,
   ): boolean {
-    if (this.generation !== generation || this.disposed) {
-      return false;
-    }
-    if (generation.interrupted || generation.relocateRequested) {
-      if (!generation.lateStopRequested) {
-        generation.lateStopRequested = true;
-        void this.requestRelocationStop(generation);
-      }
-      return false;
-    }
-    this.setPromptProgress(null);
-    if (value.accumulated_text !== undefined) {
-      update({ content: value.content ?? '', reasoning: value.reasoning_content ?? '' });
-      return true;
-    }
-    return false;
+    return localModelPartial(
+      generation,
+      value,
+      this.generation === generation && !this.disposed,
+      () => void this.requestRelocationStop(generation),
+      () => this.setPromptProgress(null),
+      update,
+    );
   }
 
   private async releaseCurrent(): Promise<void> {
@@ -585,9 +597,5 @@ export class LocalModelSession {
     const clearPrompt = patch.phase !== undefined && patch.phase !== 'running';
     this.value = { ...this.value, ...(clearPrompt ? { promptProgress: null } : {}), ...patch };
     this.changed(this.value);
-  }
-
-  private error(error: unknown): Error {
-    return error instanceof Error ? error : new Error('The native model operation failed.');
   }
 }

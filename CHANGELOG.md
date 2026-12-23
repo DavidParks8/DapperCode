@@ -6,6 +6,9 @@ All notable DapperCode changes are documented here.
 
 ### Added
 
+- On-device inference adds **Dory 2.0 4B Q4_K_M** (OpenMDW-1.1), with a saved **1–4 loop**
+  setting in Models and the Dory family (default 2). Active chats keep their current setting;
+  the next send reloads Dory when needed. Last-loop KV caching keeps attention memory fixed.
 - On-device (local) inference gains the **Nanbeige4.3** family (**Nanbeige4.3 3B** in **Q4_K_M**,
   **Q6_K**, and **Q8_0**): pinned public GGUFs from `Nanbeige/Nanbeige4.3-3B-GGUF` at revision
   `fe50591c889c2beeb957f0bc39a9bec23783846f` (Apache-2.0; BF16 sibling excluded) with looped-layer

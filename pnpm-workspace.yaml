@@ -6,7 +6,7 @@ allowBuilds:
   '@parcel/watcher': set this to true or false
   'esbuild@0.28.2': true
   esbuild: set this to true or false
-  'llama.rn@0.13.0-rc.12': true
+  'llama.rn@0.13.0': true
   llama.rn: set this to true or false
 
 overrides:
@@ -28,7 +28,7 @@ overrides:
   zod: 4.6.7
 
 patchedDependencies:
-  llama.rn@0.13.0-rc.12: patches/llama.rn@0.13.0-rc.12.patch
+  llama.rn@0.13.0: patches/llama.rn@0.13.0.patch
 
 peerDependencyRules:
   allowedVersions:

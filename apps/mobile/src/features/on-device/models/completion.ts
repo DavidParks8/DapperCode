@@ -1,14 +1,21 @@
-import type { CompletionParams, FormattedChatResult, JinjaFormattedChatResult } from 'llama.rn';
+import type {
+  CompletionParams,
+  FormattedChatResult,
+  JinjaFormattedChatResult,
+  TokenData,
+} from 'llama.rn';
+import { DORY_MODEL_FAMILY } from './catalog';
 import { iteratePromptCandidates, LocalContextFull, promptFits } from './contextWindow';
 import type {
   LocalContextLoader,
   LocalInferenceBackend,
+  LocalModelLoadOptions,
   LocalModelContext,
   LocalModelMessage,
   LocalModelReply,
 } from './engine';
 import { compactEarlierTurns, type LocalSummaryCheckpoint } from './summary';
-import type { DeviceMemory, LocalModelDefinition, LocalModelFile } from './types';
+import type { DeviceMemory, DoryLoopCount, LocalModelDefinition, LocalModelFile } from './types';
 
 export interface PreparedPrompt {
   formatted: FormattedChatResult | JinjaFormattedChatResult;
@@ -21,6 +28,7 @@ export interface LoadedModel {
   context: LocalModelContext;
   contextTokens: number;
   backend: LocalInferenceBackend;
+  doryNumLoops?: DoryLoopCount;
   /** A native decode failed; ggml-metal fails every later decode until the context is recreated. */
   failed: boolean;
 }
@@ -100,6 +108,93 @@ export interface LocalGenerationOptions {
 
 /** Where the app is running; iOS refuses GPU work from background apps. */
 export type LocalModelPlacement = 'foreground' | 'background';
+
+export function doryLoadOptions(
+  doryNumLoops?: DoryLoopCount,
+): Pick<LocalModelLoadOptions, 'doryNumLoops'> {
+  return doryNumLoops === undefined ? {} : { doryNumLoops };
+}
+
+export function doryNeedsReload(
+  current: LoadedModel | null,
+  id: string,
+  loops: DoryLoopCount,
+): boolean {
+  return (
+    current?.definition.id === id &&
+    current.doryNumLoops !== undefined &&
+    current.doryNumLoops !== loops
+  );
+}
+
+export function localInferenceBackend(
+  simulator: boolean,
+  placement: LocalModelPlacement,
+): LocalInferenceBackend {
+  return simulator || placement === 'background' ? 'cpu' : 'gpu';
+}
+
+export function localModelError(error: unknown): Error {
+  return error instanceof Error ? error : new Error('The native model operation failed.');
+}
+
+export function requestForegroundUpgrade(
+  generation: ActiveGeneration | null,
+  backend: LocalInferenceBackend,
+  clear: () => void,
+  stop: (generation: ActiveGeneration) => void,
+): void {
+  if (
+    !generation ||
+    generation.interrupted ||
+    generation.relocating ||
+    !generation.completing ||
+    generation.relocateRequested ||
+    generation.model.backend !== 'cpu' ||
+    backend !== 'gpu'
+  ) {
+    return;
+  }
+  generation.relocateRequested = true;
+  clear();
+  stop(generation);
+}
+
+export function requestLocalRelocationStop(
+  generation: ActiveGeneration,
+  failed: (error: Error) => void,
+): Promise<void> {
+  return requestNativeStop(generation.model.context).catch((error: unknown) => {
+    generation.stopFailure = localModelError(error);
+    failed(generation.stopFailure);
+  });
+}
+
+export function localModelPartial(
+  generation: ActiveGeneration,
+  value: TokenData,
+  active: boolean,
+  stop: () => void,
+  progress: () => void,
+  update: (value: LocalModelUpdate) => void,
+): boolean {
+  if (!active) {
+    return false;
+  }
+  if (generation.interrupted || generation.relocateRequested) {
+    if (!generation.lateStopRequested) {
+      generation.lateStopRequested = true;
+      stop();
+    }
+    return false;
+  }
+  progress();
+  if (value.accumulated_text !== undefined) {
+    update({ content: value.content ?? '', reasoning: value.reasoning_content ?? '' });
+    return true;
+  }
+  return false;
+}
 
 export const EMPTY_MODEL_SESSION: LocalModelSessionSnapshot = {
   phase: 'empty',
@@ -217,6 +312,7 @@ export function completionParams(
   formatted: FormattedChatResult | JinjaFormattedChatResult,
   nPredict: number,
   thinking = false,
+  model?: LocalModelDefinition,
 ): CompletionParams {
   const jinja: JinjaFormattedChatResult =
     formatted.type === 'jinja'
@@ -238,7 +334,8 @@ export function completionParams(
     prompt: formatted.prompt,
     enable_thinking: thinking,
     reasoning_format: 'auto',
-    temperature: 0.2,
+    temperature: model?.family === DORY_MODEL_FAMILY ? 1 : 0.2,
+    ...(model?.family === DORY_MODEL_FAMILY ? { top_p: 0.95 } : {}),
     n_predict: nPredict,
   };
 }
@@ -318,7 +415,12 @@ export async function loadContextWithFallback(
   loadContext: LocalContextLoader,
   model: LocalModelDefinition,
   file: LocalModelFile,
-  options: { contextTokens: number; memory: DeviceMemory; backend: LocalInferenceBackend },
+  options: {
+    contextTokens: number;
+    memory: DeviceMemory;
+    backend: LocalInferenceBackend;
+    doryNumLoops?: DoryLoopCount;
+  },
   check: () => void,
   onProgress: (percent: number) => void,
 ): Promise<{ context: LocalModelContext; contextTokens: number }> {

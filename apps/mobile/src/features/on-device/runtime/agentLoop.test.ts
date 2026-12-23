@@ -713,7 +713,7 @@ test('retry continues after completed tools and never replays them', async () =>
   expect(continued.filter((message) => message.role === 'user')).toHaveLength(1);
 });
 
-test.each(['lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m'])(
+test.each(['lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m', 'dory20-4b-q4-k-m'])(
   '%s retries a tool result without a synthetic completed assistant turn',
   async (modelId) => {
     const h = await harness();
@@ -978,7 +978,7 @@ describe('metadata-driven tool approval', () => {
     );
   });
 
-  test.each(['qwen3-1.7b-q4-k-m', 'lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m'])(
+  test.each(['qwen3-1.7b-q4-k-m', 'lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m', 'dory20-4b-q4-k-m'])(
     'a new %s tool turn after Stop uses its template boundary without replaying prior work',
     async (modelId) => {
       const h = await harness(new Map(), localToolApproval);
@@ -993,7 +993,9 @@ describe('metadata-driven tool approval', () => {
       await h.loop.send(h.thread.id, 'Read main.txt instead.', 'next-read');
       const input = h.model.generate.mock.calls[2]![0];
       const omitsSyntheticAssistant =
-        modelId.startsWith('lfm3-') || modelId.startsWith('nanbeige43-');
+        modelId.startsWith('lfm3-') ||
+        modelId.startsWith('nanbeige43-') ||
+        modelId.startsWith('dory20-');
       const tail = [
         expect.objectContaining({
           role: 'tool',

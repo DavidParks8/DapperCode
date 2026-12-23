@@ -5,7 +5,7 @@ import type { LocalModelSession } from '../models/session';
 import type { DeviceMemory } from '../models/types';
 
 export interface ModelResidencyPorts {
-  models: Pick<LocalModelSession, 'snapshot' | 'load' | 'unload'>;
+  models: Pick<LocalModelSession, 'snapshot' | 'load' | 'unload' | 'needsReload'>;
   downloads: Pick<ModelDownloadController, 'snapshot'>;
   /** True when no conversation run is active. */
   idle: () => boolean;
@@ -41,6 +41,12 @@ export class ModelResidency {
       });
     this.pending = tracked;
     return task;
+  }
+
+  async reloadIfNeeded(id: string | undefined): Promise<void> {
+    if (id && this.ports.idle() && this.ports.models.needsReload(id)) {
+      await this.transition(() => this.ports.models.load(id));
+    }
   }
 
   /** Records the loaded model before backgrounding unloads it. */

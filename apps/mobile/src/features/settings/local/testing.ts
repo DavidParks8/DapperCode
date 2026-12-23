@@ -1,9 +1,9 @@
 /* eslint-disable @typescript-eslint/require-await -- the fake mirrors the async runtime API */
 import type { GitAccount, GitDeviceAuthorization } from '../../on-device/auth/strategy';
-import { localModelDefinition } from '../../on-device/models/catalog';
+import { DEFAULT_DORY_LOOPS, localModelDefinition } from '../../on-device/models/catalog';
 import type { ModelDownloadSnapshot, ModelStorageSnapshot } from '../../on-device/models/downloads';
 import type { LocalModelSessionSnapshot } from '../../on-device/models/session';
-import type { DeviceMemory } from '../../on-device/models/types';
+import type { DeviceMemory, DoryLoopCount } from '../../on-device/models/types';
 import type { LocalPreferences } from '../../on-device/runtime/preferences';
 import type { OnDeviceRuntime } from '../../on-device/runtime/runtime';
 import type { LocalSkillListing } from '../../on-device/runtime/skills';
@@ -110,6 +110,10 @@ export class FakeSettingsRuntime {
   });
   readonly downloadModel = jest.fn(async (id: string) => this.snapshotOf(id));
   readonly resumeModelDownload = jest.fn(async (id: string) => this.snapshotOf(id));
+  doryNumLoops = () => this.preferenceValue.doryNumLoops ?? DEFAULT_DORY_LOOPS;
+  readonly setDoryNumLoops = jest.fn(async (count: DoryLoopCount) => {
+    this.setPreferences({ doryNumLoops: count });
+  });
   readonly saveAuthor = jest.fn(async (author: { name: string; email: string }) => {
     this.setPreferences({ author: { name: author.name.trim(), email: author.email.trim() } });
   });

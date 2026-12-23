@@ -1,3 +1,5 @@
+export type DoryLoopCount = 1 | 2 | 3 | 4;
+
 export interface LocalModelDefinition {
   id: string;
   name: string;

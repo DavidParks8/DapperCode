@@ -23,7 +23,7 @@ overrides:
   zod: 4.6.7
 
 patchedDependencies:
-  llama.rn@0.13.0-rc.12: f9f8108904cc3d3c7220ae04cce40df5aad0fee03f7f60af1274a4b6dd09686b
+  llama.rn@0.13.0: 390b96e1e2aca2e1ae5b144860e68650c1abf7ed80f9b5672d2fa534e90c9842
 
 importers:
 
@@ -150,8 +150,8 @@ importers:
         specifier: ^3.0.2
         version: 3.0.2(@types/react@19.3.0)(react@19.3.0)
       llama.rn:
-        specifier: 0.13.0-rc.12
-        version: 0.13.0-rc.12(patch_hash=f9f8108904cc3d3c7220ae04cce40df5aad0fee03f7f60af1274a4b6dd09686b)(react-native@0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0))(react@19.3.0)
+        specifier: 0.13.0
+        version: 0.13.0(patch_hash=390b96e1e2aca2e1ae5b144860e68650c1abf7ed80f9b5672d2fa534e90c9842)(react-native@0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0))(react@19.3.0)
       mermaid:
         specifier: 12.3.0
         version: 12.3.0
@@ -4199,8 +4199,8 @@ packages:
   linkify-it@5.0.2:
     resolution: {integrity: sha512-ONTm2jCMAVZjgQa/Fy1kScXsuOoF5NPTsoFBdE1KVIZ2vAh/r9+Bqo+0jINCBYnavTPQZz38QzFTme79ENoN3Q==}
 
-  llama.rn@0.13.0-rc.12:
-    resolution: {integrity: sha512-rNUJA5T2uR1y8yzOhmKvJFsX5mnb166OudRpbR6Rf1Qy7tFDAmBPIsZNxX4LUFPS/pon9y3rZM2f0Wd4qQnVag==}
+  llama.rn@0.13.0:
+    resolution: {integrity: sha512-OQftXzAQiiKucpc0HyS5IJT6PJ7qb97NDetrcPIF579npk0kHa7Ycnp37bHo0IAPYbjFO6QALwQavcdlSkYNXQ==}
     engines: {node: '>= 16.0.0'}
     hasBin: true
     peerDependencies:
@@ -10160,7 +10160,7 @@ snapshots:
     dependencies:
       uc.micro: 2.1.0
 
-  llama.rn@0.13.0-rc.12(patch_hash=f9f8108904cc3d3c7220ae04cce40df5aad0fee03f7f60af1274a4b6dd09686b)(react-native@0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0))(react@19.3.0):
+  llama.rn@0.13.0(patch_hash=390b96e1e2aca2e1ae5b144860e68650c1abf7ed80f9b5672d2fa534e90c9842)(react-native@0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0))(react@19.3.0):
     dependencies:
       react: 19.3.0
       react-native: 0.88.1(@babel/core@7.29.13)(@react-native/metro-config@0.88.1(@babel/core@7.29.13))(@types/react@19.3.0)(react@19.3.0)

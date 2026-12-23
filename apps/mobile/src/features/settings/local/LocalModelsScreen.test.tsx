@@ -65,6 +65,21 @@ afterEach(() => {
 });
 
 describe('Models settings', () => {
+  it('offers Dory loop choices from 1 to 4 and saves a selected setting', async () => {
+    const runtime = new FakeSettingsRuntime();
+    await render(wrap(runtime, <LocalModelsScreen />));
+    expect(screen.getByText('Dory 2.0 loops')).toBeTruthy();
+    expect(screen.getByLabelText('2 loops, Active').props['accessibilityState']).toMatchObject({
+      selected: true,
+    });
+    await fireEvent.press(screen.getByLabelText('1 loop'));
+    expect(runtime.setDoryNumLoops).toHaveBeenLastCalledWith(1);
+    expect(screen.getByLabelText('1 loop, Active')).toBeTruthy();
+    await fireEvent.press(screen.getByLabelText('4 loops'));
+    expect(runtime.setDoryNumLoops).toHaveBeenLastCalledWith(4);
+    expect(screen.getByLabelText('4 loops, Active')).toBeTruthy();
+  });
+
   it('shows two downloads in parallel with readable, accessible progress and per-model controls', async () => {
     const runtime = new FakeSettingsRuntime();
     const alert = jest.spyOn(Alert, 'alert');
@@ -244,6 +259,37 @@ describe('Models settings', () => {
 });
 
 describe('Model family settings', () => {
+  it('offers Dory 2.0 with its license and exposes the same loop setting in its family', async () => {
+    const runtime = new FakeSettingsRuntime();
+    const source = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
+    await openFamily(runtime, 'dory2.0');
+    expect(screen.getByText(/^NVIDIA Nemotron Labs\./)).toBeTruthy();
+    expect(row('dory20-4b-q4-k-m').getByText('2.8 GB · 4K–256K context')).toBeTruthy();
+    expect(screen.getByLabelText('2 loops, Active')).toBeTruthy();
+    await fireEvent.press(screen.getByLabelText('3 loops'));
+    expect(runtime.setDoryNumLoops).toHaveBeenCalledWith(3);
+    await fireEvent.press(
+      row('dory20-4b-q4-k-m').getByLabelText(
+        'Source and OpenMDW-1.1 license for Dory 2.0 4B Q4_K_M',
+      ),
+    );
+    expect(source).toHaveBeenCalledWith(
+      'https://huggingface.co/maternion/Nemotron-Labs-Dory2.0-4B-GGUF',
+    );
+    await fireEvent.press(row('dory20-4b-q4-k-m').getByLabelText('Download Dory 2.0 4B Q4_K_M'));
+    expect(runtime.downloadModel).toHaveBeenCalledWith('dory20-4b-q4-k-m');
+    source.mockRestore();
+  });
+
+  it('shows a Dory setting save failure instead of silently accepting it', async () => {
+    const runtime = new FakeSettingsRuntime();
+    runtime.setDoryNumLoops.mockRejectedValueOnce(new Error('Disk full'));
+    await openFamily(runtime, 'dory2.0');
+    await fireEvent.press(screen.getByLabelText('4 loops'));
+    expect(screen.getByText('Disk full')).toBeTruthy();
+    expect(screen.getByLabelText('2 loops, Active')).toBeTruthy();
+  });
+
   it('offers LFM3 downloads with the publisher license and existing load flow', async () => {
     const runtime = new FakeSettingsRuntime();
     runtime.memory = { physicalBytes: 8 * GiB, availableBytes: 6 * GiB, isSimulator: false };

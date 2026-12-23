@@ -1,4 +1,4 @@
-import { findLocalModelDefinition } from '../models/catalog';
+import { DORY_MODEL_FAMILY, findLocalModelDefinition } from '../models/catalog';
 import type { LocalModelMessage } from '../models/engine';
 import type { LocalMessage, LocalThread } from './types';
 
@@ -56,9 +56,12 @@ export function localModelHistory(
     ...(message.toolCalls?.length ? { tool_calls: message.toolCalls } : {}),
     ...(message.tool ? { name: message.tool.name, tool_call_id: message.tool.callId } : {}),
   }));
-  // LFM3 and Nanbeige4.3 already emit the generation boundary; a dummy reply becomes a completed empty turn.
+  // These templates already emit the generation boundary; a dummy reply becomes a completed empty turn.
   const family = findLocalModelDefinition(modelId)?.family;
-  return projected.at(-1)?.role === 'tool' && family !== 'LFM3' && family !== 'Nanbeige4.3'
+  return projected.at(-1)?.role === 'tool' &&
+    family !== 'LFM3' &&
+    family !== 'Nanbeige4.3' &&
+    family !== DORY_MODEL_FAMILY
     ? [...projected, { role: 'assistant', content: '' }]
     : projected;
 }

@@ -209,6 +209,25 @@ test('preferences round-trip workspace, model, opaque account reference, and off
   ).toThrow('account');
 });
 
+test('Dory loop choices persist as whole numbers 1–4 and malformed values preserve the document', async () => {
+  const h = await preferenceStore();
+  expect(h.store.get().doryNumLoops).toBeUndefined();
+  for (const doryNumLoops of [1, 2, 3, 4] as const) {
+    h.store.update({ doryNumLoops });
+    await h.store.save();
+    expect(parseLocalPreferences(h.documents.get(PREFERENCES_DOCUMENT)!)).toMatchObject({
+      doryNumLoops,
+    });
+  }
+  for (const doryNumLoops of [0, 5, 2.5, '2', null]) {
+    expect(() =>
+      parseLocalPreferences(JSON.stringify({ ...emptyLocalPreferences(), doryNumLoops })),
+    ).toThrow('whole number between 1 and 4');
+  }
+  expect(() => h.store.update({ doryNumLoops: 5 as 4 })).toThrow('whole number between 1 and 4');
+  expect(h.store.get().doryNumLoops).toBe(4);
+});
+
 const storedAccount = {
   providerId: 'github',
   host: 'github.com',

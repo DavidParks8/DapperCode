@@ -17,6 +17,7 @@ import {
   type LocalModelSessionSnapshot,
 } from './session';
 import { rollingSummary, summaryCharacters } from './summary';
+import type { DoryLoopCount } from './types';
 
 const small = localModelDefinition('qwen3-0.6b-q4-0');
 const medium = localModelDefinition('qwen3-1.7b-q4-k-m');
@@ -105,6 +106,37 @@ test('background CPU contexts keep the admitted window and never register Metal'
   );
 });
 
+test('Dory native overrides default to two loops, honor all four choices, and never leak to other models', () => {
+  const dory = localModelDefinition('dory20-4b-q4-k-m');
+  const file = { id: dory.id, uri: 'file:///dory.gguf', sha256: dory.sha256, bytes: dory.bytes };
+  const memory = {
+    physicalBytes: 8 * 1024 ** 3,
+    availableBytes: 6 * 1024 ** 3,
+    isSimulator: false,
+  };
+  const options = { contextTokens: 4096, memory, backend: 'gpu' as const };
+  expect(nativeContextParams(dory, file, options).model_kv_overrides).toEqual([
+    'dory2.num_loops=int:2',
+    'dory2.recurrent_kv_cache_mode=str:last_loop',
+  ]);
+  for (const doryNumLoops of [1, 2, 3, 4] as const) {
+    expect(
+      nativeContextParams(dory, file, { ...options, doryNumLoops }).model_kv_overrides,
+    ).toEqual([
+      `dory2.num_loops=int:${doryNumLoops}`,
+      'dory2.recurrent_kv_cache_mode=str:last_loop',
+    ]);
+  }
+  for (const doryNumLoops of [0, 5, 2.5, Number.NaN]) {
+    expect(() =>
+      nativeContextParams(dory, file, { ...options, doryNumLoops: doryNumLoops as 2 }),
+    ).toThrow('whole number between 1 and 4');
+  }
+  expect(nativeContextParams(small, file, { ...options, doryNumLoops: 4 })).not.toHaveProperty(
+    'model_kv_overrides',
+  );
+});
+
 test('only a completion with no native stop reason is a failed decode', () => {
   const failed = { ...reply, stopped_eos: false };
   expect(decodeFailed(failed)).toBe(true);
@@ -145,7 +177,7 @@ function context() {
   } satisfies LocalModelContext;
 }
 
-function harness() {
+function harness(doryNumLoops?: () => DoryLoopCount) {
   const native = {
     getMemoryInfo: jest.fn(() => ({
       physicalBytes: 32 * 1024 ** 3,
@@ -162,9 +194,82 @@ function harness() {
     async () => initial,
   );
   const events: LocalModelSessionSnapshot[] = [];
-  const session = new LocalModelSession(native, loader, (state) => events.push(state));
+  const session = new LocalModelSession(
+    native,
+    loader,
+    (state) => events.push(state),
+    doryNumLoops,
+  );
   return { native, initial, loader, events, session };
 }
+
+test('Dory captures configured loops per context and only a fresh load applies a changed setting', async () => {
+  let loops: DoryLoopCount = 2;
+  const h = harness(() => loops);
+  const model = localModelDefinition('dory20-4b-q4-k-m');
+  await h.session.load(model.id);
+  expect(h.loader.mock.calls[0]?.[2].doryNumLoops).toBe(2);
+  await h.session.generate(messages, [], jest.fn());
+  expect(h.initial.completion.mock.calls[0]?.[0]).toMatchObject({
+    temperature: 1,
+    top_p: 0.95,
+    enable_thinking: true,
+  });
+  loops = 4;
+  expect(h.session.needsReload(model.id)).toBe(true);
+  expect(h.session.needsReload(small.id)).toBe(false);
+  await h.session.generate(messages, [], jest.fn());
+  expect(h.loader).toHaveBeenCalledTimes(1);
+  await h.session.load(model.id);
+  expect(h.initial.release).toHaveBeenCalledTimes(1);
+  expect(h.loader.mock.calls[1]?.[2].doryNumLoops).toBe(4);
+  expect(h.session.needsReload(model.id)).toBe(false);
+});
+
+test('Dory supersedes a pending load when its loop setting changes', async () => {
+  let loops: DoryLoopCount = 1;
+  const h = harness(() => loops);
+  const model = localModelDefinition('dory20-4b-q4-k-m');
+  const pending = deferred<LocalModelContext>();
+  const started = deferred<void>();
+  h.loader.mockImplementationOnce(() => {
+    started.resolve();
+    return pending.promise;
+  });
+  const first = h.session.load(model.id);
+  const rejected = first.catch((error: unknown) => error);
+  await started.promise;
+  loops = 3;
+  const next = h.session.load(model.id);
+  pending.resolve(h.initial);
+  expect(await rejected).toBeInstanceOf(LocalModelInterrupted);
+  await next;
+  expect(h.loader.mock.calls.map((call) => call[2].doryNumLoops)).toEqual([1, 3]);
+  expect(h.session.needsReload(model.id)).toBe(false);
+});
+
+test('Dory relocation preserves the active turn’s loops when the saved setting changes', async () => {
+  let loops: DoryLoopCount = 2;
+  const h = harness(() => loops);
+  const model = localModelDefinition('dory20-4b-q4-k-m');
+  await h.session.load(model.id);
+  const pending = deferred<LocalModelReply>();
+  const started = deferred<void>();
+  h.initial.completion.mockImplementationOnce(() => {
+    started.resolve();
+    return pending.promise;
+  });
+  const relocated = context();
+  h.loader.mockResolvedValueOnce(relocated);
+  const generation = h.session.generate(messages, [], jest.fn());
+  await started.promise;
+  loops = 4;
+  pending.resolve({ ...reply, stopped_eos: false });
+  await expect(generation).resolves.toMatchObject({ content: 'Hello' });
+  expect(h.loader.mock.calls[1]?.[2].doryNumLoops).toBe(2);
+  expect(relocated.completion).toHaveBeenCalledTimes(1);
+  expect(h.session.needsReload(model.id)).toBe(true);
+});
 
 test.each(LOCAL_MODEL_CATALOG.filter((model) => !model.runtimeIssue))(
   '$id loads above 16K and re-measures a smaller context after unload',
@@ -450,7 +555,7 @@ test('thinking models reason in uncapped rounds; capped child rounds and other m
   expect(h.initial.getFormattedChat.mock.calls[1]![2]).toMatchObject({ enable_thinking: false });
   expect(h.initial.completion.mock.calls[1]![0]).toMatchObject({ enable_thinking: false });
   for (const model of LOCAL_MODEL_CATALOG) {
-    expect(model.thinking === true).toBe(model.family === 'LFM3');
+    expect(model.thinking === true).toBe(model.family === 'LFM3' || model.family === 'Dory 2.0');
   }
 });
 
