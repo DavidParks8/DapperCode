@@ -64,7 +64,7 @@
     "expo-splash-screen": "~58.0.14",
     "expo-store-review": "~58.0.3",
     "jotai": "^3.0.2",
-    "llama.rn": "0.13.0-rc.12",
+    "llama.rn": "0.13.0",
     "mermaid": "12.3.0",
     "prettier": "3.10.1",
     "prismjs": "^1.30.0",
@@ -135,7 +135,7 @@
       }
     },
     "transformIgnorePatterns": [
-      "node_modules/(?!(?:\\.pnpm/[^/]+/node_modules/)?(?:((jest-)?react-native|@react-native(-community)?)|expo(nent)?|expo-router|standard-navigation|@expo(nent)?/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|@exodus/bytes|bcp-47(?:-match)?|is-(?:alphabetical|alphanumerical|decimal)|parse5(?:-parser-stream)?|entities|jotai|yaml))"
+      "node_modules/(?!(?:\\.pnpm/[^/]+/node_modules/)?(?:((jest-)?react-native|@react-native(-community)?)|expo(nent)?|expo-router|standard-navigation|@expo(nent)?/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|@exodus/bytes|bcp-47(?:-match)?|is-(?:alphabetical|alphanumerical|decimal)|parse5(?:-parser-stream)?|entities|jotai|yaml|css-select|domutils|domhandler|dom-serializer|domelementtype|css-what|nth-check|boolbase))"
     ]
   }
 }

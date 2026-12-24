@@ -35,6 +35,11 @@ test('ABI 12 with the previous inference engine requires a native rebuild', () =
   expect(() => getOnDeviceNativeServices()).toThrow('Rebuild the native iOS app');
 });
 
+test('ABI 13 without Dory support requires a native rebuild', () => {
+  mockNativeLookup.mockReturnValue({ getAPIVersion: () => 13 });
+  expect(() => getOnDeviceNativeServices()).toThrow('Rebuild the native iOS app');
+});
+
 test('the current native build passes the version boundary with error mapping applied', async () => {
   const listWorkspaces = jest.fn(() => Promise.resolve([]));
   mockNativeLookup.mockReturnValue({

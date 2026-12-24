@@ -368,6 +368,37 @@
     "recommended": false
   },
   {
+    "id": "dory20-4b-q4-k-m",
+    "name": "Dory 2.0 4B",
+    "family": "Dory 2.0",
+    "parameters": "4B",
+    "quantization": "Q4_K_M",
+    "sourceUrl": "https://huggingface.co/maternion/Nemotron-Labs-Dory2.0-4B-GGUF",
+    "downloadUrl": "https://huggingface.co/maternion/Nemotron-Labs-Dory2.0-4B-GGUF/resolve/c03d41ae9472091488916d2a7d54158441ac4242/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf",
+    "sha256": "a782d2bdb37387081cf9e2b94df92892eb7fcb6bcf78dc44162465c58e90b490",
+    "bytes": 2763146464,
+    "license": "OpenMDW-1.1",
+    "contextTokens": 4096,
+    "maxContextTokens": 262144,
+    "kvBytesPerToken": 24576,
+    "workingBytes": 536870912,
+    "stateCacheBytes": 134217728,
+    "minimumDeviceBytes": 8589934592,
+    "recommended": false,
+    "thinking": true,
+    "loops": {
+      "key": "dory2.num_loops",
+      "choices": [1, 2, 3, 4],
+      "default": 2,
+      "kvOverrides": ["dory2.recurrent_kv_cache_mode=str:last_loop"],
+      "legacyPreferenceKey": "doryNumLoops"
+    },
+    "sampling": {
+      "temperature": 1,
+      "topP": 0.95
+    }
+  },
+  {
     "id": "gemma-4-e2b-q4-0",
     "name": "Gemma 4 E2B",
     "family": "Gemma 4",

@@ -1,14 +1,21 @@
-import type { CompletionParams, FormattedChatResult, JinjaFormattedChatResult } from 'llama.rn';
+import type {
+  CompletionParams,
+  FormattedChatResult,
+  JinjaFormattedChatResult,
+  TokenData,
+} from 'llama.rn';
+import { modelLoopCount } from './catalog';
 import { iteratePromptCandidates, LocalContextFull, promptFits } from './contextWindow';
 import type {
   LocalContextLoader,
   LocalInferenceBackend,
+  LocalModelLoadOptions,
   LocalModelContext,
   LocalModelMessage,
   LocalModelReply,
 } from './engine';
 import { compactEarlierTurns, type LocalSummaryCheckpoint } from './summary';
-import type { DeviceMemory, LocalModelDefinition, LocalModelFile } from './types';
+import type { LocalModelDefinition, LocalModelFile } from './types';
 
 export interface PreparedPrompt {
   formatted: FormattedChatResult | JinjaFormattedChatResult;
@@ -21,6 +28,7 @@ export interface LoadedModel {
   context: LocalModelContext;
   contextTokens: number;
   backend: LocalInferenceBackend;
+  loopCount?: number;
   /** A native decode failed; ggml-metal fails every later decode until the context is recreated. */
   failed: boolean;
 }
@@ -100,6 +108,91 @@ export interface LocalGenerationOptions {
 
 /** Where the app is running; iOS refuses GPU work from background apps. */
 export type LocalModelPlacement = 'foreground' | 'background';
+
+export function modelLoopLoadOptions(loopCount?: number): Pick<LocalModelLoadOptions, 'loopCount'> {
+  return loopCount === undefined ? {} : { loopCount };
+}
+
+export function modelLoopNeedsReload(
+  current: LoadedModel | null,
+  id: string,
+  preferred: (modelId: string) => number | undefined,
+): boolean {
+  return (
+    current?.definition.id === id &&
+    current.loopCount !== undefined &&
+    current.loopCount !== modelLoopCount(current.definition, preferred(id))
+  );
+}
+
+export function localInferenceBackend(
+  simulator: boolean,
+  placement: LocalModelPlacement,
+): LocalInferenceBackend {
+  return simulator || placement === 'background' ? 'cpu' : 'gpu';
+}
+
+export function localModelError(error: unknown): Error {
+  return error instanceof Error ? error : new Error('The native model operation failed.');
+}
+
+export function requestForegroundUpgrade(
+  generation: ActiveGeneration | null,
+  backend: LocalInferenceBackend,
+  clear: () => void,
+  stop: (generation: ActiveGeneration) => void,
+): void {
+  if (
+    !generation ||
+    generation.interrupted ||
+    generation.relocating ||
+    !generation.completing ||
+    generation.relocateRequested ||
+    generation.model.backend !== 'cpu' ||
+    backend !== 'gpu'
+  ) {
+    return;
+  }
+  generation.relocateRequested = true;
+  clear();
+  stop(generation);
+}
+
+export function requestLocalRelocationStop(
+  generation: ActiveGeneration,
+  failed: (error: Error) => void,
+): Promise<void> {
+  return requestNativeStop(generation.model.context).catch((error: unknown) => {
+    generation.stopFailure = localModelError(error);
+    failed(generation.stopFailure);
+  });
+}
+
+export function localModelPartial(
+  generation: ActiveGeneration,
+  value: TokenData,
+  active: boolean,
+  stop: () => void,
+  progress: () => void,
+  update: (value: LocalModelUpdate) => void,
+): boolean {
+  if (!active) {
+    return false;
+  }
+  if (generation.interrupted || generation.relocateRequested) {
+    if (!generation.lateStopRequested) {
+      generation.lateStopRequested = true;
+      stop();
+    }
+    return false;
+  }
+  progress();
+  if (value.accumulated_text !== undefined) {
+    update({ content: value.content ?? '', reasoning: value.reasoning_content ?? '' });
+    return true;
+  }
+  return false;
+}
 
 export const EMPTY_MODEL_SESSION: LocalModelSessionSnapshot = {
   phase: 'empty',
@@ -217,6 +310,7 @@ export function completionParams(
   formatted: FormattedChatResult | JinjaFormattedChatResult,
   nPredict: number,
   thinking = false,
+  model?: LocalModelDefinition,
 ): CompletionParams {
   const jinja: JinjaFormattedChatResult =
     formatted.type === 'jinja'
@@ -238,7 +332,8 @@ export function completionParams(
     prompt: formatted.prompt,
     enable_thinking: thinking,
     reasoning_format: 'auto',
-    temperature: 0.2,
+    temperature: model?.sampling?.temperature ?? 0.2,
+    ...(model?.sampling?.topP === undefined ? {} : { top_p: model.sampling.topP }),
     n_predict: nPredict,
   };
 }
@@ -318,7 +413,7 @@ export async function loadContextWithFallback(
   loadContext: LocalContextLoader,
   model: LocalModelDefinition,
   file: LocalModelFile,
-  options: { contextTokens: number; memory: DeviceMemory; backend: LocalInferenceBackend },
+  options: LocalModelLoadOptions,
   check: () => void,
   onProgress: (percent: number) => void,
 ): Promise<{ context: LocalModelContext; contextTokens: number }> {

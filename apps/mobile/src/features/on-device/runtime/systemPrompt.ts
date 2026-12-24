@@ -64,6 +64,7 @@ export const LOCAL_FAMILY_RESEARCH_GUIDANCE: Readonly<Record<string, LocalResear
   'bonsai-2': 'direct',
   'qwen3.5': 'reminder',
   'nanbeige4.3': 'reminder',
+  'dory2.0': 'reminder',
   'gemma-4': 'reminder',
   qwen3: 'access',
 };

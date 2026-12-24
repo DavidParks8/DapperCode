@@ -60,7 +60,8 @@ export type {
 } from './types';
 import { executeWithToolOutput } from './toolArtifacts';
 import { localConversationContext } from './contextMemory';
-type ModelPort = Pick<LocalModelSession, 'snapshot' | 'load' | 'generate' | 'stop'>;
+type ModelPort = Pick<LocalModelSession, 'snapshot' | 'load' | 'generate' | 'stop'> &
+  Partial<Pick<LocalModelSession, 'needsReload'>>;
 
 import {
   executeInteractionTool,

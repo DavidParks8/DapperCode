@@ -1,6 +1,12 @@
 import { isRecord } from '@shared/records';
 import type { GitAccount } from '../auth/strategy';
 import type { LocalGitIdentity } from '../git/gitTools';
+import {
+  findLocalModelDefinition,
+  LOCAL_MODEL_CATALOG,
+  localModelDefinition,
+  modelLoopCount,
+} from '../models/catalog';
 import { quarantineDocument } from './quarantine';
 import { validSkillRule, type LocalSkillRule } from './skillConfig';
 import type { LocalDocumentPort } from './threads';
@@ -9,6 +15,8 @@ export interface LocalPreferences {
   version: 1;
   workspaceId: string | null;
   modelId: string | null;
+  /** Saved recurrent compute choices keyed by catalog model ID; absent uses model metadata. */
+  modelLoops?: Record<string, number>;
   account: GitAccount | null;
   author: LocalGitIdentity | null;
   /**
@@ -103,6 +111,55 @@ function author(value: unknown): LocalGitIdentity | null {
   return { name: value['name'], email: value['email'] };
 }
 
+function storedModelLoops(stored: unknown): Record<string, number> {
+  if (stored === undefined) {
+    return {};
+  }
+  if (!isRecord(stored)) {
+    throw new Error('Local model loop preferences are invalid.');
+  }
+  const modelLoops: Record<string, number> = {};
+  for (const [id, count] of Object.entries(stored)) {
+    if (!id || count === undefined) {
+      throw new Error('Local model loop preferences are invalid.');
+    }
+    const model = findLocalModelDefinition(id);
+    if (model?.loops) {
+      const selected = modelLoopCount(model, count);
+      if (selected !== undefined) {
+        modelLoops[id] = selected;
+      }
+    } else if (typeof count === 'number' && Number.isSafeInteger(count) && count > 0) {
+      modelLoops[id] = count;
+    } else {
+      throw new Error('Local model loop preferences are invalid.');
+    }
+  }
+  return modelLoops;
+}
+
+function legacyModelLoops(
+  value: Record<string, unknown>,
+  modelLoops: Record<string, number>,
+): void {
+  for (const model of LOCAL_MODEL_CATALOG) {
+    const key = model.loops?.legacyPreferenceKey;
+    if (key && value[key] !== undefined && !Object.hasOwn(modelLoops, model.id)) {
+      const selected = modelLoopCount(model, value[key]);
+      if (selected !== undefined) {
+        modelLoops[model.id] = selected;
+      }
+    }
+  }
+}
+
+function modelLoopPreferences(value: Record<string, unknown>): Partial<LocalPreferences> {
+  const stored = value['modelLoops'];
+  const modelLoops = storedModelLoops(stored);
+  legacyModelLoops(value, modelLoops);
+  return stored !== undefined || Object.keys(modelLoops).length > 0 ? { modelLoops } : {};
+}
+
 export function parseLocalPreferences(raw: string | null): LocalPreferences {
   return parseStoredLocalPreferences(raw).preferences;
 }
@@ -141,6 +198,7 @@ export function parseStoredLocalPreferences(raw: string | null): StoredLocalPref
       modelId: nullable(value['modelId']),
       account: account(value['account']),
       author: author(value['author']),
+      ...modelLoopPreferences(value),
       ...skillPreferences(value),
     },
     legacyDrafts: drafts,
@@ -169,6 +227,21 @@ export class LocalPreferencesStore {
 
   get(): LocalPreferences {
     return this.value;
+  }
+
+  modelLoopCount = (modelId: string): number | undefined => {
+    const model = findLocalModelDefinition(modelId);
+    return model ? modelLoopCount(model, this.value.modelLoops?.[modelId]) : undefined;
+  };
+
+  async setModelLoopCount(modelId: string, count: number): Promise<void> {
+    const model = localModelDefinition(modelId);
+    const selected = modelLoopCount(model, count);
+    if (selected === undefined) {
+      throw new Error('This model does not support configurable loops.');
+    }
+    this.update({ modelLoops: { ...this.value.modelLoops, [modelId]: selected } });
+    await this.save();
   }
 
   pendingLegacyDrafts(): Readonly<Record<string, string>> {
@@ -221,6 +294,9 @@ export class LocalPreferencesStore {
   }
 
   update(patch: Partial<LocalPreferences>): void {
+    if (patch.modelLoops !== undefined) {
+      modelLoopPreferences({ modelLoops: patch.modelLoops });
+    }
     this.value = { ...this.value, ...patch };
     this.dirty = true;
     this.changed('value');

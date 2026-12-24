@@ -55,6 +55,7 @@ export function createLocalAgentRun(
     turnId: randomUUID(),
     submissionId,
     started: false,
+    modelConfigurationChecked: false,
     generating: false,
     activeTools: 0,
     stopped: false,
@@ -76,6 +77,7 @@ export async function ensureLocalRunModelReady(
   model: {
     snapshot(): { modelId: string | null; phase: string };
     load(id: string): Promise<void>;
+    needsReload?(id: string): boolean;
   },
   run: LocalAgentRun,
   isChild: boolean,
@@ -84,8 +86,12 @@ export async function ensureLocalRunModelReady(
   if (isChild && current.modelId !== run.modelId) {
     throw new Error('The resident model changed; child work cannot switch models.');
   }
-  if (!isChild && (current.modelId !== run.modelId || current.phase !== 'ready')) {
+  const reload = !isChild && !run.modelConfigurationChecked && model.needsReload?.(run.modelId);
+  if (!isChild && (current.modelId !== run.modelId || current.phase !== 'ready' || reload)) {
     await interruptLocalRun(run, model.load(run.modelId));
+  }
+  if (!isChild) {
+    run.modelConfigurationChecked = true;
   }
 }
 

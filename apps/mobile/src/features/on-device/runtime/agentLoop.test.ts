@@ -134,12 +134,13 @@ async function harness(
       contextTokens: 8192,
     })),
     load: jest.fn(async () => undefined),
+    needsReload: jest.fn(() => false),
     generate: jest.fn<
       ReturnType<LocalModelSession['generate']>,
       Parameters<LocalModelSession['generate']>
     >(async () => response('Finished.')),
     stop: jest.fn(async () => undefined),
-  } satisfies Pick<LocalModelSession, 'snapshot' | 'load' | 'generate' | 'stop'>;
+  } satisfies Pick<LocalModelSession, 'snapshot' | 'load' | 'generate' | 'stop' | 'needsReload'>;
   const execute = jest.fn<ReturnType<LocalToolExecutor>, Parameters<LocalToolExecutor>>(
     async () => ({ path: 'main.txt', content: 'actual contents' }),
   );
@@ -681,6 +682,19 @@ test('stop during a model load settles promptly without starting the turn or cle
   loading.resolve(undefined);
 });
 
+test('model configuration is checked and reloaded once per top-level turn, not each tool round', async () => {
+  const h = await harness();
+  h.model.needsReload.mockReturnValue(true);
+  h.model.generate.mockResolvedValueOnce(call('read_file', { path: 'a.txt' }));
+  await h.loop.send(h.thread.id, 'Read a.txt', 'first');
+  expect(h.model.needsReload).toHaveBeenCalledTimes(1);
+  expect(h.model.needsReload).toHaveBeenCalledWith(h.thread.modelId);
+  expect(h.model.load).toHaveBeenCalledTimes(1);
+  await h.loop.send(h.thread.id, 'Next turn', 'second');
+  expect(h.model.needsReload).toHaveBeenCalledTimes(2);
+  expect(h.model.load).toHaveBeenCalledTimes(2);
+});
+
 test('retry regenerates a failed answer without duplicating the user message', async () => {
   const h = await harness();
   h.model.generate.mockRejectedValueOnce(new Error('Decode failed'));
@@ -713,7 +727,7 @@ test('retry continues after completed tools and never replays them', async () =>
   expect(continued.filter((message) => message.role === 'user')).toHaveLength(1);
 });
 
-test.each(['lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m'])(
+test.each(['lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m', 'dory20-4b-q4-k-m'])(
   '%s retries a tool result without a synthetic completed assistant turn',
   async (modelId) => {
     const h = await harness();
@@ -978,7 +992,7 @@ describe('metadata-driven tool approval', () => {
     );
   });
 
-  test.each(['qwen3-1.7b-q4-k-m', 'lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m'])(
+  test.each(['qwen3-1.7b-q4-k-m', 'lfm3-1.7b-q4-k-m', 'nanbeige43-3b-q4-k-m', 'dory20-4b-q4-k-m'])(
     'a new %s tool turn after Stop uses its template boundary without replaying prior work',
     async (modelId) => {
       const h = await harness(new Map(), localToolApproval);
@@ -993,7 +1007,9 @@ describe('metadata-driven tool approval', () => {
       await h.loop.send(h.thread.id, 'Read main.txt instead.', 'next-read');
       const input = h.model.generate.mock.calls[2]![0];
       const omitsSyntheticAssistant =
-        modelId.startsWith('lfm3-') || modelId.startsWith('nanbeige43-');
+        modelId.startsWith('lfm3-') ||
+        modelId.startsWith('nanbeige43-') ||
+        modelId.startsWith('dory20-');
       const tail = [
         expect.objectContaining({
           role: 'tool',

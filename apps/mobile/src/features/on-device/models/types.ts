@@ -1,3 +1,14 @@
+export interface LocalModelLoopConfig {
+  /** GGUF integer key overridden when the model loads. */
+  key: string;
+  choices: readonly number[];
+  default: number;
+  /** Additional native `KEY=TYPE:VALUE` overrides required by this loop configuration. */
+  kvOverrides?: readonly string[];
+  /** Earlier builds that stored this model's choice in a dedicated preference field. */
+  legacyPreferenceKey?: string;
+}
+
 export interface LocalModelDefinition {
   id: string;
   name: string;
@@ -21,6 +32,9 @@ export interface LocalModelDefinition {
   recommended: boolean;
   /** Enables the template's reasoning for uncapped rounds, for families that degrade without it. */
   thinking?: boolean;
+  /** Optional configurable recurrent compute; absent means the model has no user-facing loop setting. */
+  loops?: LocalModelLoopConfig;
+  sampling?: { temperature?: number; topP?: number };
   runtimeIssue?: string;
 }
 
@@ -33,6 +47,8 @@ export interface LocalModelFamily {
   badge?: string;
   icon: 'leaf-outline' | 'sparkles-outline' | 'diamond-outline' | 'archive-outline';
   featured: boolean;
+  /** The template emits its own assistant boundary after a tool response. */
+  toolResponseBoundary?: boolean;
 }
 
 export interface DeviceMemory {

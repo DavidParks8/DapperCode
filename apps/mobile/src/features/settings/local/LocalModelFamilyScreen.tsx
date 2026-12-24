@@ -12,6 +12,7 @@ import {
   useModelAnnouncements,
 } from './hooks';
 import { LocalModelRow } from './LocalModelRow';
+import { ModelLoopSettings } from './ModelLoopSettings';
 import { SettingsSearchField } from './localSettingsUi';
 import { familySizes, filterModels, sortQuants } from './modelPresentation';
 import { SettingsSubpage } from './SettingsSubpage';
@@ -77,6 +78,11 @@ export function LocalModelFamilyScreen() {
           onChange={(showLarger) => setFilters((current) => ({ ...current, showLarger }))}
         />
       </SettingsGroup>
+      {familyModels
+        .filter((model) => model.loops)
+        .map((model) => (
+          <ModelLoopSettings key={model.id} model={model} />
+        ))}
       {familySizes(models).map((size) => (
         <SettingsGroup key={size} title={size}>
           {sortQuants(models.filter((model) => model.parameters === size)).map((model) => (

@@ -7,6 +7,7 @@ import type {
   TokenData,
   ToolCall,
 } from 'llama.rn';
+import { modelLoopOverrides } from './catalog';
 import type { DeviceMemory, LocalModelDefinition, LocalModelFile } from './types';
 
 export interface LocalModelMessage extends RNLlamaOAICompatibleMessage {
@@ -51,6 +52,7 @@ export interface LocalModelLoadOptions {
   contextTokens: number;
   memory: DeviceMemory;
   backend: LocalInferenceBackend;
+  loopCount?: number;
 }
 
 export type LocalContextLoader = (
@@ -71,8 +73,9 @@ export const INFERENCE_MICRO_BATCH_TOKENS = 256;
 export function nativeContextParams(
   model: LocalModelDefinition,
   file: LocalModelFile,
-  { contextTokens, memory, backend }: LocalModelLoadOptions,
+  { contextTokens, memory, backend, loopCount }: LocalModelLoadOptions,
 ): ContextParams {
+  const overrides = modelLoopOverrides(model, loopCount);
   return {
     model: modelFileSystemPath(file.uri),
     n_ctx: contextTokens,
@@ -93,6 +96,7 @@ export function nativeContextParams(
     ctx_shift: false,
     // Pure-attention models reuse the shared KV prefix natively; hybrid/SWA models need snapshots.
     state_cache_budget_mb: Math.floor(model.stateCacheBytes / (1024 * 1024)),
+    ...(overrides ? { model_kv_overrides: overrides } : {}),
   };
 }
 

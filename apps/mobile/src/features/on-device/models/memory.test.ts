@@ -52,6 +52,8 @@ test.each([
   ['nanbeige43-3b-q6-k', 'an 8 GB iPhone', Math.round(7.42 * GiB), 'unsupported'],
   ['nanbeige43-3b-q8-0', 'a 12 GB iPhone', Math.round(11.16 * GiB), 'ready'],
   ['nanbeige43-3b-q8-0', 'an 8 GB iPhone', Math.round(7.42 * GiB), 'unsupported'],
+  ['dory20-4b-q4-k-m', 'an 8 GB iPhone', Math.round(7.42 * GiB), 'ready'],
+  ['dory20-4b-q4-k-m', 'a 6 GB iPhone', Math.round(5.57 * GiB), 'unsupported'],
   ['bonsai-2-2b-q2-0', 'a 4 GB iPhone', Math.round(3.7 * GiB), 'ready'],
 ])('%s on %s reporting reduced physical memory is %s', (id, _device, physicalBytes, status) => {
   const candidate = localModelDefinition(id);
@@ -112,6 +114,8 @@ test('the offline catalog contains distinct immutable verified artifact identiti
       expect(entry.kvBytesPerToken).toBe(2 * 11 * 4 * 128 * 2);
     } else if (entry.family === 'Nanbeige4.3') {
       expect(entry.kvBytesPerToken).toBe(2 * 44 * 8 * 128 * 2);
+    } else if (entry.family === 'Dory 2.0') {
+      expect(entry.kvBytesPerToken).toBe(6 * 8 * 128 * 2 * 2);
     } else {
       const fullAttentionLayers = entry.parameters === '4B' ? 8 : 6;
       const kvHeads = entry.parameters === '4B' ? 4 : 2;
