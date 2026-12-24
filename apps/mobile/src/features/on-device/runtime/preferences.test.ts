@@ -209,23 +209,50 @@ test('preferences round-trip workspace, model, opaque account reference, and off
   ).toThrow('account');
 });
 
-test('Dory loop choices persist as whole numbers 1–4 and malformed values preserve the document', async () => {
+test('model loop choices persist by model ID and malformed values preserve the document', async () => {
   const h = await preferenceStore();
-  expect(h.store.get().doryNumLoops).toBeUndefined();
-  for (const doryNumLoops of [1, 2, 3, 4] as const) {
-    h.store.update({ doryNumLoops });
+  const modelId = 'dory20-4b-q4-k-m';
+  expect(h.store.get().modelLoops).toBeUndefined();
+  expect(h.store.modelLoopCount(modelId)).toBe(2);
+  for (const count of [1, 2, 3, 4]) {
+    await h.store.setModelLoopCount(modelId, count);
     await h.store.save();
     expect(parseLocalPreferences(h.documents.get(PREFERENCES_DOCUMENT)!)).toMatchObject({
-      doryNumLoops,
+      modelLoops: { [modelId]: count },
     });
   }
-  for (const doryNumLoops of [0, 5, 2.5, '2', null]) {
+  for (const count of [0, 5, 2.5, '2', null]) {
     expect(() =>
-      parseLocalPreferences(JSON.stringify({ ...emptyLocalPreferences(), doryNumLoops })),
-    ).toThrow('whole number between 1 and 4');
+      parseLocalPreferences(
+        JSON.stringify({ ...emptyLocalPreferences(), modelLoops: { [modelId]: count } }),
+      ),
+    ).toThrow(/whole number between 1 and 4|loop preferences are invalid/);
   }
-  expect(() => h.store.update({ doryNumLoops: 5 as 4 })).toThrow('whole number between 1 and 4');
-  expect(h.store.get().doryNumLoops).toBe(4);
+  await expect(h.store.setModelLoopCount(modelId, 5)).rejects.toThrow(
+    'whole number between 1 and 4',
+  );
+  await expect(h.store.setModelLoopCount('qwen3-1.7b-q4-k-m', 2)).rejects.toThrow(
+    'does not support',
+  );
+  expect(h.store.modelLoopCount(modelId)).toBe(4);
+});
+
+test('legacy model loop fields migrate from catalog metadata and explicit model choices win', () => {
+  const modelId = 'dory20-4b-q4-k-m';
+  expect(
+    parseLocalPreferences(JSON.stringify({ ...emptyLocalPreferences(), doryNumLoops: 3 })),
+  ).toMatchObject({
+    modelLoops: { [modelId]: 3 },
+  });
+  expect(
+    parseLocalPreferences(
+      JSON.stringify({
+        ...emptyLocalPreferences(),
+        doryNumLoops: 3,
+        modelLoops: { [modelId]: 4, 'future-model': 7 },
+      }),
+    ),
+  ).toMatchObject({ modelLoops: { [modelId]: 4, 'future-model': 7 } });
 });
 
 const storedAccount = {

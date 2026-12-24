@@ -1,15 +1,7 @@
 import catalog from './catalog.json';
-import type { DoryLoopCount, LocalModelDefinition, LocalModelFamily } from './types';
+import type { LocalModelDefinition, LocalModelFamily } from './types';
 
 export const LOCAL_MODEL_CATALOG: readonly LocalModelDefinition[] = catalog;
-export const DORY_MODEL_FAMILY = 'Dory 2.0';
-export const DORY_LOOP_COUNTS = [1, 2, 3, 4] as const satisfies readonly DoryLoopCount[];
-export const DEFAULT_DORY_LOOPS: DoryLoopCount = 2;
-export const DORY_LOOP_ERROR = 'Dory loops must be a whole number between 1 and 4.';
-
-export function isDoryLoopCount(value: unknown): value is DoryLoopCount {
-  return typeof value === 'number' && DORY_LOOP_COUNTS.some((count) => count === value);
-}
 
 export const LOCAL_MODEL_FAMILIES: readonly LocalModelFamily[] = [
   {
@@ -21,6 +13,7 @@ export const LOCAL_MODEL_FAMILIES: readonly LocalModelFamily[] = [
       'Liquid AI text models that reason before answering, so replies are slower. Review coding edits; LFM Open License v1.0 terms apply.',
     badge: 'Experimental',
     featured: true,
+    toolResponseBoundary: true,
   },
   {
     id: 'bonsai-2',
@@ -51,15 +44,17 @@ export const LOCAL_MODEL_FAMILIES: readonly LocalModelFamily[] = [
     description:
       'Looped-transformer coding and tool-use models running in fast non-thinking mode, with up to 512K context.',
     featured: true,
+    toolResponseBoundary: true,
   },
   {
     id: 'dory2.0',
-    name: DORY_MODEL_FAMILY,
+    name: 'Dory 2.0',
     publisher: 'NVIDIA Nemotron Labs',
     icon: 'sparkles-outline',
     description:
       'A 4B reasoning model that repeats a shared block 1–4 times. Choose more loops for accuracy or fewer for speed.',
     featured: true,
+    toolResponseBoundary: true,
   },
   {
     id: 'gemma-4',
@@ -89,6 +84,57 @@ export function requireLocalModelRuntime(model: LocalModelDefinition): void {
 
 export function findLocalModelDefinition(id: string): LocalModelDefinition | null {
   return LOCAL_MODEL_CATALOG.find((entry) => entry.id === id) ?? null;
+}
+
+export function modelLoopCount(model: LocalModelDefinition, value?: unknown): number | undefined {
+  const loops = model.loops;
+  if (!loops) {
+    return undefined;
+  }
+  if (loops.choices.length === 0) {
+    throw new Error(`${model.family} loop metadata is invalid.`);
+  }
+  if (value === undefined) {
+    if (!loops.choices.includes(loops.default)) {
+      throw new Error(`${model.family} loop metadata is invalid.`);
+    }
+    return loops.default;
+  }
+  if (typeof value === 'number' && loops.choices.includes(value)) {
+    return value;
+  }
+  const first = loops.choices[0];
+  const last = loops.choices.at(-1);
+  const contiguous =
+    first !== undefined &&
+    last !== undefined &&
+    loops.choices.every((choice, index) => choice === first + index);
+  throw new Error(
+    contiguous
+      ? `${model.family} loops must be a whole number between ${first} and ${last}.`
+      : `${model.family} loops must be one of: ${loops.choices.join(', ')}.`,
+  );
+}
+
+export function modelLoopOverrides(
+  model: LocalModelDefinition,
+  value?: number,
+): string[] | undefined {
+  const loops = model.loops;
+  const count = modelLoopCount(model, value);
+  return loops && count !== undefined
+    ? [
+        `${loops.key}=int:${count}`,
+        ...(loops.kvOverrides ?? []).filter((override) => override.split('=', 1)[0] !== loops.key),
+      ]
+    : undefined;
+}
+
+export function modelToolResponseBoundary(modelId: string): boolean {
+  const model = findLocalModelDefinition(modelId);
+  return LOCAL_MODEL_FAMILIES.some(
+    (family) => family.name === model?.family && family.toolResponseBoundary === true,
+  );
 }
 
 /**

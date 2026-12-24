@@ -20,7 +20,7 @@ import {
   useModelStorage,
 } from './hooks';
 import { LocalModelRow } from './LocalModelRow';
-import { DoryLoopSettings } from './DoryLoopSettings';
+import { ModelLoopSettings } from './ModelLoopSettings';
 import { SettingsDetailRow, SettingsSearchField } from './localSettingsUi';
 import {
   describeTransfer,
@@ -118,7 +118,9 @@ export function LocalModelsScreen() {
         </SettingsGroup>
       ) : null}
 
-      <DoryLoopSettings />
+      {LOCAL_MODEL_CATALOG.filter((model) => model.loops).map((model) => (
+        <ModelLoopSettings key={model.id} model={model} />
+      ))}
       <SettingsGroup
         title="Storage"
         footer="Downloads continue in the background, two at a time. Each file is checked against its published checksum before it can load."

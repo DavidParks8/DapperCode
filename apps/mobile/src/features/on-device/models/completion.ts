@@ -4,7 +4,7 @@ import type {
   JinjaFormattedChatResult,
   TokenData,
 } from 'llama.rn';
-import { DORY_MODEL_FAMILY } from './catalog';
+import { modelLoopCount } from './catalog';
 import { iteratePromptCandidates, LocalContextFull, promptFits } from './contextWindow';
 import type {
   LocalContextLoader,
@@ -15,7 +15,7 @@ import type {
   LocalModelReply,
 } from './engine';
 import { compactEarlierTurns, type LocalSummaryCheckpoint } from './summary';
-import type { DeviceMemory, DoryLoopCount, LocalModelDefinition, LocalModelFile } from './types';
+import type { LocalModelDefinition, LocalModelFile } from './types';
 
 export interface PreparedPrompt {
   formatted: FormattedChatResult | JinjaFormattedChatResult;
@@ -28,7 +28,7 @@ export interface LoadedModel {
   context: LocalModelContext;
   contextTokens: number;
   backend: LocalInferenceBackend;
-  doryNumLoops?: DoryLoopCount;
+  loopCount?: number;
   /** A native decode failed; ggml-metal fails every later decode until the context is recreated. */
   failed: boolean;
 }
@@ -109,21 +109,19 @@ export interface LocalGenerationOptions {
 /** Where the app is running; iOS refuses GPU work from background apps. */
 export type LocalModelPlacement = 'foreground' | 'background';
 
-export function doryLoadOptions(
-  doryNumLoops?: DoryLoopCount,
-): Pick<LocalModelLoadOptions, 'doryNumLoops'> {
-  return doryNumLoops === undefined ? {} : { doryNumLoops };
+export function modelLoopLoadOptions(loopCount?: number): Pick<LocalModelLoadOptions, 'loopCount'> {
+  return loopCount === undefined ? {} : { loopCount };
 }
 
-export function doryNeedsReload(
+export function modelLoopNeedsReload(
   current: LoadedModel | null,
   id: string,
-  loops: DoryLoopCount,
+  preferred: (modelId: string) => number | undefined,
 ): boolean {
   return (
     current?.definition.id === id &&
-    current.doryNumLoops !== undefined &&
-    current.doryNumLoops !== loops
+    current.loopCount !== undefined &&
+    current.loopCount !== modelLoopCount(current.definition, preferred(id))
   );
 }
 
@@ -334,8 +332,8 @@ export function completionParams(
     prompt: formatted.prompt,
     enable_thinking: thinking,
     reasoning_format: 'auto',
-    temperature: model?.family === DORY_MODEL_FAMILY ? 1 : 0.2,
-    ...(model?.family === DORY_MODEL_FAMILY ? { top_p: 0.95 } : {}),
+    temperature: model?.sampling?.temperature ?? 0.2,
+    ...(model?.sampling?.topP === undefined ? {} : { top_p: model.sampling.topP }),
     n_predict: nPredict,
   };
 }
@@ -415,12 +413,7 @@ export async function loadContextWithFallback(
   loadContext: LocalContextLoader,
   model: LocalModelDefinition,
   file: LocalModelFile,
-  options: {
-    contextTokens: number;
-    memory: DeviceMemory;
-    backend: LocalInferenceBackend;
-    doryNumLoops?: DoryLoopCount;
-  },
+  options: LocalModelLoadOptions,
   check: () => void,
   onProgress: (percent: number) => void,
 ): Promise<{ context: LocalModelContext; contextTokens: number }> {

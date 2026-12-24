@@ -7,8 +7,10 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { resetRouterMock } from '@shared/testing/expoRouterMock';
 import { OnDeviceRuntimeScope } from '../../on-device/runtime/OnDeviceProvider';
+import { localModelDefinition } from '../../on-device/models/catalog';
 import { LocalModelFamilyScreen } from './LocalModelFamilyScreen';
 import { LocalModelsScreen } from './LocalModelsScreen';
+import { ModelLoopSettings } from './ModelLoopSettings';
 import { MEMORY_REFRESH_MS } from './hooks';
 import { FakeSettingsRuntime } from './testing';
 
@@ -65,6 +67,22 @@ afterEach(() => {
 });
 
 describe('Models settings', () => {
+  it('renders loop choices and labels from another model’s metadata', async () => {
+    const runtime = new FakeSettingsRuntime();
+    const model = {
+      ...localModelDefinition('dory20-4b-q4-k-m'),
+      family: 'Fixture',
+      loops: { key: 'fixture.recurrence', choices: [1, 3, 5], default: 3 },
+    };
+    runtime.setPreferences({ modelLoops: { [model.id]: 3 } });
+    await render(wrap(runtime, <ModelLoopSettings model={model} />));
+    expect(screen.getByText('Fixture loops')).toBeTruthy();
+    expect(screen.getByLabelText('3 loops, Active')).toBeTruthy();
+    expect(screen.queryByLabelText('2 loops')).toBeNull();
+    await fireEvent.press(screen.getByLabelText('1 loop'));
+    expect(runtime.setModelLoopCount).toHaveBeenCalledWith(model.id, 1);
+  });
+
   it('offers Dory loop choices from 1 to 4 and saves a selected setting', async () => {
     const runtime = new FakeSettingsRuntime();
     await render(wrap(runtime, <LocalModelsScreen />));
@@ -73,10 +91,10 @@ describe('Models settings', () => {
       selected: true,
     });
     await fireEvent.press(screen.getByLabelText('1 loop'));
-    expect(runtime.setDoryNumLoops).toHaveBeenLastCalledWith(1);
+    expect(runtime.setModelLoopCount).toHaveBeenLastCalledWith('dory20-4b-q4-k-m', 1);
     expect(screen.getByLabelText('1 loop, Active')).toBeTruthy();
     await fireEvent.press(screen.getByLabelText('4 loops'));
-    expect(runtime.setDoryNumLoops).toHaveBeenLastCalledWith(4);
+    expect(runtime.setModelLoopCount).toHaveBeenLastCalledWith('dory20-4b-q4-k-m', 4);
     expect(screen.getByLabelText('4 loops, Active')).toBeTruthy();
   });
 
@@ -267,7 +285,7 @@ describe('Model family settings', () => {
     expect(row('dory20-4b-q4-k-m').getByText('2.8 GB · 4K–256K context')).toBeTruthy();
     expect(screen.getByLabelText('2 loops, Active')).toBeTruthy();
     await fireEvent.press(screen.getByLabelText('3 loops'));
-    expect(runtime.setDoryNumLoops).toHaveBeenCalledWith(3);
+    expect(runtime.setModelLoopCount).toHaveBeenCalledWith('dory20-4b-q4-k-m', 3);
     await fireEvent.press(
       row('dory20-4b-q4-k-m').getByLabelText(
         'Source and OpenMDW-1.1 license for Dory 2.0 4B Q4_K_M',
@@ -283,7 +301,7 @@ describe('Model family settings', () => {
 
   it('shows a Dory setting save failure instead of silently accepting it', async () => {
     const runtime = new FakeSettingsRuntime();
-    runtime.setDoryNumLoops.mockRejectedValueOnce(new Error('Disk full'));
+    runtime.setModelLoopCount.mockRejectedValueOnce(new Error('Disk full'));
     await openFamily(runtime, 'dory2.0');
     await fireEvent.press(screen.getByLabelText('4 loops'));
     expect(screen.getByText('Disk full')).toBeTruthy();

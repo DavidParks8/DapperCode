@@ -1,8 +1,12 @@
 import { isRecord } from '@shared/records';
 import type { GitAccount } from '../auth/strategy';
 import type { LocalGitIdentity } from '../git/gitTools';
-import { DEFAULT_DORY_LOOPS, DORY_LOOP_ERROR, isDoryLoopCount } from '../models/catalog';
-import type { DoryLoopCount } from '../models/types';
+import {
+  findLocalModelDefinition,
+  LOCAL_MODEL_CATALOG,
+  localModelDefinition,
+  modelLoopCount,
+} from '../models/catalog';
 import { quarantineDocument } from './quarantine';
 import { validSkillRule, type LocalSkillRule } from './skillConfig';
 import type { LocalDocumentPort } from './threads';
@@ -11,8 +15,8 @@ export interface LocalPreferences {
   version: 1;
   workspaceId: string | null;
   modelId: string | null;
-  /** Dory 2.0 recurrent loops, 1–4; absent is the publisher's recommended 2. */
-  doryNumLoops?: DoryLoopCount;
+  /** Saved recurrent compute choices keyed by catalog model ID; absent uses model metadata. */
+  modelLoops?: Record<string, number>;
   account: GitAccount | null;
   author: LocalGitIdentity | null;
   /**
@@ -107,6 +111,55 @@ function author(value: unknown): LocalGitIdentity | null {
   return { name: value['name'], email: value['email'] };
 }
 
+function storedModelLoops(stored: unknown): Record<string, number> {
+  if (stored === undefined) {
+    return {};
+  }
+  if (!isRecord(stored)) {
+    throw new Error('Local model loop preferences are invalid.');
+  }
+  const modelLoops: Record<string, number> = {};
+  for (const [id, count] of Object.entries(stored)) {
+    if (!id || count === undefined) {
+      throw new Error('Local model loop preferences are invalid.');
+    }
+    const model = findLocalModelDefinition(id);
+    if (model?.loops) {
+      const selected = modelLoopCount(model, count);
+      if (selected !== undefined) {
+        modelLoops[id] = selected;
+      }
+    } else if (typeof count === 'number' && Number.isSafeInteger(count) && count > 0) {
+      modelLoops[id] = count;
+    } else {
+      throw new Error('Local model loop preferences are invalid.');
+    }
+  }
+  return modelLoops;
+}
+
+function legacyModelLoops(
+  value: Record<string, unknown>,
+  modelLoops: Record<string, number>,
+): void {
+  for (const model of LOCAL_MODEL_CATALOG) {
+    const key = model.loops?.legacyPreferenceKey;
+    if (key && value[key] !== undefined && !Object.hasOwn(modelLoops, model.id)) {
+      const selected = modelLoopCount(model, value[key]);
+      if (selected !== undefined) {
+        modelLoops[model.id] = selected;
+      }
+    }
+  }
+}
+
+function modelLoopPreferences(value: Record<string, unknown>): Partial<LocalPreferences> {
+  const stored = value['modelLoops'];
+  const modelLoops = storedModelLoops(stored);
+  legacyModelLoops(value, modelLoops);
+  return stored !== undefined || Object.keys(modelLoops).length > 0 ? { modelLoops } : {};
+}
+
 export function parseLocalPreferences(raw: string | null): LocalPreferences {
   return parseStoredLocalPreferences(raw).preferences;
 }
@@ -138,10 +191,6 @@ export function parseStoredLocalPreferences(raw: string | null): StoredLocalPref
     }
     drafts[key] = draft;
   }
-  const doryNumLoops = value['doryNumLoops'];
-  if (doryNumLoops !== undefined && !isDoryLoopCount(doryNumLoops)) {
-    throw new Error(DORY_LOOP_ERROR);
-  }
   return {
     preferences: {
       version: 1,
@@ -149,7 +198,7 @@ export function parseStoredLocalPreferences(raw: string | null): StoredLocalPref
       modelId: nullable(value['modelId']),
       account: account(value['account']),
       author: author(value['author']),
-      ...(doryNumLoops === undefined ? {} : { doryNumLoops }),
+      ...modelLoopPreferences(value),
       ...skillPreferences(value),
     },
     legacyDrafts: drafts,
@@ -180,14 +229,19 @@ export class LocalPreferencesStore {
     return this.value;
   }
 
-  doryNumLoops = (): DoryLoopCount => this.value.doryNumLoops ?? DEFAULT_DORY_LOOPS;
+  modelLoopCount = (modelId: string): number | undefined => {
+    const model = findLocalModelDefinition(modelId);
+    return model ? modelLoopCount(model, this.value.modelLoops?.[modelId]) : undefined;
+  };
 
-  setDoryNumLoops(count: DoryLoopCount): Promise<void> {
-    if (!isDoryLoopCount(count)) {
-      return Promise.reject(new Error(DORY_LOOP_ERROR));
+  async setModelLoopCount(modelId: string, count: number): Promise<void> {
+    const model = localModelDefinition(modelId);
+    const selected = modelLoopCount(model, count);
+    if (selected === undefined) {
+      throw new Error('This model does not support configurable loops.');
     }
-    this.update({ doryNumLoops: count });
-    return this.save();
+    this.update({ modelLoops: { ...this.value.modelLoops, [modelId]: selected } });
+    await this.save();
   }
 
   pendingLegacyDrafts(): Readonly<Record<string, string>> {
@@ -240,8 +294,8 @@ export class LocalPreferencesStore {
   }
 
   update(patch: Partial<LocalPreferences>): void {
-    if (patch.doryNumLoops !== undefined && !isDoryLoopCount(patch.doryNumLoops)) {
-      throw new Error(DORY_LOOP_ERROR);
+    if (patch.modelLoops !== undefined) {
+      modelLoopPreferences({ modelLoops: patch.modelLoops });
     }
     this.value = { ...this.value, ...patch };
     this.dirty = true;

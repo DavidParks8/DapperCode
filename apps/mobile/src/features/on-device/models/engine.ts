@@ -7,8 +7,8 @@ import type {
   TokenData,
   ToolCall,
 } from 'llama.rn';
-import { DEFAULT_DORY_LOOPS, DORY_LOOP_ERROR, DORY_MODEL_FAMILY, isDoryLoopCount } from './catalog';
-import type { DeviceMemory, DoryLoopCount, LocalModelDefinition, LocalModelFile } from './types';
+import { modelLoopOverrides } from './catalog';
+import type { DeviceMemory, LocalModelDefinition, LocalModelFile } from './types';
 
 export interface LocalModelMessage extends RNLlamaOAICompatibleMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -52,7 +52,7 @@ export interface LocalModelLoadOptions {
   contextTokens: number;
   memory: DeviceMemory;
   backend: LocalInferenceBackend;
-  doryNumLoops?: DoryLoopCount;
+  loopCount?: number;
 }
 
 export type LocalContextLoader = (
@@ -73,11 +73,9 @@ export const INFERENCE_MICRO_BATCH_TOKENS = 256;
 export function nativeContextParams(
   model: LocalModelDefinition,
   file: LocalModelFile,
-  { contextTokens, memory, backend, doryNumLoops = DEFAULT_DORY_LOOPS }: LocalModelLoadOptions,
+  { contextTokens, memory, backend, loopCount }: LocalModelLoadOptions,
 ): ContextParams {
-  if (model.family === DORY_MODEL_FAMILY && !isDoryLoopCount(doryNumLoops)) {
-    throw new Error(DORY_LOOP_ERROR);
-  }
+  const overrides = modelLoopOverrides(model, loopCount);
   return {
     model: modelFileSystemPath(file.uri),
     n_ctx: contextTokens,
@@ -98,14 +96,7 @@ export function nativeContextParams(
     ctx_shift: false,
     // Pure-attention models reuse the shared KV prefix natively; hybrid/SWA models need snapshots.
     state_cache_budget_mb: Math.floor(model.stateCacheBytes / (1024 * 1024)),
-    ...(model.family === DORY_MODEL_FAMILY
-      ? {
-          model_kv_overrides: [
-            `dory2.num_loops=int:${doryNumLoops}`,
-            'dory2.recurrent_kv_cache_mode=str:last_loop',
-          ],
-        }
-      : {}),
+    ...(overrides ? { model_kv_overrides: overrides } : {}),
   };
 }
 

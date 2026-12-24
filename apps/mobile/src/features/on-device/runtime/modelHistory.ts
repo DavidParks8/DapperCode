@@ -1,4 +1,4 @@
-import { DORY_MODEL_FAMILY, findLocalModelDefinition } from '../models/catalog';
+import { modelToolResponseBoundary } from '../models/catalog';
 import type { LocalModelMessage } from '../models/engine';
 import type { LocalMessage, LocalThread } from './types';
 
@@ -57,11 +57,7 @@ export function localModelHistory(
     ...(message.tool ? { name: message.tool.name, tool_call_id: message.tool.callId } : {}),
   }));
   // These templates already emit the generation boundary; a dummy reply becomes a completed empty turn.
-  const family = findLocalModelDefinition(modelId)?.family;
-  return projected.at(-1)?.role === 'tool' &&
-    family !== 'LFM3' &&
-    family !== 'Nanbeige4.3' &&
-    family !== DORY_MODEL_FAMILY
+  return projected.at(-1)?.role === 'tool' && !modelToolResponseBoundary(modelId)
     ? [...projected, { role: 'assistant', content: '' }]
     : projected;
 }

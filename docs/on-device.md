@@ -573,7 +573,8 @@ RAM-class floor; fresh headroom may grow to the native 262,144-token ceiling. Do
 and NVIDIA's 1.0 temperature / 0.95 top-p sampling; child and summary rounds keep reasoning off.
 Its chat template also supplies the assistant boundary after a tool response. Native loop/KV
 metadata and the Metal shader are checked; full-weight iPhone inference and performance are not
-yet certified.
+yet certified. Loop choices, defaults, and native override keys come from catalog metadata; saved
+choices are keyed by model ID, so future configurable models reuse the same runtime and Settings UI.
 
 Nanbeige4.3 uses Nanbeige's official **3B** text GGUFs (`Nanbeige/Nanbeige4.3-3B-GGUF`) in
 **Q4_K_M** (2,793,675,360 bytes, SHA-256

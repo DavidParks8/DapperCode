@@ -5,7 +5,6 @@ import { LOCAL_MODEL_CATALOG } from '../models/catalog';
 import { ModelDownloadController, type ModelDownloadSnapshot } from '../models/downloads';
 import { loadNativeModelContext } from '../models/engine';
 import { LocalModelSession } from '../models/session';
-import type { DoryLoopCount } from '../models/types';
 import type { OnDeviceNativeServices } from '../native/services.types';
 import type { LocalWorkspace } from '../workspaces/types';
 import { LocalAgentLoop } from './agentLoop';
@@ -140,7 +139,7 @@ export class OnDeviceRuntime {
         this.emitter.coalesce('models');
         this.runActivity.changed(true);
       },
-      () => this.doryNumLoops(),
+      (modelId) => this.modelLoopCount(modelId),
     );
     this.downloads = new ModelDownloadController(LOCAL_MODEL_CATALOG, native, () =>
       this.emitter.coalesce('downloads'),
@@ -189,8 +188,9 @@ export class OnDeviceRuntime {
   preferences(): LocalPreferences {
     return this.settings.get();
   }
-  doryNumLoops = (): DoryLoopCount => this.settings.doryNumLoops();
-  setDoryNumLoops = (count: DoryLoopCount): Promise<void> => this.settings.setDoryNumLoops(count);
+  modelLoopCount = (modelId: string): number | undefined => this.settings.modelLoopCount(modelId);
+  setModelLoopCount = (modelId: string, count: number): Promise<void> =>
+    this.settings.setModelLoopCount(modelId, count);
   workspaces = (): readonly LocalWorkspace[] => this.workspaceValues;
   network = (): OnDeviceReachability => this.networkMonitor.current();
   authConfigured = (): boolean => this.gitAccount.configured();

@@ -2,11 +2,7 @@ import { useAtom } from 'jotai';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useMemo } from 'react';
 
-import {
-  DORY_MODEL_FAMILY,
-  LOCAL_MODEL_CATALOG,
-  LOCAL_MODEL_FAMILIES,
-} from '../../on-device/models/catalog';
+import { LOCAL_MODEL_CATALOG, LOCAL_MODEL_FAMILIES } from '../../on-device/models/catalog';
 import { modelMemoryAdmission } from '../../on-device/models/memory';
 import { SettingsGroup, SettingsRow, SettingsToggleRow } from '../SettingsList';
 import {
@@ -16,7 +12,7 @@ import {
   useModelAnnouncements,
 } from './hooks';
 import { LocalModelRow } from './LocalModelRow';
-import { DoryLoopSettings } from './DoryLoopSettings';
+import { ModelLoopSettings } from './ModelLoopSettings';
 import { SettingsSearchField } from './localSettingsUi';
 import { familySizes, filterModels, sortQuants } from './modelPresentation';
 import { SettingsSubpage } from './SettingsSubpage';
@@ -82,7 +78,11 @@ export function LocalModelFamilyScreen() {
           onChange={(showLarger) => setFilters((current) => ({ ...current, showLarger }))}
         />
       </SettingsGroup>
-      {family.name === DORY_MODEL_FAMILY ? <DoryLoopSettings /> : null}
+      {familyModels
+        .filter((model) => model.loops)
+        .map((model) => (
+          <ModelLoopSettings key={model.id} model={model} />
+        ))}
       {familySizes(models).map((size) => (
         <SettingsGroup key={size} title={size}>
           {sortQuants(models.filter((model) => model.parameters === size)).map((model) => (

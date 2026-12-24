@@ -167,6 +167,8 @@ The original Qwen3 entries and ABI-6 representatives of Bonsai 2, Qwen3.5,
 and Gemma 4 have passed the simulator gate, and LFM3 1.7B Q4_K_M passes it on ABI 11 (131,072-token
 context). Qwen3.5 2B Q4_K_M passes the gate on ABI 13. Prism-only Bonsai packings are explicitly unavailable.
 Dory 2.0 4B Q4_K_M is available from ABI 14, with a saved 1–4 loop setting (default 2).
+Loop choices and native override keys are catalog metadata; the runtime and Settings use model IDs
+so another configurable architecture can reuse the same support.
 This is not proof
 of physical-iPhone Metal performance or measured phone RAM compatibility.
 

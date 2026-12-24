@@ -586,33 +586,33 @@ test('Dory loops persist, do not replace an active context, and reload before th
   const h = harness();
   const dory = 'dory20-4b-q4-k-m';
   await h.runtime.initialize();
-  expect(h.runtime.doryNumLoops()).toBe(2);
+  expect(h.runtime.modelLoopCount(dory)).toBe(2);
   await h.runtime.selectWorkspace('workspace-one');
   await h.runtime.selectModel(dory);
   const thread = await h.runtime.createThread();
   expect(loadNativeModelContext).toHaveBeenCalledTimes(1);
-  expect(jest.mocked(loadNativeModelContext).mock.calls[0]?.[2].doryNumLoops).toBe(2);
+  expect(jest.mocked(loadNativeModelContext).mock.calls[0]?.[2].loopCount).toBe(2);
 
   const active = deferred<LocalModelReply>();
   h.context.completion.mockImplementationOnce(() => active.promise);
   const first = h.runtime.sendMessage(thread.id, 'First', 'first', jest.fn());
   await settle(() => h.context.completion.mock.calls.length === 1);
-  await h.runtime.setDoryNumLoops(4);
-  expect(h.runtime.doryNumLoops()).toBe(4);
+  await h.runtime.setModelLoopCount(dory, 4);
+  expect(h.runtime.modelLoopCount(dory)).toBe(4);
   expect(loadNativeModelContext).toHaveBeenCalledTimes(1);
   active.resolve(reply);
   await first;
 
   await h.runtime.sendMessage(thread.id, 'Second', 'second', jest.fn());
   expect(loadNativeModelContext).toHaveBeenCalledTimes(2);
-  expect(jest.mocked(loadNativeModelContext).mock.calls[1]?.[2].doryNumLoops).toBe(4);
+  expect(jest.mocked(loadNativeModelContext).mock.calls[1]?.[2].loopCount).toBe(4);
   expect(h.context.release).toHaveBeenCalledTimes(1);
-  await expect(h.runtime.setDoryNumLoops(5 as 4)).rejects.toThrow('between 1 and 4');
-  expect(h.runtime.doryNumLoops()).toBe(4);
+  await expect(h.runtime.setModelLoopCount(dory, 5)).rejects.toThrow('between 1 and 4');
+  expect(h.runtime.modelLoopCount(dory)).toBe(4);
 
   const restored = harness(h.documents);
   await restored.runtime.initialize();
-  expect(restored.runtime.doryNumLoops()).toBe(4);
+  expect(restored.runtime.modelLoopCount(dory)).toBe(4);
   await restored.runtime.dispose();
   await h.runtime.dispose();
 });

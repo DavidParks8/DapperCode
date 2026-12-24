@@ -1,11 +1,6 @@
 import type { CompletionParams, TokenData } from 'llama.rn';
 import type { OnDeviceNativeServices } from '../native/services.types';
-import {
-  DEFAULT_DORY_LOOPS,
-  DORY_MODEL_FAMILY,
-  localModelDefinition,
-  requireLocalModelRuntime,
-} from './catalog';
+import { localModelDefinition, modelLoopCount, requireLocalModelRuntime } from './catalog';
 import { generationTokenBudget, LocalContextFull } from './contextWindow';
 import type { LocalContextLoader, LocalModelMessage, LocalModelReply } from './engine';
 import {
@@ -13,8 +8,6 @@ import {
   checkActiveGeneration,
   completionParams,
   decodeFailed,
-  doryLoadOptions,
-  doryNeedsReload,
   EMPTY_MODEL_SESSION as EMPTY,
   formatGenerationPrompt,
   loadContextWithFallback,
@@ -22,6 +15,8 @@ import {
   localModelError,
   localModelPartial,
   LocalModelInterrupted,
+  modelLoopLoadOptions,
+  modelLoopNeedsReload,
   normalizePromptProgress,
   prepareGenerationPrompt,
   readyModelSession,
@@ -45,7 +40,7 @@ import {
   requireModelMemory,
   type ResidentModel,
 } from './memory';
-import type { DoryLoopCount, LocalModelDefinition } from './types';
+import type { LocalModelDefinition } from './types';
 import type { LocalSummaryCheckpoint } from './summary';
 
 export { LocalContextFull, LocalModelInterrupted };
@@ -66,7 +61,7 @@ export class LocalModelSession {
   private current: LoadedModel | null = null;
   private loading: Promise<void> | null = null;
   private loadingModelId: string | null = null;
-  private loadingDoryNumLoops: DoryLoopCount | undefined;
+  private loadingLoopCount: number | undefined;
   private loadingEpoch = 0;
   private loadEpoch = 0;
   private generation: Generation | null = null;
@@ -84,7 +79,7 @@ export class LocalModelSession {
     >,
     private readonly loadContext: LocalContextLoader,
     private readonly changed: (value: LocalModelSessionSnapshot) => void,
-    private readonly doryNumLoops: () => DoryLoopCount = () => DEFAULT_DORY_LOOPS,
+    private readonly preferredLoopCount: (modelId: string) => number | undefined = () => undefined,
   ) {}
 
   snapshot(): LocalModelSessionSnapshot {
@@ -98,9 +93,9 @@ export class LocalModelSession {
       : null;
   }
 
-  /** A changed Dory setting only replaces an idle resident context; active turns keep theirs. */
+  /** A changed model setting only replaces an idle resident context; active turns keep theirs. */
   needsReload(id: string): boolean {
-    return doryNeedsReload(this.current, id, this.doryNumLoops());
+    return modelLoopNeedsReload(this.current, id, this.preferredLoopCount);
   }
 
   /**
@@ -126,12 +121,12 @@ export class LocalModelSession {
       );
     }
     const model = localModelDefinition(id);
-    const doryNumLoops = model.family === DORY_MODEL_FAMILY ? this.doryNumLoops() : undefined;
+    const loopCount = model.loops ? modelLoopCount(model, this.preferredLoopCount(id)) : undefined;
     if (
       this.loading &&
       this.loadingEpoch === this.loadEpoch &&
       this.loadingModelId === id &&
-      this.loadingDoryNumLoops === doryNumLoops
+      this.loadingLoopCount === loopCount
     ) {
       return this.loading;
     }
@@ -141,17 +136,17 @@ export class LocalModelSession {
     const epoch = ++this.loadEpoch;
     this.loadingEpoch = epoch;
     this.loadingModelId = id;
-    this.loadingDoryNumLoops = doryNumLoops;
+    this.loadingLoopCount = loopCount;
     const promise = (async () => {
       if (previous) {
         await Promise.allSettled([previous]);
       }
-      await this.performLoad(model, epoch, doryNumLoops);
+      await this.performLoad(model, epoch, loopCount);
     })().finally(() => {
       if (this.loading === promise) {
         this.loading = null;
         this.loadingModelId = null;
-        this.loadingDoryNumLoops = undefined;
+        this.loadingLoopCount = undefined;
       }
     });
     this.loading = promise;
@@ -265,7 +260,7 @@ export class LocalModelSession {
   private async performLoad(
     model: LocalModelDefinition,
     epoch: number,
-    doryNumLoops?: DoryLoopCount,
+    loopCount?: number,
   ): Promise<void> {
     let loaded: LoadedModel | null = null;
     try {
@@ -303,13 +298,13 @@ export class LocalModelSession {
           contextTokens: modelContextTokens(model, memory),
           memory,
           backend,
-          ...doryLoadOptions(doryNumLoops),
+          ...modelLoopLoadOptions(loopCount),
         },
         () => this.checkLoad(epoch),
         (progress) => !this.cancelled(epoch) && this.publish({ progress }),
       );
       loaded = { definition: model, file, context, contextTokens, backend, failed: false };
-      loaded.doryNumLoops = doryNumLoops;
+      loaded.loopCount = loopCount;
       this.current = loaded;
       this.checkLoad(epoch);
       if (!context.isJinjaSupported()) {
@@ -529,7 +524,7 @@ export class LocalModelSession {
           contextTokens: previous.contextTokens,
           memory,
           backend,
-          ...doryLoadOptions(previous.doryNumLoops),
+          ...modelLoopLoadOptions(previous.loopCount),
         },
         () => undefined,
       );

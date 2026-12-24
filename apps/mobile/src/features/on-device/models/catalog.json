@@ -385,7 +385,18 @@
     "stateCacheBytes": 134217728,
     "minimumDeviceBytes": 8589934592,
     "recommended": false,
-    "thinking": true
+    "thinking": true,
+    "loops": {
+      "key": "dory2.num_loops",
+      "choices": [1, 2, 3, 4],
+      "default": 2,
+      "kvOverrides": ["dory2.recurrent_kv_cache_mode=str:last_loop"],
+      "legacyPreferenceKey": "doryNumLoops"
+    },
+    "sampling": {
+      "temperature": 1,
+      "topP": 0.95
+    }
   },
   {
     "id": "gemma-4-e2b-q4-0",

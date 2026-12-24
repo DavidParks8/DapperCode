@@ -1,10 +1,10 @@
 import {
-  DEFAULT_DORY_LOOPS,
-  DORY_LOOP_COUNTS,
-  isDoryLoopCount,
   LOCAL_MODEL_CATALOG,
   LOCAL_MODEL_FAMILIES,
   localModelDefinition,
+  modelLoopCount,
+  modelLoopOverrides,
+  modelToolResponseBoundary,
   requireLocalModelRuntime,
 } from './catalog';
 import { modelContextTokens, modelMemoryAdmission, modelMemoryBytes } from './memory';
@@ -24,6 +24,11 @@ test('modern families expose real pinned quant choices while existing model iden
     expect(model.sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(model.bytes).toBeGreaterThan(0);
     expect(model.minimumDeviceBytes).toBeGreaterThanOrEqual(modelMemoryBytes(model));
+    if (model.loops) {
+      expect(model.loops.key).toMatch(/^[a-z0-9_.]+$/);
+      expect(model.loops.choices.every(Number.isSafeInteger)).toBe(true);
+      expect(model.loops.choices).toContain(model.loops.default);
+    }
   }
   expect(localModelDefinition('qwen3-1.7b-q4-k-m').sha256).toBe(
     'd2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5',
@@ -209,6 +214,14 @@ test('Dory 2.0 4B is pinned, reasoning-enabled, and keeps a fixed KV budget acro
     stateCacheBytes: 128 * 1024 ** 2,
     minimumDeviceBytes: 8 * 1024 ** 3,
     thinking: true,
+    loops: {
+      key: 'dory2.num_loops',
+      choices: [1, 2, 3, 4],
+      default: 2,
+      kvOverrides: ['dory2.recurrent_kv_cache_mode=str:last_loop'],
+      legacyPreferenceKey: 'doryNumLoops',
+    },
+    sampling: { temperature: 1, topP: 0.95 },
   });
   expect(model.runtimeIssue).toBeUndefined();
   expect(() => requireLocalModelRuntime(model)).not.toThrow();
@@ -225,14 +238,43 @@ test('Dory 2.0 4B is pinned, reasoning-enabled, and keeps a fixed KV budget acro
   expect(modelMemoryAdmission(model, { ...memory, physicalBytes: 6 * 1024 ** 3 }).status).toBe(
     'unsupported',
   );
-  expect(DORY_LOOP_COUNTS).toEqual([1, 2, 3, 4]);
-  expect(DEFAULT_DORY_LOOPS).toBe(2);
-  for (const value of DORY_LOOP_COUNTS) {
-    expect(isDoryLoopCount(value)).toBe(true);
+  expect(model.loops?.choices).toEqual([1, 2, 3, 4]);
+  expect(modelLoopCount(model)).toBe(2);
+  for (const value of model.loops?.choices ?? []) {
+    expect(modelLoopCount(model, value)).toBe(value);
   }
   for (const value of [0, 5, 2.5, '2', null, undefined]) {
-    expect(isDoryLoopCount(value)).toBe(false);
+    if (value !== undefined) {
+      expect(() => modelLoopCount(model, value)).toThrow('whole number between 1 and 4');
+    }
   }
+});
+
+test('loop choices and native overrides are driven by each model’s metadata', () => {
+  const model = {
+    ...localModelDefinition('qwen3-1.7b-q4-k-m'),
+    family: 'Fixture',
+    loops: {
+      key: 'fixture.recurrence',
+      choices: [1, 3, 5],
+      default: 3,
+      kvOverrides: ['fixture.recurrence=int:99', 'fixture.cache=str:shared'],
+    },
+  };
+  expect(modelLoopCount(model)).toBe(3);
+  expect(modelLoopOverrides(model, 5)).toEqual([
+    'fixture.recurrence=int:5',
+    'fixture.cache=str:shared',
+  ]);
+  expect(() => modelLoopCount(model, 2)).toThrow('Fixture loops must be one of: 1, 3, 5');
+  expect(() => modelLoopCount({ ...model, loops: { ...model.loops, default: 2 } })).toThrow(
+    'Fixture loop metadata is invalid',
+  );
+  expect(modelLoopOverrides(localModelDefinition('qwen3-1.7b-q4-k-m'), 4)).toBeUndefined();
+  expect(modelToolResponseBoundary('dory20-4b-q4-k-m')).toBe(true);
+  expect(modelToolResponseBoundary('lfm3-1.7b-q4-k-m')).toBe(true);
+  expect(modelToolResponseBoundary('nanbeige43-3b-q4-k-m')).toBe(true);
+  expect(modelToolResponseBoundary('qwen3-1.7b-q4-k-m')).toBe(false);
 });
 
 test('catalog licenses retain publisher terms and family copy never refers to another page', () => {
