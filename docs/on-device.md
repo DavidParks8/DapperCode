@@ -23,7 +23,8 @@ continue to use desktop agents.
    free, every queued or running download, and, under **In use**, which model is loaded and which
    one new chats use (they can differ, for example after **Unload**).
    **Dory 2.0 loops** is available on this page and in the Dory family: choose 1–4 (default 2).
-   The next send reloads Dory when needed; an active run keeps its current setting.
+   The next send or retry reloads Dory when needed; an active run keeps its current setting.
+   Stop and iOS activity expiry cancel a pending reload without starting generation.
    Downloads are pinned by revision, byte count, and SHA-256; unverified weights cannot be loaded.
    See [Model downloads](#model-downloads).
 3. Open the chat's workspace picker and choose **Clone repository** with an HTTPS URL (the name is

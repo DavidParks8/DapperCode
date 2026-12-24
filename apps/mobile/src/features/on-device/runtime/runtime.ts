@@ -309,12 +309,10 @@ export class OnDeviceRuntime {
   private async admitTurn(id: string, action: string): Promise<void> {
     await this.residency.settled();
     this.requireModelSelectionSettled();
-    const modelId = this.threads.find(id)?.modelId;
-    await this.requireModelPresent(modelId);
+    await this.requireModelPresent(this.threads.find(id)?.modelId);
     if (this.workspaceOperation || this.suspension || this.disposal) {
       throw new Error(`Wait for on-device operations to settle before ${action}.`);
     }
-    await this.residency.reloadIfNeeded(modelId);
   }
 
   initialize(): Promise<void> {

@@ -29,7 +29,12 @@ interface HeldStep {
  */
 export class FakeLlama {
   /** Every load request, in order. */
-  readonly loads: { modelId: string; contextTokens: number; backend: LocalInferenceBackend }[] = [];
+  readonly loads: {
+    modelId: string;
+    contextTokens: number;
+    backend: LocalInferenceBackend;
+    loopCount?: number;
+  }[] = [];
   readonly executions: string[] = [];
   readonly tokenCallbacks: Array<(text: string) => void> = [];
   readonly resourceEvents: {
@@ -154,6 +159,7 @@ export class FakeLlama {
       modelId: model.id,
       contextTokens: options.contextTokens,
       backend: options.backend,
+      ...(options.loopCount === undefined ? {} : { loopCount: options.loopCount }),
     });
     try {
       progress(0);

@@ -29,17 +29,17 @@ async function until(predicate: () => boolean): Promise<void> {
   throw new Error('Timed out waiting for the controlled lifecycle boundary.');
 }
 
-async function harness(kind: NativeLocalRunActivityKind) {
+async function harness(kind: NativeLocalRunActivityKind, id = modelId) {
   const llama = new FakeLlama();
   const fake = createFakeOnDeviceNative(llama, {
-    downloaded: [modelId],
+    downloaded: [id],
     files: { 'ws-one:a.txt': 'alpha' },
     localRunActivity: kind,
   });
   jest.mocked(loadNativeModelContext).mockImplementation(llama.loader);
   const runtime = new OnDeviceRuntime(fake.native, { emitIntervalMs: 0, threadProgressDelayMs: 0 });
   await runtime.initialize();
-  const thread = await runtime.threads.create('ws-one', modelId);
+  const thread = await runtime.threads.create('ws-one', id);
   const residentAtEnd: number[] = [];
   const end = fake.native.endLocalRunActivity;
   jest.spyOn(fake.native, 'endLocalRunActivity').mockImplementation((id, success) => {
@@ -53,7 +53,7 @@ async function harness(kind: NativeLocalRunActivityKind) {
       run,
       model: runtime.models.snapshot(),
       thread: current,
-      modelId,
+      modelId: id,
     });
     return {
       isLoading: run.phase !== 'idle',
@@ -92,6 +92,89 @@ const settled = {
   showStopButton: false,
   submitDisabled: false,
 };
+
+test('Stop during a model-loop reload cancels preparation without starting or clearing the draft', async () => {
+  const dory = 'dory20-4b-q4-k-m';
+  const h = await harness('continued', dory);
+  await h.runtime.selectModel(dory);
+  await h.runtime.setModelLoopCount(dory, 4);
+  h.llama.holdLoads = true;
+  const accepted = jest.fn();
+  const sending = h.runtime.sendMessage(h.thread.id, 'Unsent', 'reload-stop', accepted);
+  await until(() => h.llama.loadPending);
+  expect(h.runtime.loop.snapshot()).toMatchObject({ phase: 'preparing', threadId: h.thread.id });
+  expect(h.controls()).toMatchObject({
+    isLoading: true,
+    isStopping: false,
+    showStopButton: true,
+    submitDisabled: true,
+    status: expect.stringContaining('Loading Dory 2.0 4B Q4_K_M'),
+  });
+  expect(h.activity()?.ended).toBeNull();
+
+  await h.runtime.stop();
+  await expect(sending).resolves.toMatchObject({ status: 'idle', messages: [], lastError: null });
+  expect(accepted).not.toHaveBeenCalled();
+  expect(h.llama.executions).toHaveLength(0);
+  expect(h.controls()).toMatchObject(settled);
+  expect(h.activity()?.ended).toBe(false);
+  h.llama.finishLoad();
+  await until(
+    () =>
+      h.llama.resourceEvents.filter((event) => event.type === 'ready').length === 2 &&
+      h.llama.resident.size === 0 &&
+      h.runtime.models.snapshot().phase === 'empty',
+  );
+  expect(h.controls()).toMatchObject({
+    ...settled,
+    status: 'Dory 2.0 4B Q4_K_M · loads when you send',
+    detail: null,
+  });
+  expect(h.llama.loads.map((load) => load.loopCount)).toEqual([2, 4]);
+  await h.runtime.dispose();
+});
+
+test('foreground activity expiry during a retry reload cancels preparation and preserves retry state', async () => {
+  const dory = 'dory20-4b-q4-k-m';
+  const h = await harness('continued', dory);
+  await h.runtime.selectModel(dory);
+  h.llama.reply({ fail: 'Decode failed' });
+  await expect(h.send('Initial')).rejects.toThrow('Decode failed');
+  await h.runtime.setModelLoopCount(dory, 4);
+  h.llama.holdLoads = true;
+  const retrying = h.runtime.retryTurn(h.thread.id);
+  await until(() => h.llama.loadPending);
+  expect(h.controls()).toMatchObject({
+    isLoading: true,
+    showStopButton: true,
+    submitDisabled: true,
+    status: expect.stringContaining('Loading Dory 2.0 4B Q4_K_M'),
+  });
+
+  h.fake.expireLocalRun();
+  await expect(retrying).rejects.toThrow(LOCAL_RUN_EXPIRED_MESSAGE);
+  expect(h.runtime.threads.get(h.thread.id)).toMatchObject({
+    status: 'failed',
+    lastError: LOCAL_RUN_EXPIRED_MESSAGE,
+  });
+  expect(h.llama.executions).toHaveLength(1);
+  expect(h.controls()).toMatchObject(settled);
+  expect(h.activity()?.ended).toBe(false);
+  h.llama.finishLoad();
+  await until(
+    () =>
+      h.llama.resourceEvents.filter((event) => event.type === 'ready').length === 2 &&
+      h.llama.resident.size === 0 &&
+      h.runtime.models.snapshot().phase === 'empty',
+  );
+  expect(h.controls()).toMatchObject({
+    ...settled,
+    status: 'Local turn failed',
+    detail: LOCAL_RUN_EXPIRED_MESSAGE,
+  });
+  expect(h.llama.loads.map((load) => load.loopCount)).toEqual([2, 4]);
+  await h.runtime.dispose();
+});
 
 test('a turn keeps generating after the phone locks, finishes on the CPU after iOS refuses the GPU, then releases the model before its activity', async () => {
   const h = await harness('continued');

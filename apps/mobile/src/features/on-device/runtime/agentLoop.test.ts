@@ -134,12 +134,13 @@ async function harness(
       contextTokens: 8192,
     })),
     load: jest.fn(async () => undefined),
+    needsReload: jest.fn(() => false),
     generate: jest.fn<
       ReturnType<LocalModelSession['generate']>,
       Parameters<LocalModelSession['generate']>
     >(async () => response('Finished.')),
     stop: jest.fn(async () => undefined),
-  } satisfies Pick<LocalModelSession, 'snapshot' | 'load' | 'generate' | 'stop'>;
+  } satisfies Pick<LocalModelSession, 'snapshot' | 'load' | 'generate' | 'stop' | 'needsReload'>;
   const execute = jest.fn<ReturnType<LocalToolExecutor>, Parameters<LocalToolExecutor>>(
     async () => ({ path: 'main.txt', content: 'actual contents' }),
   );
@@ -679,6 +680,19 @@ test('stop during a model load settles promptly without starting the turn or cle
   expect(h.loop.snapshot().phase).toBe('idle');
   expect(h.model.generate).not.toHaveBeenCalled();
   loading.resolve(undefined);
+});
+
+test('model configuration is checked and reloaded once per top-level turn, not each tool round', async () => {
+  const h = await harness();
+  h.model.needsReload.mockReturnValue(true);
+  h.model.generate.mockResolvedValueOnce(call('read_file', { path: 'a.txt' }));
+  await h.loop.send(h.thread.id, 'Read a.txt', 'first');
+  expect(h.model.needsReload).toHaveBeenCalledTimes(1);
+  expect(h.model.needsReload).toHaveBeenCalledWith(h.thread.modelId);
+  expect(h.model.load).toHaveBeenCalledTimes(1);
+  await h.loop.send(h.thread.id, 'Next turn', 'second');
+  expect(h.model.needsReload).toHaveBeenCalledTimes(2);
+  expect(h.model.load).toHaveBeenCalledTimes(2);
 });
 
 test('retry regenerates a failed answer without duplicating the user message', async () => {

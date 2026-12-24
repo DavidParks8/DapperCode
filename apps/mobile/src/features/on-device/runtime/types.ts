@@ -171,6 +171,8 @@ export interface LocalAgentRun {
   turnId: string;
   submissionId: string | null;
   started: boolean;
+  /** The top-level turn has checked model-specific configuration once before its first round. */
+  modelConfigurationChecked: boolean;
   generating: boolean;
   activeTools: number;
   stopped: boolean;
