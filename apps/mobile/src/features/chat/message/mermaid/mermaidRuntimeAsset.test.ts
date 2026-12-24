@@ -38,7 +38,7 @@ describe('generated Mermaid runtime asset', () => {
   });
 
   it('embeds the patched sanitizer rather than the prebuilt sanitizer copy', () => {
-    expect(runtime).toContain('version="3.4.18"');
+    expect(runtime).toContain('version="3.5.2"');
     expect(runtime).not.toContain('version="3.4.12"');
   });
 

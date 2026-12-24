@@ -135,7 +135,7 @@
       }
     },
     "transformIgnorePatterns": [
-      "node_modules/(?!(?:\\.pnpm/[^/]+/node_modules/)?(?:((jest-)?react-native|@react-native(-community)?)|expo(nent)?|expo-router|standard-navigation|@expo(nent)?/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|@exodus/bytes|bcp-47(?:-match)?|is-(?:alphabetical|alphanumerical|decimal)|parse5(?:-parser-stream)?|entities|jotai|yaml))"
+      "node_modules/(?!(?:\\.pnpm/[^/]+/node_modules/)?(?:((jest-)?react-native|@react-native(-community)?)|expo(nent)?|expo-router|standard-navigation|@expo(nent)?/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|@exodus/bytes|bcp-47(?:-match)?|is-(?:alphabetical|alphanumerical|decimal)|parse5(?:-parser-stream)?|entities|jotai|yaml|css-select|domutils|domhandler|dom-serializer|domelementtype|css-what|nth-check|boolbase))"
     ]
   }
 }
