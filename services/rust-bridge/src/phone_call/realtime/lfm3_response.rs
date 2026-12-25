@@ -3,7 +3,7 @@
 use super::{finish_done_event, Lfm3RealtimeSession};
 use crate::phone_call::audio::{RTP_FRAME_SAMPLES, VAD_MAX_UTTERANCE_SAMPLES};
 use crate::phone_call::normalize_echo_tokens;
-use crate::phone_call::realtime::farewell::is_thanks;
+use crate::phone_call::realtime::intent::is_thanks;
 use crate::phone_call::realtime::lfm3_audio::{
     decode_audio_delta, realtime_error, Lfm3OutputEncoder,
 };
@@ -21,6 +21,15 @@ use tokio_util::sync::CancellationToken;
 const REACTION_TIMEOUT: Duration = Duration::from_secs(6);
 const SPLIT_REPLY_WINDOW: Duration = Duration::from_secs(1);
 const MAX_SPLIT_REPLY_FRAMES: usize = 150; // Three seconds of PCMU.
+
+/// Reads the reply so far, and whether it is complete.
+pub(super) type ObserveText<'a> = &'a mut (dyn FnMut(&str, bool) + Send);
+
+fn show(observe: &mut Option<ObserveText<'_>>, text: &str, done: bool) {
+    if let Some(read) = observe {
+        read(text, done);
+    }
+}
 
 struct ReplyPlayback<'a> {
     emit: OnPcmuFrame<'a>,
@@ -121,12 +130,12 @@ impl Lfm3RealtimeSession {
         &mut self,
         cancel: &CancellationToken,
         on_pcmu_frame: OnPcmuFrame<'_>,
-        mut reaction: Option<(&RealtimeReaction, oneshot::Sender<String>)>,
+        mut observe: Option<ObserveText<'_>>,
     ) -> Result<RealtimeTurnOutput, VoiceError> {
         let mut spoken_text = String::new();
         let mut encoder = Lfm3OutputEncoder::new();
         let mut samples_buf = Vec::new();
-        let mut playback = ReplyPlayback::new(on_pcmu_frame, reaction.is_none());
+        let mut playback = ReplyPlayback::new(on_pcmu_frame, observe.is_none());
         loop {
             let event = match self.next_response_event(cancel, &mut playback).await {
                 Ok(ev) => ev,
@@ -154,15 +163,18 @@ impl Lfm3RealtimeSession {
                         continue;
                     }
                     playback.check_split_reply(&spoken_text);
-                    offer_reaction(&mut reaction, &spoken_text, false);
+                    show(&mut observe, &spoken_text, false);
                     encoder.push_pcm24k(&samples_buf, &mut |frame| playback.push(frame));
                 }
                 "response.done" if event["response"]["status"] != "failed" => {
+                    // With its tools available the model can answer in text alone. A reader
+                    // can still speak that, so don't judge it by the missing audio.
+                    let written = spoken_text.trim().to_string();
                     let output = playback
                         .finish(&self.voice, cancel, &event, spoken_text, &mut encoder)
                         .await;
                     if !output.cancelled {
-                        offer_reaction(&mut reaction, &output.spoken_text, true);
+                        show(&mut observe, &written, true);
                     }
                     return Ok(output);
                 }
@@ -172,6 +184,31 @@ impl Lfm3RealtimeSession {
                 _ => {}
             }
         }
+    }
+
+    /// Lets the model finish a reply in private while something else decides what to say.
+    pub(super) async fn buffered_draft(
+        &mut self,
+        observe: ObserveText<'_>,
+        cancel: &CancellationToken,
+        original: &mut Vec<[u8; RTP_FRAME_SAMPLES]>,
+    ) -> Result<RealtimeTurnOutput, VoiceError> {
+        let mut buffer = |frame| {
+            if original.len() < VAD_MAX_UTTERANCE_SAMPLES / RTP_FRAME_SAMPLES {
+                original.push(frame);
+            } else if !cancel.is_cancelled() {
+                eprintln!("Realtime draft exceeded the utterance limit; dropping it");
+                cancel.cancel();
+            }
+        };
+        let response = self.collect_response(cancel, &mut buffer, Some(observe));
+        tokio::pin!(response);
+        if let Ok(output) = tokio::time::timeout(REACTION_TIMEOUT, &mut response).await {
+            return output;
+        }
+        eprintln!("Realtime draft timed out");
+        cancel.cancel();
+        response.await
     }
 
     pub(super) async fn collect_reaction(
@@ -188,23 +225,13 @@ impl Lfm3RealtimeSession {
         let (offer, ready) = oneshot::channel();
         let mut original = Vec::new();
         let draft = async {
-            let mut buffer = |frame| {
-                if original.len() < VAD_MAX_UTTERANCE_SAMPLES / RTP_FRAME_SAMPLES {
-                    original.push(frame);
-                } else if !draft_cancel.is_cancelled() {
-                    eprintln!("Realtime reaction exceeded the utterance limit; dropping draft");
-                    draft_cancel.cancel();
-                }
-            };
-            let response =
-                self.collect_response(&draft_cancel, &mut buffer, Some((reaction, offer)));
-            tokio::pin!(response);
-            if let Ok(output) = tokio::time::timeout(REACTION_TIMEOUT, &mut response).await {
-                return output;
-            }
-            eprintln!("Realtime reaction draft timed out");
-            draft_cancel.cancel();
-            response.await
+            let mut offer = Some((reaction, offer));
+            self.buffered_draft(
+                &mut |text, done| offer_reaction(&mut offer, text, done),
+                &draft_cancel,
+                &mut original,
+            )
+            .await
         };
         let render = async {
             let line = ready.await.ok()?;
@@ -234,7 +261,7 @@ impl Lfm3RealtimeSession {
     }
 }
 
-fn echoes_request(words: &[String], reaction: &RealtimeReaction) -> bool {
+pub(super) fn echoes_request(words: &[String], reaction: &RealtimeReaction) -> bool {
     let request = normalize_echo_tokens(&reaction.recipient);
     let spoken = words.join(" ");
     words == request
@@ -287,9 +314,7 @@ fn matches_reaction(line: &str, previous: &[String], reaction: &RealtimeReaction
     match reaction.kind {
         // The last turn may have been an apology followed by the original question.
         ReactionKind::ResumeQuestion => line.ends_with('?') && !previous.ends_with(&words),
-        ReactionKind::Statement | ReactionKind::Redelivery => {
-            !line.ends_with('?') && words != previous
-        }
+        _ => !line.ends_with('?') && words != previous,
     }
 }
 
@@ -340,7 +365,7 @@ fn reply_to_echo<'a>(text: &str, reaction: &'a RealtimeReaction) -> Option<&'a s
         .then_some(reaction.previous.as_str())
 }
 
-fn is_sentence_end(line: &str, tail: &str, done: bool) -> bool {
+pub(super) fn is_sentence_end(line: &str, tail: &str, done: bool) -> bool {
     if tail.starts_with(|next: char| !next.is_whitespace()) {
         return false;
     }
@@ -353,7 +378,7 @@ fn is_sentence_end(line: &str, tail: &str, done: bool) -> bool {
     !partial_number && !ends_with_common_abbreviation(line)
 }
 
-async fn render_speech(
+pub(super) async fn render_speech(
     voice: &VoicePipelineClient,
     line: String,
     cancel: &CancellationToken,

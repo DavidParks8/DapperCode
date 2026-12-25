@@ -527,6 +527,14 @@ function findBaresipModulePath() {
   return null;
 }
 
+// Homebrew deletes the versioned modules folder on upgrade, but a saved config keeps its path.
+export function repairBaresipModulePath(configText, installedPath, exists = fs.existsSync) {
+  const saved = configText.match(/^module_path[ \t]+(.+?)[ \t]*$/m)?.[1];
+  if (!installedPath || (saved && exists(saved))) return configText;
+  const line = `module_path\t\t${installedPath}`;
+  return saved ? configText.replace(/^module_path[ \t]+.+$/m, line) : `${line}\n${configText}`;
+}
+
 function prepareIsolatedBaresipConfig(baresipDir, sipPort, sipPassword, answerDelay) {
   fs.mkdirSync(baresipDir, { recursive: true, mode: 0o700 });
   const userConfig = path.join(os.homedir(), '.baresip', 'config');
@@ -537,6 +545,7 @@ function prepareIsolatedBaresipConfig(baresipDir, sipPort, sipPassword, answerDe
     // Avoid port conflicts with any other running baresip instance.
     configText = configText.replace(/^(cons_listen|http_listen|ctrl_tcp_listen)\s+/gm, '#$1 ');
     configText = configText.replace(/^module\s+stdio\.so\s*$/gm, '#module\t\t\tstdio.so');
+    configText = repairBaresipModulePath(configText, findBaresipModulePath());
   } else {
     const modulePath = findBaresipModulePath();
     if (!modulePath) {

@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 
-use super::farewell::{is_social_closing, record_user_text, respond_after_closing};
-use super::recipient::{handle_recipient_text, respond_while_recognizing};
+use super::farewell::record_user_text;
+use super::intent::{recipient_intent, RecipientIntent};
+use super::recipient::handle_recipient_text;
 use super::state::{
     ActiveRealtimeTurn, AsrResult, AsrTask, PendingShortCheck, PrecheckKind, RealtimeLoopState,
     RealtimeTurnRequest, RecipientInput, ToolOutputSubmission,
 };
-use super::strategy::{RealtimeModelSession, RealtimeTurnOutput};
+use super::strategy::{ReactionKind, RealtimeModelSession, RealtimeTurnOutput};
 use super::tool_loop::submit_tool_outputs_batch;
 use crate::phone_call::audio::{
-    mulaw_frame_mean_abs, VadEvent, RTP_FRAME_SAMPLES, VAD_MAX_UTTERANCE_SAMPLES,
-    VAD_PREROLL_FRAMES,
+    VadEvent, RTP_FRAME_SAMPLES, VAD_MAX_UTTERANCE_SAMPLES, VAD_PREROLL_FRAMES,
 };
 use crate::phone_call::room_attention::{AttentionDecision, UtteranceAcoustics};
 use crate::phone_call::sip::{InboundRtpAudioFrame, SipCallHandle, RTP_FRAME_INTERVAL};
@@ -21,19 +21,11 @@ use crate::phone_call::{
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 const SHORT_SPEECH_CHECK_SAMPLES: usize = 16_000; // 2.0 s of net speech @ 8 kHz
-const MAX_ECHO_PRECHECK_SAMPLES: usize = 40_000; // 5.0 s: longer clips are unambiguously human speech
 const MAX_DEFERRED_AUDIO_SAMPLES: usize = VAD_MAX_UTTERANCE_SAMPLES;
 const RECOGNITION_TIMEOUT: Duration = Duration::from_secs(6);
-
-#[must_use]
-pub fn should_precheck_utterance(net_speech_samples: usize, near_assistant: bool) -> bool {
-    net_speech_samples < SHORT_SPEECH_CHECK_SAMPLES
-        || (near_assistant && net_speech_samples < MAX_ECHO_PRECHECK_SAMPLES)
-}
 
 pub(super) fn cancel_active_turn(state: &mut RealtimeLoopState, sip_handle: &SipCallHandle) {
     if let Some(turn) = &state.active_turn {
@@ -55,14 +47,13 @@ pub(super) async fn process_inbound_frame(
     frame: InboundRtpAudioFrame,
 ) -> Option<(Vec<i16>, bool)> {
     let now = Instant::now();
-    let outbound_mean = mulaw_frame_mean_abs(&frame.outbound_pcmu);
     if frame.outbound_playing {
         state.audio.echo_tracker.note_outbound_audio(now);
     }
     let event = state.audio.vad.process_mulaw_frame(
         &frame.inbound_pcmu,
+        &frame.outbound_pcmu,
         frame.outbound_playing,
-        outbound_mean,
     );
     if state.audio.vad.last_frame_voiced() {
         state.audio.discard_preview();
@@ -103,7 +94,6 @@ pub(super) async fn process_inbound_frame(
 
 pub(super) fn handle_completed_utterance(
     ctx: &ConnectedCallContext,
-    sip_handle: &SipCallHandle,
     state: &mut RealtimeLoopState,
     samples_8k: Vec<i16>,
     near_assistant: bool,
@@ -148,46 +138,7 @@ pub(super) fn handle_completed_utterance(
         kind,
         handle,
     };
-    dispatch_recognition(ctx, sip_handle, state, check, net_speech_samples);
-}
-
-fn dispatch_recognition(
-    ctx: &ConnectedCallContext,
-    sip_handle: &SipCallHandle,
-    state: &mut RealtimeLoopState,
-    check: PendingShortCheck,
-    net_speech_samples: usize,
-) {
-    let needs_transcript = matches!(check.kind, PrecheckKind::Continuation)
-        || state.pending_end.is_some()
-        || is_social_closing(&state.audio.echo_tracker.recent_text);
-    if check.handle.is_finished()
-        || needs_transcript
-        || should_precheck_utterance(net_speech_samples, check.near_assistant_audio)
-        || state
-            .dialog
-            .attention
-            .should_precheck_for_side_talk(&check.acoustics, check.captured_at)
-    {
-        state.audio.start_precheck(check);
-        return;
-    }
-    state
-        .dialog
-        .attention
-        .note_directed_user_turn(&check.acoustics, check.captured_at);
-    let (approve, ready) = oneshot::channel();
-    // Keep the conversational context with this recognition, never as authority for a tool.
-    let previous_request = state.previous_request().map(str::to_owned);
-    enqueue_recipient_turn(
-        ctx,
-        sip_handle,
-        state,
-        RecipientInput::UnconfirmedAudio(check.samples_8k.clone(), ready),
-    );
-    state
-        .audio
-        .start_background_asr(check, previous_request, approve);
+    state.audio.start_precheck(check);
 }
 
 fn spawn_recognition(
@@ -236,23 +187,17 @@ pub(super) async fn handle_short_check_result(
         }
         return;
     };
-    if is_ignored_precheck_utterance(state, &text, &check) {
+    // We never ask to hang up, so that can't be our own voice coming back.
+    if recipient_intent(&text) != RecipientIntent::HangUp
+        && is_ignored_precheck_utterance(state, &text, &check)
+    {
         return;
     }
     if !current {
         record_user_text(ctx, state, &text).await;
         return;
     }
-    handle_recipient_text(
-        ctx,
-        sip_handle,
-        state,
-        text,
-        check.samples_8k,
-        Some(check.kind),
-        None,
-    )
-    .await;
+    handle_recipient_text(ctx, sip_handle, state, text, check.samples_8k).await;
 }
 
 fn is_ignored_precheck_utterance(
@@ -353,9 +298,9 @@ fn spawn_realtime_turn(
     let is_reaction = matches!(
         request,
         RealtimeTurnRequest::Recipient {
-            input: RecipientInput::Reaction(..),
+            input: RecipientInput::Reaction(ref reaction),
             ..
-        },
+        } if reaction.kind != ReactionKind::Lookup,
     );
     let rtp = sip_handle.clone();
     let handle = tokio::spawn(execute_realtime_turn(session, request, rtp, cancel.clone()));
@@ -437,17 +382,11 @@ async fn run_recipient_request(
     }
     match input {
         RecipientInput::Audio(pcm_8k) => session.run_audio_turn(&pcm_8k, cancel, emit_frame).await,
-        RecipientInput::UnconfirmedAudio(pcm, ready) => {
-            respond_while_recognizing(session, &pcm, ready, cancel, emit_frame).await
-        }
         RecipientInput::Text(text) => session.run_text_turn(&text, true, cancel, emit_frame).await,
         RecipientInput::Reaction(reaction) => {
             session
                 .run_reaction_turn(&reaction, cancel, emit_frame)
                 .await
-        }
-        RecipientInput::AfterClosing(text) => {
-            respond_after_closing(session, &text, cancel, emit_frame).await
         }
     }
 }

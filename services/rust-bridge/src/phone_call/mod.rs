@@ -12,6 +12,7 @@ pub(crate) mod realtime;
 pub(crate) mod sip;
 pub(crate) mod voice;
 
+mod echo_cancel;
 mod room_attention;
 
 use crate::bridge_protocol::{
@@ -24,9 +25,8 @@ use crate::config::{validate_e164_phone_number, PhoneCallRuntimeConfig};
 use crate::interaction_validation::{now_iso, validate_bridge_ui_surface};
 use crate::phone_call::audio::{
     build_rfc4733_digit_packets, encode_mulaw_frame_with_headroom, encode_wav_8k_mono,
-    mulaw_frame_mean_abs, parse_dtmf_digit, synthesize_inband_dtmf_mulaw, Downsampler24kTo8k,
-    TelephonyVad, VadEvent, RFC4733_DEFAULT_HOLD_PACKETS, RTP_FRAME_SAMPLES,
-    VAD_MAX_UTTERANCE_SAMPLES,
+    parse_dtmf_digit, synthesize_inband_dtmf_mulaw, Downsampler24kTo8k, TelephonyVad, VadEvent,
+    RFC4733_DEFAULT_HOLD_PACKETS, RTP_FRAME_SAMPLES, VAD_MAX_UTTERANCE_SAMPLES,
 };
 use crate::phone_call::sip::{
     SipCallEvent, SipCallHandle, SipCallSession, SipCallState, SipDialConfig, SipError,
@@ -2531,11 +2531,10 @@ async fn run_connected_call(mut ctx: ConnectedCallContext) {
                 if frame.outbound_playing && active_turn.is_some() {
                     echo_tracker.note_outbound_audio(now);
                 }
-                let outbound_mean = mulaw_frame_mean_abs(&frame.outbound_pcmu);
                 let event = vad.process_mulaw_frame(
                     &frame.inbound_pcmu,
+                    &frame.outbound_pcmu,
                     frame.outbound_playing,
-                    outbound_mean,
                 );
                 if vad.last_frame_voiced() {
                     let speech_started = speech_quiet_deadline.is_none();

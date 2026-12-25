@@ -58,7 +58,6 @@ fn temporal_reference_and_volume_distinguish_quiet_reply_from_distant_idle_chatt
     // Same quiet voice 20 seconds later during an idle lull -> distant room chatter -> IGNORED.
     let idle_t = t0 + Duration::from_secs(35);
     assert!(tracker.should_drop_before_asr(&far_quiet, idle_t));
-    assert!(tracker.should_precheck_for_side_talk(&quiet_speech, idle_t));
     assert_eq!(
         tracker.classify_transcribed_utterance("Honey practices?", &quiet_speech, idle_t),
         AttentionDecision::SideConversation,
@@ -164,7 +163,6 @@ fn empty_and_untrained_speech_use_safe_attention_defaults() {
     assert_eq!(tracker.calibrated_turns, 0);
 
     assert!(!tracker.should_drop_before_asr(&empty, now + Duration::from_secs(30)));
-    assert!(!tracker.should_precheck_for_side_talk(&empty, now));
     assert_eq!(
         tracker.classify_transcribed_utterance(" \n ", &empty, now),
         AttentionDecision::SideConversation,
@@ -187,7 +185,6 @@ fn weak_second_turn_completes_calibration_and_transient_peaks_prevent_drops() {
     tracker.note_assistant_turn_finished("How can I help?", t0 + Duration::from_secs(1));
     let idle_before_second_turn = t0 + Duration::from_secs(20);
     assert!(!tracker.should_drop_before_asr(&quiet, idle_before_second_turn));
-    assert!(!tracker.should_precheck_for_side_talk(&quiet, idle_before_second_turn));
 
     tracker.note_directed_user_turn(&quiet, t0 + Duration::from_secs(21));
     tracker.note_assistant_turn_finished("Thanks for telling me.", t0 + Duration::from_secs(22));
@@ -203,7 +200,6 @@ fn weak_second_turn_completes_calibration_and_transient_peaks_prevent_drops() {
         },
         idle,
     ));
-    assert!(!tracker.should_precheck_for_side_talk(&primary, idle));
 }
 
 #[test]
@@ -211,12 +207,10 @@ fn recent_activity_and_caller_aliases_gate_side_talk_classification() {
     let mut tracker = RoomAttentionTracker::new("Sam");
     let t0 = Instant::now();
     let primary = UtteranceAcoustics::from_pcm_8k(&synthetic_pcm(1_400, 20));
-    let quiet = UtteranceAcoustics::from_pcm_8k(&synthetic_pcm(400, 20));
     tracker.note_assistant_turn_finished("Ready?", t0);
     tracker.note_directed_user_turn(&primary, t0);
     tracker.note_directed_user_turn(&primary, t0 + Duration::from_secs(1));
 
-    assert!(!tracker.should_precheck_for_side_talk(&quiet, t0 + Duration::from_secs(2)));
     assert_eq!(
         tracker.classify_transcribed_utterance(
             "Mommy, look at this.",
@@ -225,7 +219,6 @@ fn recent_activity_and_caller_aliases_gate_side_talk_classification() {
         ),
         AttentionDecision::SideConversation,
     );
-    assert!(tracker.should_precheck_for_side_talk(&primary, t0 + Duration::from_secs(4)));
     assert!(!tracker.should_drop_before_asr(&primary, t0 + Duration::from_secs(4)));
 
     assert!(tracker.is_other_person_address("Sam, take a look."));

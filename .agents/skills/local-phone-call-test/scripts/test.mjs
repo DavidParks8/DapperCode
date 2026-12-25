@@ -22,6 +22,7 @@ import {
   ensureLlamaRealtimeServer,
   parseArgs,
   planLlamaRealtimeManagement,
+  repairBaresipModulePath,
   resolveVoiceConfig,
 } from './run-call.mjs';
 import {
@@ -729,4 +730,24 @@ test('createDriverLoop starts exactly one phone call and ignores follow-up sessi
     await new Promise((r) => server.close(r));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('repairBaresipModulePath follows a Homebrew upgrade but keeps a working custom folder', () => {
+  const saved =
+    'sip_listen\t127.0.0.1:5060\nmodule_path\t\t/cellar/baresip/4.13.0/modules\nmodule g711.so\n';
+  const current = '/cellar/baresip/4.14.0/modules';
+  const upgraded = (folder) => folder === current;
+  assert.equal(
+    repairBaresipModulePath(saved, current, upgraded),
+    saved.replace('4.13.0', '4.14.0'),
+  );
+  assert.equal(
+    repairBaresipModulePath(saved, current, () => true),
+    saved,
+  );
+  assert.equal(repairBaresipModulePath(saved, null, upgraded), saved);
+  assert.match(
+    repairBaresipModulePath('module g711.so\n', current, upgraded),
+    /^module_path\t\t\/cellar\/baresip\/4\.14\.0\/modules\nmodule g711\.so/,
+  );
 });

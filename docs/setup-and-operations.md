@@ -386,7 +386,10 @@ to the call history. Preparation time is separate from connected-call duration.
 The voice assistant waits through incomplete replies and ordinary pauses. The speech detector
 learns low room noise after silent startup packets so the greeting can play. During playback and
 for 700 ms after the last audible speech, it checks microphone input against the recent outgoing
-audio pattern. Trailing room tone doesn't extend that window and mask a quick "Thanks!"
+audio pattern. Once it finds the delay of a returning echo, the bridge subtracts the assistant's
+own voice from the incoming audio before detecting or recognizing speech. This lets someone talk
+over the assistant on a loud speakerphone, and keeps both voices from reaching the recognizer.
+The filter needs about a second of speech to learn the room, so the greeting is less protected. Trailing room tone doesn't extend that window and mask a quick "Thanks!"
 If there's no echo, the detector keeps counting speech that starts just before the window closes.
 It can also keep a possible first syllable for another 700 ms while waiting for more speech,
 without letting that syllable alone interrupt the assistant.
@@ -397,10 +400,18 @@ LFM3 converts 8 kHz phone audio to 16 kHz for both recognition and conversation.
 interpolation filter preserves the higher frequencies that help distinguish consonants.
 On realtime calls the assistant can start recognizing speech after 240 ms of quiet without
 taking the turn. If speech resumes, it discards the preview. The preview doesn't shorten
-the normal 800 ms pause or the six-second recognition budget after it. For longer utterances
-the assistant can also start generating a reply while recognition finishes. The bridge holds
-back playback and tool actions. If the recipient starts speaking again before the reply is
-released, the bridge cancels it rather than talking over them.
+the normal 800 ms pause or the six-second recognition budget after it. The assistant doesn't
+start a reply until recognition finishes. If the recipient speaks again first, their earlier
+remark stays in the transcript and the newer one gets the reply.
+
+Ordinary replies answer the recognized words, not the raw audio, which LFM3 often misunderstands.
+Each finished sentence is spoken while the next is still being written. In a conversation or chat
+(based on the call objective), the assistant doesn't ask questions two turns in a row. On a call
+with a specific purpose, the objective is included with each turn. If the model only asks a
+question back, it gets one more try to answer. Stock offers of help, unprompted goodbyes, internal
+instructions and requests to hang up are left unsaid. If asked whether it's human, the assistant
+always says it's an AI. Farewells, refusals and phone menus still go to the speech model with its
+own tools.
 
 The realtime assistant waits briefly for a continuation after an unfinished question such as
 "Can you tell me...". It recognizes the joined audio if more words arrive and answers from
@@ -419,8 +430,9 @@ without a search or a spoken "One sec." For suggestions and questions about what
 said, the assistant uses the recognized question directly instead of interpreting the audio
 again. When someone says they'll miss a person or time together, the assistant aims for a
 gentle response rather than repeating their words or jumping to advice. If they ask for
-ideas next, the suggestion can take distance into account. Explicit lookups and requests for
-current information can still use web search. Only after the first spoken reply does the bridge
+ideas next, the suggestion can take distance into account. Explicit lookups and questions about
+the outside world, such as "What's the weather in Seattle tonight?", can use web search.
+Questions about the conversation, such as "Who's Mary?" or "What year is the other one?", can't. Only after the first spoken reply does the bridge
 prepare phrases for searches, so their synthesis doesn't compete with the greeting. Searches can
 run without a phrase if none is ready yet.
 
@@ -440,13 +452,14 @@ offer of help. If the entire draft just echoes the thanks, LFM3 voices "You're w
 If the recipient declines to clarify, the assistant acknowledges that without
 restarting the conversation. After a closing, another acknowledgement doesn't prompt another farewell.
 A follow-up is answered from the recognized words, with repeated welcomes and farewells
-suppressed before playback even when the wording changes.
+suppressed before playback even when the wording changes. Once the assistant has said goodbye,
+a goodbye in return ("You too," "Have a merry Christmas!") ends the call without another reply.
 
 On realtime calls, the assistant can end the call only when the current recipient transcript
 indicates a farewell, an explicit request to stop the call, a refusal to continue the call, a
 wrong number, or an emergency. A model's proposed reason, a previous turn's transcript, or a
 question like "Why did you cut off?" is not enough. The assistant answers the question instead
-of reading back an explanation of a denied hang-up. A direct "End the call" stops playback
+of reading back an explanation of a denied hang-up. A direct request, such as "End the call" or "Yeah, you should hang up now," stops playback
 and starts the hang-up grace period without waiting for a model-generated goodbye, even if
 the recipient adds "Goodbye" as a separate sentence. "Stop talking" and "We don't need to
 hear more" silence the assistant without hanging up. A standalone "Can you still hear me?"

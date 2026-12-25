@@ -15,7 +15,6 @@ use crate::phone_call::{
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
 use tokio::task::{Id, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -44,10 +43,8 @@ pub(super) enum RealtimeTurnRequest {
 
 pub(super) enum RecipientInput {
     Audio(Vec<i16>),
-    UnconfirmedAudio(Vec<i16>, oneshot::Receiver<()>),
     Text(String),
     Reaction(RealtimeReaction),
-    AfterClosing(String),
 }
 
 impl RecipientInput {
@@ -147,16 +144,6 @@ impl RealtimeDialogState {
     }
 }
 
-pub(super) struct BackgroundAsr {
-    pub near_audio: bool,
-    pub samples: Vec<i16>,
-    pub result: AsrResult,
-    pub previous_request: Option<String>,
-    pub approve: oneshot::Sender<()>,
-}
-
-pub(super) type BackgroundAsrResult = Result<(Id, BackgroundAsr), tokio::task::JoinError>;
-
 pub(super) struct DeferredUtterance {
     pub samples_8k: Vec<i16>,
     pub text: String,
@@ -172,7 +159,8 @@ pub(super) struct RealtimeAudioState {
     pub speech_quiet_deadline: Option<tokio::time::Instant>,
     pub preview: Option<AsrTask>,
     pub short_check: Option<PendingShortCheck>,
-    pub bg_asr: JoinSet<BackgroundAsr>,
+    /// Earlier remarks that were still being recognized when the caller spoke again.
+    pub late_checks: JoinSet<AsrResult>,
     pub current_asr: Option<Id>,
 }
 
@@ -187,7 +175,7 @@ impl RealtimeAudioState {
             speech_quiet_deadline: None,
             preview: None,
             short_check: None,
-            bg_asr: JoinSet::new(),
+            late_checks: JoinSet::new(),
             current_asr: None,
         }
     }
@@ -203,7 +191,7 @@ impl RealtimeAudioState {
     pub(super) fn start_precheck(&mut self, check: PendingShortCheck) {
         self.current_asr = Some(check.handle.id());
         if let Some(old) = self.short_check.replace(check) {
-            old.handle.abort();
+            self.late_checks.spawn(old.handle);
         }
     }
 
@@ -211,24 +199,6 @@ impl RealtimeAudioState {
         if let Some(handle) = self.preview.take() {
             handle.abort();
         }
-    }
-
-    pub(super) fn start_background_asr(
-        &mut self,
-        check: PendingShortCheck,
-        previous_request: Option<String>,
-        approve: oneshot::Sender<()>,
-    ) {
-        let task = self.bg_asr.spawn(async move {
-            BackgroundAsr {
-                near_audio: check.near_assistant_audio,
-                samples: check.samples_8k,
-                result: check.handle.await,
-                previous_request,
-                approve,
-            }
-        });
-        self.current_asr = Some(task.id());
     }
 
     pub(super) fn finish_asr(&mut self, id: Id) -> bool {

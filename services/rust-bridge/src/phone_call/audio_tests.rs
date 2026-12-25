@@ -1,10 +1,10 @@
 use super::{
     build_rfc4733_digit_packets, decode_mulaw, decode_mulaw_frame, dtmf_frequencies_hz,
     encode_mulaw, encode_mulaw_frame_with_headroom, encode_mulaw_with_headroom, encode_wav_8k_mono,
-    mean_abs_pcm, mulaw_frame_mean_abs, parse_dtmf_digit, phase_step_for_hz, saturate_i32_to_i16,
-    sin_q15_from_phase, synthesize_inband_dtmf_mulaw, Downsampler24kTo8k, Rfc4733DtmfPacket,
-    TelephonyVad, VadEvent, DTMF_INTER_DIGIT_SILENCE_FRAMES, DTMF_TONE_FRAMES, FIR_24K_TO_8K_Q15,
-    MULAW_SILENCE, RFC4733_DEFAULT_HOLD_PACKETS, RFC4733_DEFAULT_VOLUME, RFC4733_END_FLAG,
+    mean_abs_pcm, parse_dtmf_digit, phase_step_for_hz, saturate_i32_to_i16, sin_q15_from_phase,
+    synthesize_inband_dtmf_mulaw, Downsampler24kTo8k, Rfc4733DtmfPacket, TelephonyVad, VadEvent,
+    DTMF_INTER_DIGIT_SILENCE_FRAMES, DTMF_TONE_FRAMES, FIR_24K_TO_8K_Q15, MULAW_SILENCE,
+    RFC4733_DEFAULT_HOLD_PACKETS, RFC4733_DEFAULT_VOLUME, RFC4733_END_FLAG,
     RFC4733_END_RETRANSMIT_COUNT, RTP_FRAME_SAMPLES, TELEPHONY_SAMPLE_RATE_HZ,
     VAD_BARGE_IN_ONSET_FRAMES, VAD_DEFAULT_HANGOVER_FRAMES, VAD_ECHO_MARGIN, VAD_ECHO_TAIL_FRAMES,
     VAD_INITIAL_NOISE_FLOOR, VAD_IVR_HANGOVER_FRAMES, VAD_MAX_UTTERANCE_SAMPLES,
@@ -14,6 +14,15 @@ use super::{
 const TTS_PCM_SAMPLE_RATE_HZ: u32 = 24_000;
 const RTP_FRAME_DURATION_MS: u32 = 20;
 const VAD_PREROLL_SAMPLES: usize = VAD_PREROLL_FRAMES * RTP_FRAME_SAMPLES;
+
+pub(in crate::phone_call) fn mulaw_frame_mean_abs(frame: &[u8; RTP_FRAME_SAMPLES]) -> u32 {
+    let mut sum: u32 = 0;
+    for &byte in frame {
+        sum += u32::from(decode_mulaw(byte).unsigned_abs());
+    }
+    let count = u32::try_from(RTP_FRAME_SAMPLES).unwrap_or(160);
+    sum / count
+}
 
 pub(in crate::phone_call) fn encode_mulaw_frame(
     input: &[i16; RTP_FRAME_SAMPLES],
@@ -485,7 +494,9 @@ fn vad_enforces_hard_max_utterance_cap_on_continuous_hold_music() {
 
     let mut emitted = None;
     for _ in 0..max_frames {
-        if let Some(ev) = vad.process_mulaw_frame(&music_mulaw, false, 0) {
+        if let Some(ev) =
+            vad.process_mulaw_frame(&music_mulaw, &[MULAW_SILENCE; RTP_FRAME_SAMPLES], false)
+        {
             emitted = Some(ev);
             break;
         }
@@ -1182,20 +1193,23 @@ fn end_to_end_24k_tts_to_mulaw_rtp_to_vad_wav_roundtrip() {
     let mut vad = TelephonyVad::new();
     let silence_mulaw = [MULAW_SILENCE; RTP_FRAME_SAMPLES];
     for _ in 0..10 {
-        assert_eq!(vad.process_mulaw_frame(&silence_mulaw, false, 0), None);
+        assert_eq!(
+            vad.process_mulaw_frame(&silence_mulaw, &silence_mulaw, false),
+            None,
+        );
     }
 
     for chunk in pcm_8k.chunks_exact(RTP_FRAME_SAMPLES) {
         let mut frame = [0_i16; RTP_FRAME_SAMPLES];
         frame.copy_from_slice(chunk);
         let mulaw = encode_mulaw_frame_with_headroom(&frame);
-        assert_eq!(vad.process_mulaw_frame(&mulaw, false, 0), None);
+        assert_eq!(vad.process_mulaw_frame(&mulaw, &silence_mulaw, false), None);
     }
     assert!(vad.is_in_speech());
 
     let mut completed = None;
     for _ in 0..VAD_DEFAULT_HANGOVER_FRAMES {
-        completed = vad.process_mulaw_frame(&silence_mulaw, false, 0);
+        completed = vad.process_mulaw_frame(&silence_mulaw, &silence_mulaw, false);
     }
     let utterance = match completed {
         Some(VadEvent::UtteranceComplete(samples)) => samples,

@@ -12,6 +12,7 @@
 #[path = "audio_tests.rs"]
 pub(super) mod tests;
 
+use super::echo_cancel::EchoCanceller;
 use std::collections::VecDeque;
 
 pub const TELEPHONY_SAMPLE_RATE_HZ: u32 = 8_000;
@@ -179,15 +180,6 @@ pub fn mean_abs_pcm(samples: &[i16]) -> u32 {
 }
 
 /// Computes the linear-PCM mean absolute amplitude of a 160-byte mu-law RTP frame.
-pub fn mulaw_frame_mean_abs(frame: &[u8; RTP_FRAME_SAMPLES]) -> u32 {
-    let mut sum: u32 = 0;
-    for &byte in frame {
-        sum += u32::from(decode_mulaw(byte).unsigned_abs());
-    }
-    let count = u32::try_from(RTP_FRAME_SAMPLES).unwrap_or(160);
-    sum / count
-}
-
 /// Stateful 3:1 low-pass Q15 FIR decimator converting streaming 24 kHz 16-bit PCM into 8 kHz PCM.
 #[derive(Debug, Clone)]
 pub struct Downsampler24kTo8k {
@@ -340,6 +332,9 @@ struct EchoEnvelopeTracker {
     matched_delay: Option<usize>,
     outbound_tail_frames: usize,
     last_echo_guard_active: bool,
+    canceller: EchoCanceller,
+    // How much echo the canceller may have missed, once it has learned the path.
+    leftover_echo: Option<u32>,
 }
 
 impl EchoEnvelopeTracker {
@@ -349,15 +344,14 @@ impl EchoEnvelopeTracker {
             matched_delay: None,
             outbound_tail_frames: 0,
             last_echo_guard_active: false,
+            canceller: EchoCanceller::new(),
+            leftover_echo: None,
         }
     }
 
     #[cfg(test)]
     fn reset(&mut self) {
-        self.levels.clear();
-        self.matched_delay = None;
-        self.outbound_tail_frames = 0;
-        self.last_echo_guard_active = false;
+        *self = Self::new();
     }
 
     fn recent_peak(&self) -> u32 {
@@ -436,6 +430,18 @@ impl EchoEnvelopeTracker {
         n >= 10
             && covariance > 0
             && (100 * covariance).pow(2) >= 85_i128.pow(2) * mic_variance * sent_variance
+    }
+
+    fn is_speech_over_echo(&mut self, mic: u32, frame: u32, onset: u32, threshold: u32) -> bool {
+        if frame < onset {
+            return false;
+        }
+        if let Some(leftover) = self.leftover_echo {
+            // Leftover echo keeps the rhythm of what we sent. A person talking over us doesn't.
+            return frame >= onset + leftover && !self.matches_delayed_playback(frame);
+        }
+        !self.matches_delayed_playback(mic)
+            && (frame >= threshold || self.above_aligned_echo(frame, onset))
     }
 
     fn is_guard_active(&self, outbound_playing: bool, outbound_mean_abs: u32) -> bool {
@@ -556,7 +562,6 @@ impl TelephonyVad {
         self.ivr_mode = enabled;
     }
 
-    #[cfg(test)]
     pub fn is_ivr_mode(&self) -> bool {
         self.ivr_mode
     }
@@ -569,6 +574,7 @@ impl TelephonyVad {
         }
     }
 
+    #[cfg(test)]
     pub fn is_in_speech(&self) -> bool {
         self.in_speech
     }
@@ -677,7 +683,6 @@ impl TelephonyVad {
         }
     }
 
-    /// Processes one 20 ms (`160`-sample) inbound 8 kHz PCM frame.
     #[cfg_attr(
         dylint_lib = "perfectionist",
         expect(
@@ -687,9 +692,10 @@ impl TelephonyVad {
             reason = "existing bridge function predates perfectionist structural caps; keep ratcheted until split"
         )
     )]
-    pub fn process_frame(
+    fn process_levels(
         &mut self,
         frame: &[i16; RTP_FRAME_SAMPLES],
+        mic_energy: u32,
         outbound_playing: bool,
         outbound_mean_abs: u32,
     ) -> Option<VadEvent> {
@@ -702,10 +708,8 @@ impl TelephonyVad {
             .record_frame(frame_energy, outbound_mean_abs);
         self.last_frame_voiced = if echo_guard_active {
             let onset = self.onset_threshold();
-            frame_energy >= onset
-                && !self.echo_envelope.matches_delayed_playback(frame_energy)
-                && (frame_energy >= threshold
-                    || self.echo_envelope.above_aligned_echo(frame_energy, onset))
+            self.echo_envelope
+                .is_speech_over_echo(mic_energy, frame_energy, onset, threshold)
         } else {
             frame_energy >= threshold
         };
@@ -716,7 +720,9 @@ impl TelephonyVad {
         if !outbound_playing {
             self.barge_in_emitted = false;
         } else {
-            self.preroll.hold_frames = 0;
+            // Talking over us takes longer to confirm. That start is only safe to keep
+            // when it no longer contains our own voice.
+            self.preroll.hold_frames = usize::from(self.echo_envelope.leftover_echo.is_some());
         }
 
         if !self.in_speech {
@@ -750,7 +756,8 @@ impl TelephonyVad {
 
             if outbound_playing {
                 self.speech_streak = self.speech_streak.saturating_sub(1);
-                if self.speech_streak == 0 {
+                // Once our own voice is removed, the quiet start of theirs is worth keeping.
+                if self.speech_streak == 0 && self.echo_envelope.leftover_echo.is_none() {
                     self.preroll.clear();
                 } else {
                     self.preroll.push(frame);
@@ -804,15 +811,39 @@ impl TelephonyVad {
         None
     }
 
-    /// Convenience wrapper decoding a 20 ms G.711 mu-law RTP frame before running VAD.
-    pub fn process_mulaw_frame(
+    /// Processes one 20 ms (`160`-sample) inbound 8 kHz PCM frame without echo cancellation.
+    #[cfg(test)]
+    pub fn process_frame(
         &mut self,
-        mulaw_frame: &[u8; RTP_FRAME_SAMPLES],
+        frame: &[i16; RTP_FRAME_SAMPLES],
         outbound_playing: bool,
         outbound_mean_abs: u32,
     ) -> Option<VadEvent> {
-        let pcm = decode_mulaw_frame(mulaw_frame);
-        self.process_frame(&pcm, outbound_playing, outbound_mean_abs)
+        self.process_levels(
+            frame,
+            mean_abs_pcm(frame),
+            outbound_playing,
+            outbound_mean_abs,
+        )
+    }
+
+    /// Removes our own echo from a 20 ms G.711 mu-law RTP frame, then runs VAD on what is left.
+    pub fn process_mulaw_frame(
+        &mut self,
+        inbound: &[u8; RTP_FRAME_SAMPLES],
+        outbound: &[u8; RTP_FRAME_SAMPLES],
+        outbound_playing: bool,
+    ) -> Option<VadEvent> {
+        let mic = decode_mulaw_frame(inbound);
+        let sent = decode_mulaw_frame(outbound);
+        let (clean, leftover) = self.echo_envelope.canceller.process(&mic, &sent);
+        self.echo_envelope.leftover_echo = leftover;
+        self.process_levels(
+            &clean,
+            mean_abs_pcm(&mic),
+            outbound_playing,
+            mean_abs_pcm(&sent),
+        )
     }
 }
 

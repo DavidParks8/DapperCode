@@ -7,13 +7,12 @@ pub(super) mod tests;
 
 use super::farewell::{
     finish_cancelled_call, finish_deadline_call, finish_pending_end, maybe_arm_mutual_farewell,
-    record_cancelled_speech, record_completed_speech,
+    record_cancelled_speech, record_completed_speech, record_user_text,
 };
-use super::recipient::{flush_deferred_audio_turn, handle_background_asr};
+use super::recipient::flush_deferred_audio_turn;
 use super::registry::RealtimeStrategyRegistry;
 use super::state::{
-    AsrResult, BackgroundAsrResult, RealtimeAudioState, RealtimeDialogState, RealtimeLoopState,
-    RecipientInput,
+    AsrResult, RealtimeAudioState, RealtimeDialogState, RealtimeLoopState, RecipientInput,
 };
 use super::strategy::{
     RealtimeConnectConfig, RealtimeModelSession, RealtimeModelStrategy, RealtimeTurnOutput,
@@ -53,10 +52,10 @@ enum HarnessEvent {
     PendingEndReady,
     Sip(Option<SipCallEvent>),
     Steer(String),
-    BackgroundAsr(BackgroundAsrResult),
     InboundAudio(Option<Box<InboundRtpAudioFrame>>),
     SpeechQuiet,
     ContinuationDue,
+    LateTranscript(AsrResult),
     ShortCheckDone(AsrResult),
     ToolDone(usize, ToolJoinResult),
     TurnDone(TurnJoinResult),
@@ -234,7 +233,7 @@ async fn poll_next_event(
         () = tokio::time::sleep_until(call_deadline) => HarnessEvent::CallDeadline,
         sip_ev = recv_optional_sip_event(event_rx), if event_rx.is_some() => HarnessEvent::Sip(sip_ev),
         Some(text) = ctx.steer_rx.recv() => HarnessEvent::Steer(text),
-        Some(result) = state.audio.bg_asr.join_next_with_id(), if !state.audio.bg_asr.is_empty() => HarnessEvent::BackgroundAsr(result),
+        Some(Ok(result)) = state.audio.late_checks.join_next(), if !state.audio.late_checks.is_empty() => HarnessEvent::LateTranscript(result),
         audio_opt = recv_optional_inbound_audio(inbound_audio_rx), if inbound_audio_rx.is_some() => HarnessEvent::InboundAudio(audio_opt.map(Box::new)),
         () = wait_for_pending_end(&state.pending_end), if pending_end_ready => HarnessEvent::PendingEndReady,
         () = tokio::time::sleep_until(quiet_at), if state.audio.speech_quiet_deadline.is_some() => HarnessEvent::SpeechQuiet,
@@ -265,10 +264,6 @@ async fn handle_harness_event(
             handle_realtime_steer(ctx, sip_handle, state, &text).await;
             None
         }
-        HarnessEvent::BackgroundAsr(result) => {
-            handle_background_asr(ctx, sip_handle, state, result).await;
-            None
-        }
         HarnessEvent::InboundAudio(frame_opt) => {
             handle_inbound_audio_opt(
                 ctx,
@@ -281,11 +276,15 @@ async fn handle_harness_event(
             None
         }
         HarnessEvent::SpeechQuiet => {
-            handle_speech_quiet(ctx, sip_handle, state);
+            handle_speech_quiet(ctx, state);
             None
         }
         HarnessEvent::ContinuationDue => {
             flush_deferred_audio_turn(ctx, sip_handle, state).await;
+            None
+        }
+        HarnessEvent::LateTranscript(result) => {
+            record_late_transcript(ctx, state, result).await;
             None
         }
         HarnessEvent::ShortCheckDone(res) => {
@@ -302,6 +301,17 @@ async fn handle_harness_event(
             queue_opening_greeting(state);
             None
         }
+    }
+}
+
+// It belongs in the call history, but the newer remark decides what happens.
+async fn record_late_transcript(
+    ctx: &ConnectedCallContext,
+    state: &mut RealtimeLoopState,
+    result: AsrResult,
+) {
+    if let Ok(Ok(Some(text))) = result {
+        record_user_text(ctx, state, &text).await;
     }
 }
 
@@ -377,19 +387,15 @@ async fn handle_inbound_audio_opt(
         return;
     };
     if let Some((samples, near)) = process_inbound_frame(ctx, sip_handle, state, frame).await {
-        handle_completed_utterance(ctx, sip_handle, state, samples, near);
+        handle_completed_utterance(ctx, state, samples, near);
     }
 }
 
-fn handle_speech_quiet(
-    ctx: &ConnectedCallContext,
-    sip_handle: &SipCallHandle,
-    state: &mut RealtimeLoopState,
-) {
+fn handle_speech_quiet(ctx: &ConnectedCallContext, state: &mut RealtimeLoopState) {
     state.audio.speech_quiet_deadline = None;
     if let Some(VadEvent::UtteranceComplete(samples)) = state.audio.vad.finish_after_media_quiet() {
         let near = state.audio.take_utterance_near_outbound(Instant::now());
-        handle_completed_utterance(ctx, sip_handle, state, samples, near);
+        handle_completed_utterance(ctx, state, samples, near);
     }
 }
 

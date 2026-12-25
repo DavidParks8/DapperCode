@@ -5,6 +5,8 @@
 #[path = "lfm3_strategy_tests.rs"]
 pub(in crate::phone_call) mod tests;
 
+#[path = "lfm3_reply.rs"]
+mod reply;
 #[path = "lfm3_response.rs"]
 mod response;
 
@@ -14,8 +16,8 @@ use super::lfm3_audio::{
     transcribe_lfm3_chat_wav, upsample_8k_to_16k, Lfm3OutputEncoder,
 };
 use super::strategy::{
-    BoxFuture, OnPcmuFrame, RealtimeConnectConfig, RealtimeModelSession, RealtimeModelStrategy,
-    RealtimeReaction, RealtimeToolInvocation, RealtimeTurnOutput,
+    BoxFuture, OnPcmuFrame, ReactionKind, RealtimeConnectConfig, RealtimeModelSession,
+    RealtimeModelStrategy, RealtimeReaction, RealtimeToolInvocation, RealtimeTurnOutput,
 };
 use crate::phone_call::audio::RTP_FRAME_SAMPLES;
 use crate::phone_call::voice::{is_loopback_base_url, VoiceError, VoicePipelineClient};
@@ -359,7 +361,12 @@ impl RealtimeModelSession for Lfm3RealtimeSession {
         on_pcmu_frame: OnPcmuFrame<'a>,
     ) -> BoxFuture<'a, Result<RealtimeTurnOutput, VoiceError>> {
         Box::pin(async move {
-            self.start_text_turn(&reaction.prompt, true, cancel).await?;
+            let lookup = reaction.kind == ReactionKind::Lookup;
+            self.start_text_turn(&reaction.prompt, !lookup, cancel)
+                .await?;
+            if lookup || matches!(reaction.kind, ReactionKind::Reply { .. }) {
+                return self.answer_or_retry(reaction, cancel, on_pcmu_frame).await;
+            }
             self.collect_reaction(reaction, cancel, on_pcmu_frame).await
         })
     }

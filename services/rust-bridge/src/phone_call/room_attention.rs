@@ -18,7 +18,6 @@ const SIDE_CONVO_COOLDOWN: Duration = Duration::from_secs(8);
 const PRE_ASR_DISTANT_RATIO_PCT: u32 = 42;
 const PRE_ASR_DISTANT_MAX_PEAK: u32 = 2_500;
 const IDLE_DISTANT_RATIO_PCT: u32 = 55;
-const PRECHECK_SUSPICIOUS_RATIO_PCT: u32 = 65;
 const COOLDOWN_REENGAGE_RATIO_PCT: u32 = 75;
 const COOLDOWN_REENGAGE_MIN_P90: u32 = 700;
 const NEAR_FIELD_CALIBRATE_RATIO_PCT: u32 = 60;
@@ -138,29 +137,6 @@ impl RoomAttentionTracker {
         }
         let ratio = relative_ratio_pct(acoustics.active_p90_mean, primary_p90);
         ratio < PRE_ASR_DISTANT_RATIO_PCT && acoustics.peak_abs < PRE_ASR_DISTANT_MAX_PEAK
-    }
-
-    /// Requests ASR pre-check on mid-length utterances (2-5 s) when acoustic loudness and timing
-    /// suggest possible side-chatter or distant room speech.
-    #[must_use]
-    pub(super) fn should_precheck_for_side_talk(
-        &self,
-        acoustics: &UtteranceAcoustics,
-        now: Instant,
-    ) -> bool {
-        if self.in_side_convo_cooldown(now) {
-            return true;
-        }
-        if !self.is_idle_lull(now) {
-            return false;
-        }
-        match self.calibrated_primary_p90() {
-            Some(primary_p90) => {
-                relative_ratio_pct(acoustics.active_p90_mean, primary_p90)
-                    < PRECHECK_SUSPICIOUS_RATIO_PCT
-            }
-            None => false,
-        }
     }
 
     /// Classifies a transcribed utterance using words, vocative position, relative volume, and

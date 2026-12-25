@@ -145,6 +145,15 @@ When the user hands you a call bundle directory (or asks you to analyze the late
   extra silence and a new RTP marker mid-word, the playback queue ran dry. Compare chunk
   arrival times to the RTP clock. Try delaying the second chunk by 160 ms after just 60 ms of
   speech, and check for uninterrupted audio as well as a prompt start on fast streams.
+- If a reply makes no sense, check what the recognizer heard before blaming the prompt. LFM3 can
+  recognize "Do you work for NPR?" perfectly, then misinterpret the same audio and search for it.
+  Replies should be grounded in the transcript. Text-only output turns nearly every turn into a
+  tool call, so ask for text **and** audio even when only the text will be used.
+- Microphone echo can be louder than what was sent (1.8 times, 460 ms later, on a MacBook). To
+  see what the recognizer should have heard, compare `user.wav` before and after cancelling
+  `ai.wav`. Replay speech over a loud echo, not just in the gaps between replies.
+- If the first call fails with `404 Not Found`, look for missing modules in `baresip.log`.
+  The runner repairs a saved `module_path` left behind by a Homebrew upgrade.
 - For a slow greeting, time **all** local speech requests against the first realtime reply.
   Even unplayed search phrases compete for model slots. Verify the greeting finishes before
   the first filler synthesis starts, and that the phrases are still prepared once per call.

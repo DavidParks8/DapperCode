@@ -4609,10 +4609,7 @@ async fn realtime_preview_preserves_the_recognition_window_after_the_caller_fini
     let news = "My brother got the promotion.";
     let mut held = state.asr_replies.lock().await;
     held.push_back(news);
-    *state.scripted_turns.lock().await = vec![
-        realtime_end_request("too-early"),
-        realtime_speech("That's great for him!"),
-    ];
+    *state.scripted_turns.lock().await = vec![realtime_speech("That's great for him!")];
     let mut call = realtime_call(&state).await;
     call.callee_speaks_for(120, 16).await;
     timeout(TEST_TIMEOUT, async {
@@ -4628,14 +4625,11 @@ async fn realtime_preview_preserves_the_recognition_window_after_the_caller_fini
     call.callee_speaks_for(0, VAD_DEFAULT_HANGOVER_FRAMES - 16)
         .await;
     tokio::time::sleep(Duration::from_millis(5_750)).await;
+    assert_eq!(state.scripted_turns.lock().await.len(), 1);
     drop(held);
     call.card_shows("That's great for him!").await;
     assert_eq!(call.snapshot().transcript[0].text, news);
     assert_eq!(state.asr_requests.lock().await.len(), 1);
-    assert_eq!(
-        realtime_tool_output(&state, "too-early").await,
-        json!({"cancelled": true}),
-    );
     assert_eq!(call.outbound_audio_goes_quiet().await.len(), 5);
     call.agent_hangup().await;
     assert_eq!(call.settled().await.status, PhoneCallStatus::Completed);
@@ -4648,17 +4642,18 @@ async fn realtime_personal_updates_get_spoken_reactions_but_lookups_keep_native_
     let worry = "Honestly, I'm a little nervous about going on stage.";
     let update = "Hey, guess what? My friend got the lead!";
     let reaction = "Good for her!";
+    let lookup = "I'm nervous. Can you check the train schedule?";
+    let clip = 3_000_i16.to_le_bytes().repeat(2 * 480);
     state
         .speech_clips
         .lock()
         .await
-        .push((reaction, 3_000_i16.to_le_bytes().repeat(2 * 480)));
-    state.asr_replies.lock().await.extend([
-        news,
-        worry,
-        update,
-        "I'm nervous. Can you check the train schedule?",
-    ]);
+        .extend([(reaction, clip.clone()), ("Which station?", clip)]);
+    state
+        .asr_replies
+        .lock()
+        .await
+        .extend([news, worry, update, lookup]);
     *state.scripted_turns.lock().await = vec![
         realtime_speech("You got it! That's amazing!"),
         realtime_speech("First rehearsals can be scary."),
@@ -4670,7 +4665,7 @@ async fn realtime_personal_updates_get_spoken_reactions_but_lookups_keep_native_
         (Some(news), "You got it! That's amazing!", 5),
         (Some(worry), "First rehearsals can be scary.", 5),
         (Some(update), reaction, 2),
-        (None, "Which station?", 5),
+        (None, "Which station?", 2),
     ] {
         call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
         call.card_shows(reply).await;
@@ -4691,8 +4686,11 @@ async fn realtime_personal_updates_get_spoken_reactions_but_lookups_keep_native_
                 json!(["text", "audio"]),
             );
         } else {
-            assert_eq!(input["type"], "input_audio_buffer.commit");
-            assert!(request.get("response").is_none());
+            assert_eq!(input["item"]["content"][0]["text"], lookup);
+            assert!(
+                request.get("response").is_none(),
+                "forcing audio would keep the model from searching",
+            );
         }
     }
     assert_eq!(call.snapshot().transcript.len(), 8);
@@ -4727,6 +4725,12 @@ async fn realtime_personal_followups_use_the_heard_question_instead_of_reinterpr
             .await
             .push(realtime_speech(output));
     }
+    let clip = 3_000_i16.to_le_bytes().repeat(5 * 480);
+    state
+        .speech_clips
+        .lock()
+        .await
+        .push(("Let me check.", clip));
     let mut call = realtime_call(&state).await;
     for (input, output) in turns {
         call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
@@ -4753,7 +4757,8 @@ async fn realtime_personal_followups_use_the_heard_question_instead_of_reinterpr
                 "missing a train isn't a separation",
             );
         } else if input.ends_with("today?") {
-            assert_eq!(item["type"], "input_audio_buffer.commit");
+            assert_eq!(item["item"]["content"][0]["text"], input);
+            assert!(events.last().unwrap().get("response").is_none());
         }
     }
     assert_eq!(call.snapshot().transcript.len(), 2 * turns.len());
@@ -5084,7 +5089,6 @@ async fn realtime_corrected_detail_and_change_of_delivery_stay_in_context() {
     *state.scripted_turns.lock().await = vec![
         realtime_speech("You start on Thursday."),
         realtime_speech("Thursday! That's great!"),
-        realtime_speech("You should try to sound excited."),
         realtime_speech("How do I sound now?"),
     ];
     let mut call = realtime_call(&state).await;
@@ -5111,17 +5115,8 @@ async fn realtime_corrected_detail_and_change_of_delivery_stay_in_context() {
         }
     }
     tokio::time::sleep(Duration::from_millis(1_050)).await;
-    let held = state.asr_replies.lock().await;
     call.callee_speaks_for(120, VAD_DEFAULT_HANGOVER_FRAMES + 2)
         .await;
-    timeout(TEST_TIMEOUT, async {
-        while state.scripted_turns.lock().await.len() == 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("a previous critique must not serialize the next long utterance");
-    drop(held);
     call.card_shows("How do I sound now?").await;
     assert_eq!(call.outbound_audio_goes_quiet().await.len(), 5);
     assert_eq!(call.snapshot().transcript.len(), 6);
@@ -5260,7 +5255,7 @@ async fn realtime_repairs_an_abrupt_split_answer_before_any_part_reaches_the_pho
         .asr_replies
         .lock()
         .await
-        .extend(["Who is arriving and when?", "And who comes next?"]);
+        .extend(["Who did I say is arriving?", "Who did I say comes next?"]);
     state
         .speech_clips
         .lock()
@@ -5421,15 +5416,12 @@ async fn realtime_delayed_recognition_does_not_release_speech_over_a_new_utteran
     let mut held = state.asr_replies.lock().await;
     let first = "Tell me about that trip.";
     held.extend([first, "Stop talking.", "Go ahead."]);
-    *state.scripted_turns.lock().await = vec![
-        realtime_speech("Here is the story."),
-        realtime_speech("Okay, where were we?"),
-    ];
+    *state.scripted_turns.lock().await = vec![realtime_speech("Okay, where were we?")];
     let mut call = realtime_call(&state).await;
     call.callee_speaks_for(120, VAD_DEFAULT_HANGOVER_FRAMES + 2)
         .await;
     timeout(TEST_TIMEOUT, async {
-        while state.scripted_turns.lock().await.len() == 2 {
+        while state.asr_requests.lock().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -5476,32 +5468,33 @@ async fn realtime_steering_during_resumed_speech_keeps_the_cancelled_action_resu
 
 async fn check_replaced_reply(steer: Option<&str>) {
     let state = Arc::new(MockRealtimeState::default());
-    let mut held = state.asr_replies.lock().await;
-    let first = "Why does your voice sound so flat?";
-    held.extend([first, "Can you hear me?"]);
+    let first = "Okay, goodbye.";
+    state
+        .asr_replies
+        .lock()
+        .await
+        .extend([first, "Can you hear me?"]);
     *state.scripted_turns.lock().await = vec![
-        realtime_end_request("superseded"),
+        MockTurnScript {
+            // The caller speaks again before the proposed action is complete.
+            audio_samples_24k: vec![0; 960],
+            pause_after_samples: Some((480, Duration::from_millis(900))),
+            ..realtime_end_request("superseded")
+        },
         realtime_speech("I can hear you."),
     ];
     let mut call = realtime_call(&state).await;
-    call.callee_speaks_for(120, VAD_DEFAULT_HANGOVER_FRAMES + 2)
-        .await;
+    call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
+    call.card_shows(first).await;
     timeout(TEST_TIMEOUT, async {
         while state.scripted_turns.lock().await.len() == 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("a speculative action was proposed");
-    call.callee_speaks(0).await;
-    assert!(timeout(
-        Duration::from_millis(120),
-        call.assistant_audio_reaches_trunk()
-    )
-    .await
-    .is_err());
-    drop(held);
-    call.card_shows(first).await;
+    .expect("an action is being proposed");
+    let held = state.asr_replies.lock().await;
+    call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
     if let Some(instruction) = steer {
         call.service
             .steer_phone_call(TRUNK_OWNER, &call.call_id, instruction)
@@ -5509,29 +5502,15 @@ async fn check_replaced_reply(steer: Option<&str>) {
         call.card_shows(instruction).await;
     }
     assert!(timeout(
-        Duration::from_millis(200),
+        Duration::from_millis(1_000),
         call.assistant_audio_reaches_trunk()
     )
     .await
     .is_err());
-    call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
+    drop(held);
     call.card_shows("I can hear you.").await;
-    assert_eq!(
-        call.snapshot().transcript.len(),
-        3 + usize::from(steer.is_some()),
-    );
     assert_eq!(call.outbound_audio_goes_quiet().await.len(), 5);
-    let events = state.received_events.lock().await;
-    let order: Vec<_> = events
-        .iter()
-        .filter_map(|event| match event["type"].as_str()? {
-            "response.create" => Some("response"),
-            "conversation.item.create" => event["item"]["call_id"].as_str(),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(order, ["response", "superseded", "response"]);
-    drop(events);
+    assert_eq!(call.snapshot().status, PhoneCallStatus::InProgress);
     assert_eq!(
         realtime_tool_output(&state, "superseded").await,
         json!({"cancelled": true}),
@@ -5541,7 +5520,7 @@ async fn check_replaced_reply(steer: Option<&str>) {
 }
 
 #[tokio::test]
-async fn realtime_voice_feedback_stops_speculative_coaching_before_audio_or_tools_escape() {
+async fn realtime_voice_feedback_waits_for_recognition_before_any_coaching() {
     let state = Arc::new(MockRealtimeState::default());
     let mut held = state.asr_replies.lock().await;
     held.extend([
@@ -5549,26 +5528,12 @@ async fn realtime_voice_feedback_stops_speculative_coaching_before_audio_or_tool
         "How can I make my voice less flat?",
     ]);
     *state.scripted_turns.lock().await = vec![
-        MockTurnScript {
-            tool_calls: vec![json!({
-                "type": "function_call", "name": "web_search", "call_id": "misheard",
-                "arguments": r#"{"query":"what is your name"}"#,
-            })],
-            ..realtime_speech("You should vary your pitch.")
-        },
         realtime_speech("I'll put some energy into it!"),
         realtime_speech("Try emphasizing a different word."),
     ];
     let mut call = realtime_call(&state).await;
     call.callee_speaks_for(120, VAD_DEFAULT_HANGOVER_FRAMES + 2)
         .await;
-    timeout(TEST_TIMEOUT, async {
-        while state.scripted_turns.lock().await.len() == 3 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("ordinary long audio still starts inference alongside ASR");
     assert!(
         timeout(
             Duration::from_millis(250),
@@ -5578,24 +5543,26 @@ async fn realtime_voice_feedback_stops_speculative_coaching_before_audio_or_tool
         .is_err(),
         "do not start coaching before recognition",
     );
+    assert_eq!(
+        state.scripted_turns.lock().await.len(),
+        2,
+        "nothing is generated from words we haven't recognized",
+    );
     drop(held);
     call.card_shows("I'll put some energy into it!").await;
     assert_eq!(call.outbound_audio_goes_quiet().await.len(), 5);
     assert_eq!(call.snapshot().transcript.len(), 2);
-    assert_eq!(
-        realtime_tool_output(&state, "misheard").await,
-        json!({"cancelled": true}),
-    );
     call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
     call.card_shows("Try emphasizing a different word.").await;
     call.assistant_audio_reaches_trunk().await;
     let events = state.received_events.lock().await;
-    assert_eq!(
-        events[events.len() - 2]["type"],
-        "input_audio_buffer.commit",
+    let prompt = events[events.len() - 2]["item"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        prompt.contains("How can I make my voice less flat?") && !prompt.contains("YOU sounded"),
+        "advice about their voice isn't feedback about ours",
     );
-    assert_eq!(events.last().unwrap()["type"], "response.create");
-    assert!(events.last().unwrap().get("response").is_none());
     drop(events);
     call.agent_hangup().await;
     assert_eq!(call.settled().await.status, PhoneCallStatus::Completed);
@@ -5690,9 +5657,69 @@ async fn realtime_direct_hangup_with_goodbye_does_not_restart_dialogue() {
     for request in [
         "Okay, please end the call, goodbye.",
         "Okay, please end the call. Goodbye.",
+        "Yeah, you should end the call now.",
+        "Again, you didn't end the call. End the call.",
     ] {
         assert_direct_disconnect(request).await;
     }
+}
+
+#[tokio::test]
+async fn realtime_echoed_question_is_replaced_by_an_answer_before_anyone_hears_it() {
+    let state = Arc::new(MockRealtimeState::default());
+    let asked = "What time do you need?";
+    state.asr_replies.lock().await.push_back(asked);
+    *state.scripted_turns.lock().await = vec![
+        realtime_speech("What time would you like?"),
+        realtime_speech("Seven, please."),
+    ];
+    let mut call = realtime_call(&state).await;
+    call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
+    call.card_shows("Seven, please.").await;
+    assert_eq!(call.outbound_audio_goes_quiet().await.len(), 5);
+    let snapshot = call.snapshot();
+    assert_eq!(snapshot.transcript.len(), 2);
+    assert!(!snapshot.transcript[1].interrupted);
+    call.agent_hangup().await;
+    assert_eq!(call.settled().await.status, PhoneCallStatus::Completed);
+}
+
+#[tokio::test]
+async fn realtime_returning_our_goodbye_ends_the_call_without_another_word() {
+    let state = Arc::new(MockRealtimeState::default());
+    let (thanks, welcome) = ("Thanks!", "You're very welcome! Have a wonderful day!");
+    let (returned, wish) = ("Thank you, you too.", "And have a very Merry Christmas!");
+    state
+        .asr_replies
+        .lock()
+        .await
+        .extend([thanks, returned, wish]);
+    state
+        .scripted_turns
+        .lock()
+        .await
+        .push(realtime_speech(welcome));
+    let mut call = realtime_call(&state).await;
+    call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
+    call.card_shows("very welcome").await;
+    call.outbound_audio_goes_quiet().await;
+    call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
+    call.card_shows(returned).await;
+    // One more kind word is still goodbye, not a reason to keep talking.
+    call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
+    call.card_shows(wish).await;
+    let settled = timeout(END_CALL_QUIET_GRACE + TEST_TIMEOUT, call.settled())
+        .await
+        .expect("both sides said goodbye");
+    assert_eq!(settled.end_reason.as_deref(), Some("callee_goodbye"));
+    assert_eq!(
+        settled
+            .transcript
+            .iter()
+            .filter(|turn| turn.speaker == TranscriptSpeaker::Assistant)
+            .count(),
+        1,
+    );
 }
 
 async fn assert_direct_disconnect(request: &'static str) {
@@ -6017,59 +6044,42 @@ async fn realtime_declining_more_stops_the_explanation_but_not_the_call() {
 }
 
 #[tokio::test]
-async fn realtime_declined_lookup_answers_the_question_instead_of_reporting_missing_results() {
+async fn realtime_questions_about_the_conversation_never_offer_a_lookup() {
     let state = Arc::new(MockRealtimeState::default());
-    let recall = "What did I mention earlier?";
-    state
-        .asr_replies
-        .lock()
-        .await
-        .extend(["Can you tell me what you know about Minecraft?", recall]);
-    let lookup = |id: &str| MockTurnScript {
-        tool_calls: vec![json!({
-            "type": "function_call", "name": "web_search", "call_id": id,
-            // The plugin resolves this sentinel locally even if the guard regresses.
-            "arguments": r#"{"query":"what is your name"}"#,
-        })],
-        ..MockTurnScript::default()
-    };
-    *state.scripted_turns.lock().await = vec![
-        lookup("lookup"),
-        realtime_speech("You can build a castle with friends."),
-        lookup("recall"),
-        realtime_speech("You asked about Minecraft."),
+    let turns = [
+        (
+            "Can you tell me what you know about Minecraft?",
+            "You can build a castle with friends.",
+        ),
+        ("What did I mention earlier?", "You asked about Minecraft."),
+        ("Who's Mary?", "I must have misheard you."),
+        ("What year is the other one?", "You haven't told me yet."),
+        ("I wanna know, do you work for NPR?", "Nope, I don't."),
     ];
+    for (heard, reply) in turns {
+        state.asr_replies.lock().await.push_back(heard);
+        state
+            .scripted_turns
+            .lock()
+            .await
+            .push(realtime_speech(reply));
+    }
     let mut call = realtime_call(&state).await;
-    call.callee_speaks_for(120, VAD_DEFAULT_HANGOVER_FRAMES + 2)
-        .await;
-    call.assistant_audio_reaches_trunk().await;
-    call.card_shows("You can build a castle with friends.")
-        .await;
-    assert_eq!(call.snapshot().transcript.len(), 2);
-    assert!(
-        state.received_events.lock().await.windows(3).any(|events| {
-            events[0]["item"]["call_id"] == "lookup"
-                && events[1]["item"]["content"][0]["type"] == "input_text"
-                && events[2]["type"] == "response.create"
-        }),
-        "close the tool call and direct the model back to the listener before it answers",
-    );
-    assert_eq!(
-        realtime_tool_output(&state, "lookup").await,
-        json!({"skipped": true}),
-    );
-    call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
-    call.card_shows("You asked about Minecraft.").await;
-    assert_eq!(call.snapshot().transcript.len(), 4);
-    assert_eq!(
-        realtime_tool_output(&state, "recall").await,
-        json!({"skipped": true}),
-    );
-    let events = state.received_events.lock().await;
-    assert!(events[events.len() - 2]["item"]["content"][0]["text"]
-        .as_str()
-        .is_some_and(|prompt| prompt.contains(recall)));
-    drop(events);
+    for (heard, reply) in turns {
+        call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
+        call.card_shows(reply).await;
+        assert_eq!(call.outbound_audio_goes_quiet().await.len(), 5);
+        let events = state.received_events.lock().await;
+        assert!(events[events.len() - 2]["item"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|prompt| prompt.contains(heard)));
+        assert_eq!(
+            events.last().unwrap()["response"]["output_modalities"],
+            json!(["text", "audio"]),
+            "asking for speech leaves the model no way to search: {heard}",
+        );
+    }
+    assert_eq!(call.snapshot().transcript.len(), 2 * turns.len());
     call.agent_hangup().await;
     assert_eq!(call.settled().await.status, PhoneCallStatus::Completed);
 }
@@ -6083,6 +6093,10 @@ async fn realtime_paused_question_reaches_the_model_as_one_utterance() {
         "Uhm, can you tell me what is going on on the TV right now?",
     ]);
     *state.scripted_turns.lock().await = vec![realtime_speech("I can't see your TV.")];
+    state.speech_clips.lock().await.push((
+        "I can't see your TV.",
+        3_000_i16.to_le_bytes().repeat(2 * 480),
+    ));
     let mut call = realtime_call(&state).await;
     for index in 1..=3 {
         call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
@@ -6136,42 +6150,22 @@ async fn realtime_paused_question_reaches_the_model_as_one_utterance() {
 }
 
 #[tokio::test]
-async fn realtime_question_stem_during_streaming_waits_for_the_rest_of_the_question() {
+async fn realtime_question_stem_waits_for_the_rest_of_the_question() {
     let state = Arc::new(MockRealtimeState::default());
     let mut held_asr = state.asr_replies.lock().await;
     let question = "Can you tell me what is on my TV?";
     held_asr.extend(["Can you tell me?", question]);
-    *state.scripted_turns.lock().await = vec![
-        MockTurnScript {
-            wait_for_cancel: Some(Duration::ZERO),
-            ..MockTurnScript::default()
-        },
-        realtime_speech("I can't see your TV."),
-    ];
+    *state.scripted_turns.lock().await = vec![realtime_speech("I can't see your TV.")];
     let mut call = realtime_call(&state).await;
     call.callee_speaks_for(120, VAD_DEFAULT_HANGOVER_FRAMES + 2)
         .await;
-    timeout(TEST_TIMEOUT, async {
-        while state.scripted_turns.lock().await.len() > 1 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the long first clip streams before recognition");
     drop(held_asr);
-    timeout(TEST_TIMEOUT, async {
-        while !state
-            .received_events
-            .lock()
-            .await
-            .iter()
-            .any(|event| event["type"] == "response.cancel")
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("incomplete question cancels the premature answer before the next phrase");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        state.scripted_turns.lock().await.len(),
+        1,
+        "don't answer half a question",
+    );
     call.callee_speaks(VAD_DEFAULT_HANGOVER_FRAMES + 2).await;
     call.card_shows("I can't see your TV.").await;
     let snapshot = call.snapshot();
@@ -6182,7 +6176,9 @@ async fn realtime_question_stem_during_streaming_waits_for_the_rest_of_the_quest
         .lock()
         .await
         .iter()
-        .any(|event| { event["item"]["content"][0]["text"] == question }));
+        .any(|event| event["item"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|prompt| prompt.contains(question))));
     call.agent_hangup().await;
     assert_eq!(call.settled().await.status, PhoneCallStatus::Completed);
 }
@@ -6190,10 +6186,7 @@ async fn realtime_question_stem_during_streaming_waits_for_the_rest_of_the_quest
 #[tokio::test]
 async fn realtime_late_short_farewell_cannot_end_a_newer_audio_turn() {
     let state = Arc::new(MockRealtimeState::default());
-    *state.scripted_turns.lock().await = vec![
-        realtime_end_request("late"),
-        realtime_speech("Let me continue."),
-    ];
+    *state.scripted_turns.lock().await = vec![realtime_speech("Let me continue.")];
     let mut call = realtime_call(&state).await;
     let mut held_asr = state.asr_replies.lock().await;
     held_asr.extend(["Goodbye.", "Actually, why did you cut off?"]);
@@ -6210,10 +6203,8 @@ async fn realtime_late_short_farewell_cannot_end_a_newer_audio_turn() {
     }
     drop(held_asr);
     call.card_shows("Let me continue.").await;
-    assert_eq!(
-        realtime_tool_output(&state, "late").await["error"],
-        "unconfirmed_end",
-    );
+    tokio::time::sleep(END_CALL_QUIET_GRACE + Duration::from_millis(100)).await;
+    assert_eq!(call.snapshot().status, PhoneCallStatus::InProgress);
     let transcript = call.snapshot().transcript;
     assert!(transcript.iter().any(|entry| entry.text == "Goodbye."));
     assert!(transcript
@@ -6230,7 +6221,7 @@ async fn realtime_late_short_farewell_cannot_end_a_newer_audio_turn() {
 async fn realtime_rejects_false_hangup_and_listens_through_the_closing_grace_period() {
     let state = Arc::new(MockRealtimeState::default());
     *state.asr_replies.lock().await = VecDeque::from([
-        "I'm starting. Why did you cut off?",
+        "Which trains leave for Denver tonight?",
         "Okay, goodbye.",
         "Actually, keep talking.",
     ]);
@@ -6255,7 +6246,7 @@ async fn realtime_rejects_false_hangup_and_listens_through_the_closing_grace_per
             events[0]["item"]["call_id"] == "feedback"
                 && events[1]["item"]["content"][0]["text"]
                     .as_str()
-                    .is_some_and(|text| text.contains("Why did you cut off?"))
+                    .is_some_and(|text| text.contains("trains leave for Denver"))
                 && events[2]["type"] == "response.create"
         }),
         "return to the recipient's question before requesting speech",
@@ -6268,18 +6259,8 @@ async fn realtime_rejects_false_hangup_and_listens_through_the_closing_grace_per
         .iter()
         .any(|action| action.id == "hangup"));
 
-    // For a longer utterance the model can request end_call before ASR confirms the goodbye.
-    let held_asr = state.asr_replies.lock().await;
     call.callee_speaks_for(120, VAD_DEFAULT_HANGOVER_FRAMES + 2)
         .await;
-    timeout(TEST_TIMEOUT, async {
-        while state.scripted_turns.lock().await.len() > 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("model processes audio concurrently with transcription");
-    drop(held_asr);
     call.card_shows("Goodbye!").await;
     assert_eq!(
         realtime_tool_output(&state, "goodbye").await,

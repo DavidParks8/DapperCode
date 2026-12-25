@@ -54,6 +54,12 @@ pub struct RealtimeTurnOutput {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReactionKind {
+    /// An ordinary answer, spoken sentence by sentence as the draft is written.
+    Reply {
+        social: bool,
+    },
+    /// An answer that may first need one of the model's own tools.
+    Lookup,
     Statement,
     Redelivery,
     ResumeQuestion,

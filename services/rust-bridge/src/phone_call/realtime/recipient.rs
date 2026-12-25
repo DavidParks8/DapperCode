@@ -1,24 +1,17 @@
 #![forbid(unsafe_code)]
 
-use super::farewell::{
-    handle_control, is_social_closing, is_thanks, recipient_intent, record_user_text,
-    reopens_closing, stop_reply, RecipientIntent,
-};
+use super::farewell::{handle_control, record_user_text, reopens_closing, stop_reply};
+use super::intent::{is_social_closing, is_thanks, recipient_intent, RecipientIntent};
 use super::personal;
-use super::state::{
-    BackgroundAsrResult, DeferredUtterance, PrecheckKind, RealtimeLoopState, RecipientInput,
-};
-use super::strategy::{OnPcmuFrame, ReactionKind, RealtimeModelSession, RealtimeTurnOutput};
+use super::reply::grounded_reply;
+use super::state::{DeferredUtterance, RealtimeLoopState, RecipientInput};
+use super::strategy::ReactionKind;
 use super::turn_runner::enqueue_recipient_turn;
 use crate::phone_call::sip::SipCallHandle;
-use crate::phone_call::voice::VoiceError;
 use crate::phone_call::{
-    is_incomplete_utterance, is_question_stem, normalize_echo_tokens, ConnectedCallContext,
+    is_incomplete_utterance, normalize_echo_tokens, ConnectedCallContext,
     INCOMPLETE_UTTERANCE_DEFER,
 };
-use std::time::Instant;
-use tokio::sync::{mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
 
 pub(super) async fn flush_deferred_audio_turn(
     ctx: &ConnectedCallContext,
@@ -29,83 +22,22 @@ pub(super) async fn flush_deferred_audio_turn(
         return;
     };
     record_user_text(ctx, state, &deferred.text).await;
-    enqueue_recipient_turn(
-        ctx,
-        sip_handle,
-        state,
-        RecipientInput::Text(deferred.text.clone()),
-    );
+    let previous = &state.audio.echo_tracker.recent_text;
+    let objective = &state.dialog.prompt_params.objective;
+    let input = grounded_reply(&deferred.text, previous, objective, false)
+        .unwrap_or_else(|| RecipientInput::Text(deferred.text.clone()));
+    enqueue_recipient_turn(ctx, sip_handle, state, input);
     state.dialog.last_callee_text = Some(deferred.text);
     state.dialog.delivery_topic = None;
 }
 
-pub(super) async fn handle_background_asr(
-    ctx: &ConnectedCallContext,
-    sip_handle: &SipCallHandle,
-    state: &mut RealtimeLoopState,
-    result: BackgroundAsrResult,
-) {
-    let id = match &result {
-        Ok((id, _)) => *id,
-        Err(err) => err.id(),
-    };
-    let current = state.audio.finish_asr(id);
-    let Ok((_, asr)) = result else {
-        eprintln!("Realtime transcription task failed; discarding unconfirmed reply");
-        return;
-    };
-    let text = match asr.result {
-        Ok(Ok(text)) => text,
-        Ok(Err(VoiceError::Cancelled)) => return,
-        Ok(Err(_)) => {
-            eprintln!("Realtime transcription failed; no hang-up authorized by this audio");
-            None
-        }
-        Err(err) => {
-            eprintln!("Realtime transcription task failed: {err}");
-            return;
-        }
-    };
-    if let Some(text) = text {
-        if state
-            .audio
-            .echo_tracker
-            .matches_self_echo(&text, asr.near_audio, None, Instant::now())
-        {
-            return;
-        }
-        if !current {
-            record_user_text(ctx, state, &text).await;
-            return;
-        }
-        handle_recipient_text(
-            ctx,
-            sip_handle,
-            state,
-            text,
-            asr.samples,
-            None,
-            asr.previous_request.as_deref(),
-        )
-        .await;
-    }
-    // There is no outbound sound yet to trigger a barge-in. If the caller
-    // resumed in the meantime, dropping the approval cancels the queued audio.
-    if current && !state.audio.vad.is_in_speech() {
-        let _ = asr.approve.send(());
-    }
-}
-
-// Only the current recognition task may call this. Longer clips may already be streaming
-// a response by the time their transcript arrives.
+// Only the current recognition task may call this.
 pub(super) async fn handle_recipient_text(
     ctx: &ConnectedCallContext,
     sip_handle: &SipCallHandle,
     state: &mut RealtimeLoopState,
     text: String,
     samples_8k: Vec<i16>,
-    precheck: Option<PrecheckKind>,
-    previous_request: Option<&str>,
 ) {
     let intent = recipient_intent(&text);
     let mut topic = state.dialog.delivery_topic.take();
@@ -120,7 +52,7 @@ pub(super) async fn handle_recipient_text(
             return;
         }
     }
-    if should_defer_utterance(state, &text, precheck.is_some()) {
+    if is_incomplete_utterance(&text) {
         stop_reply(state, sip_handle);
         state.dialog.delivery_topic = topic;
         state.audio.deferred = Some(DeferredUtterance {
@@ -133,37 +65,20 @@ pub(super) async fn handle_recipient_text(
     record_user_text(ctx, state, &text).await;
     let previous = &state.audio.echo_tracker.recent_text;
     let input = if directed && intent != RecipientIntent::Goodbye {
-        let prior = previous_request.or_else(|| state.previous_request());
-        let input = conversation_input(&text, previous, prior, &mut topic);
+        let input = conversation_input(&text, previous, state.previous_request(), &mut topic)
+            .or_else(|| {
+                let objective = &state.dialog.prompt_params.objective;
+                grounded_reply(&text, previous, objective, state.audio.vad.is_ivr_mode())
+            });
         state.dialog.delivery_topic = topic;
         input
     } else {
         None
     };
-    if let Some(input) = input {
-        enqueue_recipient_turn(ctx, sip_handle, state, input);
-    } else if let Some(kind) = precheck {
-        let input = prechecked_input(kind, intent, previous, &text, samples_8k);
-        enqueue_recipient_turn(ctx, sip_handle, state, input);
-    }
+    // The speech model still handles goodbyes, phone menus and refusals with its own tools.
+    let input = input.unwrap_or(RecipientInput::Audio(samples_8k));
+    enqueue_recipient_turn(ctx, sip_handle, state, input);
     state.dialog.last_callee_text = Some(text);
-}
-
-fn prechecked_input(
-    kind: PrecheckKind,
-    intent: RecipientIntent,
-    previous: &str,
-    text: &str,
-    samples_8k: Vec<i16>,
-) -> RecipientInput {
-    if intent == RecipientIntent::Other && is_social_closing(previous) {
-        RecipientInput::AfterClosing(text.to_string())
-    } else if matches!(kind, PrecheckKind::Continuation) {
-        // Don't ask the speech model to reinterpret a noisy, spliced question.
-        RecipientInput::Text(text.to_string())
-    } else {
-        RecipientInput::Audio(samples_8k)
-    }
 }
 
 fn delivery_input(
@@ -416,53 +331,4 @@ pub(super) fn asks_for_demonstration(words: &str) -> bool {
             | "show me"
             | "lets hear it",
     )
-}
-
-fn should_defer_utterance(state: &RealtimeLoopState, text: &str, prechecked: bool) -> bool {
-    if prechecked || state.audio.vad.has_pending_speech() {
-        return is_incomplete_utterance(text);
-    }
-    // Cancel a streaming reply for a definite question stem even before the next phrase starts.
-    is_question_stem(&normalize_echo_tokens(text))
-}
-
-// Start inference immediately for long clips, but don't let it speak over a correction or
-// a stop command. Only the matching ASR task can release these frames to the SIP queue.
-pub(super) async fn respond_while_recognizing(
-    session: &mut dyn RealtimeModelSession,
-    samples: &[i16],
-    ready: oneshot::Receiver<()>,
-    cancel: &CancellationToken,
-    emit: OnPcmuFrame<'_>,
-) -> Result<RealtimeTurnOutput, VoiceError> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let generate = async {
-        let mut collect = move |frame| {
-            let _ = tx.send(frame);
-        };
-        session.run_audio_turn(samples, cancel, &mut collect).await
-    };
-    let play = async {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return 0,
-            result = ready => if result.is_err() {
-                cancel.cancel();
-                return 0;
-            }
-        }
-        let mut sent = 0;
-        while let Some(frame) = rx.recv().await {
-            if cancel.is_cancelled() {
-                break;
-            }
-            emit(frame);
-            sent += 1;
-        }
-        sent
-    };
-    let (result, sent) = tokio::join!(generate, play);
-    let mut out = result?;
-    out.audio_frames_emitted = sent;
-    Ok(out)
 }

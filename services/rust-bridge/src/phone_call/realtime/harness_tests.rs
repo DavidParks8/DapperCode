@@ -1,13 +1,11 @@
 use crate::phone_call::audio::RTP_FRAME_SAMPLES;
-use crate::phone_call::realtime::farewell::{
-    is_mutual_farewell, is_social_closing, recipient_intent, RecipientIntent,
-};
+use crate::phone_call::realtime::farewell::is_mutual_farewell;
+use crate::phone_call::realtime::intent::{is_social_closing, recipient_intent, RecipientIntent};
 use crate::phone_call::realtime::registry::RealtimeStrategyRegistry;
 use crate::phone_call::realtime::strategy::{
     BoxFuture, OnPcmuFrame, RealtimeConnectConfig, RealtimeModelSession, RealtimeModelStrategy,
     RealtimeTurnOutput,
 };
-use crate::phone_call::realtime::turn_runner::should_precheck_utterance;
 use crate::phone_call::voice::{VoiceError, VoicePipelineClient, VoicePipelineConfig};
 use reqwest::Url;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -256,9 +254,4 @@ fn harness_farewell_and_precheck_helpers_handle_edge_cases() {
             "{feedback}",
         );
     }
-
-    assert!(should_precheck_utterance(24_000, true));
-    assert!(!should_precheck_utterance(48_000, true));
-    assert!(should_precheck_utterance(4_000, false));
-    assert!(!should_precheck_utterance(24_000, false));
 }

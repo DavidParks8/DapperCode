@@ -2,7 +2,7 @@
 
 use super::{RealtimeTool, ToolDispatch, ToolExecutionContext, ToolOutcome};
 use crate::phone_call::normalize_echo_tokens;
-use crate::phone_call::realtime::farewell::is_explicit_farewell;
+use crate::phone_call::realtime::intent::is_explicit_farewell;
 use crate::phone_call::realtime::strategy::{RealtimeToolInvocation, RealtimeToolSpec};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -76,7 +76,7 @@ impl RealtimeTool for EndCallTool {
     }
 }
 
-fn confirms_end(text: &str) -> bool {
+pub(in crate::phone_call::realtime) fn confirms_end(text: &str) -> bool {
     if is_explicit_farewell(text) {
         return true;
     }
